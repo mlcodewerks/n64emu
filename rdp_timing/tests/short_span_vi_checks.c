@@ -393,6 +393,106 @@ static unsigned interlaced_store_and_compare_checks(void)
     return 7;
 }
 
+static unsigned vertical_scanout_checks(void)
+{
+    struct rdp_timing t;
+    struct rdp_timing_vi vi;
+    uint32_t regs[14] = {0};
+    memset(&t, 0, sizeof(t));
+    regs[0] = 2;
+    regs[1] = 0x200000;
+    regs[2] = 480;
+    regs[6] = 524;
+    regs[9] = (108u << 16) | 748;
+    regs[10] = (37u << 16) | 511;
+    regs[12] = 768;
+    regs[13] = 1024;
+    t.vi_regs = regs;
+    t.vi_field_ticks = 783521;
+    t.deadline = 100000;
+    t.cycle_type = 1;
+
+    rdp_timing_vi_init(&vi, &t);
+    assert(vi.buffered_words == 120);
+    const uint64_t work = 100 * 256;
+    const uint64_t color = 0x1000000, depth = 0x2000000;
+    const uint64_t normal = rdp_timing_buffered_vi(&t, &vi, work, 15, color, depth, 1, 1);
+    assert(normal > work);
+
+    regs[13] = 1536;
+    rdp_timing_vi_init(&vi, &t);
+    assert(vi.buffered_words == 180);
+    assert(rdp_timing_buffered_vi(&t, &vi, work, 15, color, depth, 1, 1) > normal);
+    t.deadline = 0;
+    rdp_timing_vi_init(&vi, &t);
+    assert(rdp_timing_buffered_vi(&t, &vi, work, 15, color, depth, 1, 1) == work);
+
+    regs[13] = 4095;
+    rdp_timing_vi_init(&vi, &t);
+    assert(vi.buffered_words == 360);
+
+    regs[13] = 1536;
+    regs[0] = 0x102;
+    rdp_timing_vi_init(&vi, &t);
+    assert(vi.buffered_words == 120);
+    regs[0] = 0x42;
+    rdp_timing_vi_init(&vi, &t);
+    assert(vi.buffered_words == 120);
+    return 8;
+}
+
+static unsigned scanout_filter_checks(void)
+{
+    struct rdp_timing t;
+    struct rdp_timing_vi vi;
+    uint32_t regs[14] = {0};
+    memset(&t, 0, sizeof(t));
+    regs[0] = 2;
+    regs[1] = 0x200000;
+    regs[2] = 320;
+    regs[6] = 524;
+    regs[9] = (108u << 16) | 748;
+    regs[10] = (37u << 16) | 511;
+    regs[12] = 512;
+    regs[13] = 1024;
+    t.vi_regs = regs;
+    t.vi_field_ticks = 783521;
+    t.deadline = 100000;
+    const uint64_t color = 0x1000000, depth = 0x2000000, work = 100 * 256;
+
+    rdp_timing_vi_init(&vi, &t);
+    assert(vi.buffered_words == 80 && vi.filtered_words == 240);
+    const uint64_t color_only = rdp_timing_buffered_vi(&t, &vi, work, 5, color, 0, 1, 0);
+    const uint64_t with_depth = rdp_timing_buffered_vi(&t, &vi, work, 15, color, depth, 1, 1);
+    regs[0] |= 0x100;
+    rdp_timing_vi_init(&vi, &t);
+    const uint64_t base = rdp_timing_buffered_vi(&t, &vi, work, 5, color, 0, 1, 0);
+    assert(base < color_only);
+    assert(rdp_timing_buffered_vi(&t, &vi, work, 15, color, depth, 1, 1) == with_depth);
+    regs[0] = 2;
+    rdp_timing_vi_init(&vi, &t);
+    t.words[0] = 0x0f000000u;
+    assert(rdp_timing_buffered_vi(&t, &vi, work, 5, color, 0, 1, 0) == base);
+    t.words[0] = 0x0b000000u;
+    assert(rdp_timing_buffered_vi(&t, &vi, work, 5, color, 0, 1, 0) == color_only);
+
+    regs[2] = 640;
+    regs[12] = 1024;
+    rdp_timing_vi_init(&vi, &t);
+    assert(vi.buffered_words == 160 && vi.filtered_words == 320);
+
+    regs[2] = 480;
+    regs[12] = 768;
+    regs[13] = 1536;
+    rdp_timing_vi_init(&vi, &t);
+    assert(vi.buffered_words == 180 && vi.filtered_words == 280);
+    t.words[0] = 0x0b000000u;
+    const uint64_t scaled = rdp_timing_buffered_vi(&t, &vi, work, 5, color, 0, 1, 0);
+    t.words[0] = 0x0f000000u;
+    assert(rdp_timing_buffered_vi(&t, &vi, work, 5, color, 0, 1, 0) == scaled);
+    return 8;
+}
+
 int main(void)
 {
     uint32_t vi[14];
@@ -434,8 +534,9 @@ int main(void)
         }
     }
     /* The independently calibrated single-read path keeps its old Q8 cost.
-     * It must not inherit the interleaved two-read overlap estimate. */
-    vi[1] = 0x300000; t.reject = 0; t.cycle_type = 0; t.span_fraction = 0;
+     * The hardware counter fixture uses coverage-dependent AA (mode 1). */
+    vi[0] = 0x102; vi[1] = 0x300000;
+    t.reject = 0; t.cycle_type = 0; t.span_fraction = 0;
     assert(buffered_span_cost(&t, 0, 1, UINT64_C(0x800000),
         UINT64_C(0x1000000), 1, 0, 1, 0) == 71);
     assert(t.span_fraction == 130);
@@ -454,6 +555,8 @@ int main(void)
     checks += readback_span_startup_checks();
     checks += single_cycle_feedback_checks();
     checks += interlaced_store_and_compare_checks();
+    checks += vertical_scanout_checks();
+    checks += scanout_filter_checks();
     printf("Short-span VI overlap and topology boundaries: %u checks passed\n", checks);
     return 0;
 }

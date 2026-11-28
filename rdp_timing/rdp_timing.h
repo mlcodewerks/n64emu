@@ -162,7 +162,7 @@ static inline int rdp_timing_row_conflict(uint64_t a, uint64_t b)
 struct rdp_timing_vi {
     uint64_t period, phase_base, line;
     uint64_t window_begin, window_end;
-    unsigned bytes, requests, total, first, last;
+    unsigned bytes, requests, buffered_words, filtered_words, total, first, last;
     unsigned source, stride, y_scale, y_offset;
     unsigned address;
     int phase_wraparound;
@@ -226,6 +226,25 @@ static inline void rdp_timing_vi_init(struct rdp_timing_vi *vi, const struct rdp
     vi->stride = stride * bpp;
     vi->y_scale = v[13] & 4095;
     vi->y_offset = (v[13] >> 16) & 4095;
+    vi->buffered_words = (vi->bytes + 7) / 8;
+    /* Progressive AA mode 0 always fetches a three-row filter window.
+     * The buffered grants assume one new source row per output scanline.
+     * Advancing farther reduces row reuse, up to three new rows per line. */
+    if (!(v[0] & 0x340u) && vi->y_scale > 1024) {
+        unsigned row_step = vi->y_scale < 3072 ? vi->y_scale : 3072;
+        vi->buffered_words = (vi->buffered_words * row_step + 1023) / 1024;
+    }
+    vi->filtered_words = vi->buffered_words;
+    if ((v[0] & 0x343u) == 2u) {
+        /* Estimate the additional filter grants for buffered color-only
+         * rendering from the output width. Bound them by the two extra
+         * source rows, and let vertical stepping cover overlapping demand. */
+        unsigned source_words = (vi->bytes + 7) / 8;
+        unsigned filter_words = (he - hs + 3) / 4;
+        unsigned demand = source_words + (filter_words < 2 * source_words ?
+            filter_words : 2 * source_words);
+        if (vi->filtered_words < demand) vi->filtered_words = demand;
+    }
     vi->window_begin = vi->window_end = 0;
 }
 
@@ -493,6 +512,12 @@ static inline uint64_t rdp_timing_buffered_vi(struct rdp_timing *t, struct rdp_t
     unsigned color_live, unsigned depth_live)
 {
     if (!vi->period) return work;
+    unsigned op = (t->words[0] >> 24) & 63u;
+    /* With ordinary vertical stepping the color-only estimate covers
+     * rectangles and triangles that omit either shade or Z interpolation. */
+    unsigned color_filter = (profile == 4 || profile == 5) &&
+        (vi->y_scale > 1024 || (op != 0x0d && op != 0x0f));
+    uint64_t words = color_filter ? vi->filtered_words : vi->buffered_words;
     if(profile==1 || profile==2)profile=18;
     else if(profile==3)profile=19;
     else if(profile==6)profile=5;
@@ -504,7 +529,7 @@ static inline uint64_t rdp_timing_buffered_vi(struct rdp_timing *t, struct rdp_t
 
     uint64_t phase = rdp_timing_vi_phase(vi, t->vi_elapsed, t->span_fraction, 1);
     uint64_t remaining = work, elapsed = 0, credit = 0;
-    uint64_t words = (vi->bytes + 7) / 8, denominator = vi->line * 4096;
+    uint64_t denominator = vi->line * 4096;
     unsigned split = color_live && depth_live && (color >> 23) != (depth >> 23);
     while (remaining) {
         rdp_timing_vi_window(vi, phase);
