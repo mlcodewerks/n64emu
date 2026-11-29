@@ -208,6 +208,7 @@ static N64EMU_FORCE_INLINE int interp_idle_delay_nop(struct r4300_core* r4300, u
  * Keep the generic helper for TLB-mapped addresses and exceptions. */
 static N64EMU_FORCE_INLINE uint32_t* interp_fast_mem_access(struct r4300_core* r4300, uint32_t address)
 {
+    if (N64EMU_UNLIKELY(r4300->write_buffer_pending)) return fast_mem_access(r4300, address);
     if (N64EMU_UNLIKELY(r4300->pc_extension)) {
         uint32_t physical;
         int cached;

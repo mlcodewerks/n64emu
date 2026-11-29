@@ -50,7 +50,7 @@ _Static_assert(RDP_RASTER_STATE_OFFSET + 192 <= 20480,
     "RDP raster state exceeds its reserved area");
 
 static const char* savestate_magic = "M64+SAVE";
-enum { SAVESTATE_STOCK_VERSION = 0x00012400, SAVESTATE_HACKS_VERSION = 0x00012500 };
+enum { SAVESTATE_HACKS_VERSION = 0x00012500, SAVESTATE_CPU_WRITE_VERSION = 0x00012600 };
 
 struct savestate_work {
     char *data;
@@ -103,7 +103,7 @@ int core_state_load(struct device* dev, const void *data)
     version = (version << 8) | *curr++;
     version = (version << 8) | *curr++;
     version = (version << 8) | *curr++;
-    if((version >> 16) != (SAVESTATE_HACKS_VERSION >> 16) || version > SAVESTATE_HACKS_VERSION)
+    if((version >> 16) != (SAVESTATE_CPU_WRITE_VERSION >> 16) || version > SAVESTATE_CPU_WRITE_VERSION)
         return 0;
     /* Previous states can contain a partially executed high-level task that
      * has no native instruction continuation. Reject before modifying devices. */
@@ -961,7 +961,9 @@ int core_state_load(struct device* dev, const void *data)
     memset(dev->r4300.icache_shadow_tags,0,sizeof(dev->r4300.icache_shadow_tags));
     memset(dev->r4300.icache_shadow_words,0,sizeof(dev->r4300.icache_shadow_words));
     memset(dev->r4300.write_buffer_end,0,sizeof(dev->r4300.write_buffer_end));
+    memset(dev->r4300.write_buffer_data, 0, sizeof(dev->r4300.write_buffer_data));
     dev->r4300.write_buffer_count=0;
+    dev->r4300.write_buffer_pending=0;
     dev->r4300.count_write_clock=0;dev->r4300.count_write_value=dev->r4300.count_write_valid=0;
     dev->r4300.prefetch_pc=dev->r4300.prefetch_op=dev->r4300.prefetch_valid=0;
     dev->r4300.retired_ops=dev->r4300.random_epoch=0;
@@ -1002,6 +1004,23 @@ int core_state_load(struct device* dev, const void *data)
             dev->r4300.icache_fill_index=GETDATA(curr,uint32_t);
             if(dev->r4300.icache_fill_index>512){free(savestateData);return 0;}
         }
+        if (version >= SAVESTATE_CPU_WRITE_VERSION) {
+            struct r4300_core *cpu = &dev->r4300;
+            for (unsigned n = 0; n < cpu->write_buffer_count; ++n) {
+                struct r4300_buffered_write *write = &cpu->write_buffer_data[n];
+                write->address = GETDATA(curr, uint32_t);
+                COPYARRAY(write->data, curr, uint32_t, 2);
+                COPYARRAY(write->mask, curr, uint32_t, 2);
+                if (!(write->mask[0] | write->mask[1])) continue;
+                unsigned span = write->mask[1] ? 8 : 4;
+                if ((write->address & 3) || (uint64_t)write->address + span > dev->rdram.dram_size ||
+                    (n && cpu->write_buffer_end[n] <= cpu->write_buffer_end[n - 1])) {
+                    free(savestateData);
+                    return 0;
+                }
+                cpu->write_buffer_pending = 1;
+            }
+        }
     }
 
 #ifndef N64EMU_USF
@@ -1026,9 +1045,11 @@ int core_state_load(struct device* dev, const void *data)
         memset(cpu->icache_tags, 0, sizeof(cpu->icache_tags));
         memset(cpu->icache_shadow_tags, 0, sizeof(cpu->icache_shadow_tags));
         cpu->icache_fill_end = 0;
-        cpu->write_buffer_count = 0;
+        if (!cpu->write_buffer_pending) cpu->write_buffer_count = 0;
         cpu->prefetch_valid = 0;
     }
+    if (dev->r4300.write_buffer_pending)
+        r4300_write_buffer_reschedule(&dev->r4300);
 
     free(savestateData);
     return 1;
@@ -1084,7 +1105,7 @@ int core_state_save(const struct device* dev, void *data)
     const uint32_t reduced_rdram = dev->rdram.dram_size == RDRAM_BASE_SIZE;
 #endif
     const size_t rdram_words = (reduced_rdram ? RDRAM_BASE_SIZE : RDRAM_MAX_SIZE) / sizeof(uint32_t);
-    unsigned version = dev->r4300.cp0.overclock_shift || reduced_rdram ? SAVESTATE_HACKS_VERSION : SAVESTATE_STOCK_VERSION;
+    unsigned version = SAVESTATE_CPU_WRITE_VERSION;
     outbuf[0] = (version >> 24) & 0xff;
     outbuf[1] = (version >> 16) & 0xff;
     outbuf[2] = (version >>  8) & 0xff;
@@ -1556,6 +1577,12 @@ int core_state_save(const struct device* dev, void *data)
     PUTDATA(curr,uint32_t,dev->r4300.irq_writeback_pending);
     PUTDATA(curr,uint64_t,dev->r4300.icache_fill_end);
     PUTDATA(curr,uint32_t,dev->r4300.icache_fill_index);
+    for (unsigned n = 0; n < dev->r4300.write_buffer_count; ++n) {
+        const struct r4300_buffered_write *write = &dev->r4300.write_buffer_data[n];
+        PUTDATA(curr, uint32_t, write->address);
+        PUTARRAY(write->data, curr, uint32_t, 2);
+        PUTARRAY(write->mask, curr, uint32_t, 2);
+    }
     memcpy(save->mempointer, save->data, save->size);
     free(save->data);
     free(save);

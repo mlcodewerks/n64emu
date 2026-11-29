@@ -82,8 +82,11 @@ The Linux aliases use the host compiler with `-m64` or `-m32`; the existing
 
 ### Compatibility hacks
 
+
 Open **Settings → Core → Hacks** in standalone or **Core Options → Hacks**
-in RetroArch. All three settings take effect when content restarts.
+in RetroArch. All four settings take effect when content restarts.
+
+**RDP resolution scale** supports 1x, 2x, or 4x. Restart the game to apply it.
 
 **CPU clock multiplier** (`n64emu_cpu_overclock`) supports `1x`,
 `2x`, and `4x`. `1x` is the stock clock. All multipliers support the native

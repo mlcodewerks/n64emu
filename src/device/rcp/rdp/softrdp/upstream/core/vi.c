@@ -302,6 +302,10 @@ void vi_build_scanout_plan(const vi_state *vi, const sr_memory *memory,
                             (vi->v_sync & 0x3ffu) : VI_V_SYNC_NTSC));
     if (!plan->display_height) plan->display_height = plan->output_height;
     plan->aa_mode = (vi->control >> VI_CONTROL_AA_MODE_SHIFT) & 3u;
+    /* Resample-only and replicate modes treat every pixel as fully covered,
+     * so the divot filter would pass every pixel through. */
+    plan->divot_enable = plan->aa_mode < VI_AA_RESAMP_ONLY &&
+        !vi->disable_divot_filter && (vi->control & VI_CONTROL_DIVOT) != 0;
     /* Without AA the edge pass is skipped but the resample stays bilinear. */
     if (vi->disable_aa && plan->aa_mode < VI_AA_RESAMP_ONLY)
         plan->aa_mode = VI_AA_RESAMP_ONLY;
@@ -312,8 +316,6 @@ void vi_build_scanout_plan(const vi_state *vi, const sr_memory *memory,
     plan->output_transform = gamma
         ? (gamma_dither ? VI_OUTPUT_GAMMA_DITHER : VI_OUTPUT_GAMMA)
         : (gamma_dither ? VI_OUTPUT_DITHER_ONLY : VI_OUTPUT_IDENTITY);
-    plan->divot_enable = !vi->disable_divot_filter &&
-        (vi->control & VI_CONTROL_DIVOT) != 0;
     plan->dither_filter_enable = !vi->disable_dither_filter &&
         (vi->control & VI_CONTROL_DITHER_FILTER) != 0;
     /* A frontend filter bypass must not synthesize the hardware's broken
@@ -694,34 +696,76 @@ static void vi_divot_row(const sr_rgba8 *stage, sr_rgba8 *restrict row, int32_t 
     }
 }
 
-#if defined(SR_PACKED) && SOFTRDP_SCALE == 1
-/* At native resolution, the texels share one plane. Decode the contiguous
- * part of the row directly from word-swapped RDRAM, leaving the wrapped
- * remainder and short tail to the regular accessors. */
-static inline uint32_t vi_decode_native_row(const sr_memory *memory, uint32_t address,
-    uint32_t count, uint8_t *out, uint32_t bytes_per_pixel, bool coverage)
+#ifdef SR_PACKED
+/* Decode contiguous hardware pixels from each sample plane, then interleave
+ * them in raster order. Leave the wrapped remainder and short tail to the
+ * per-sample accessors. */
+static inline uint32_t vi_decode_packed_row(const sr_memory *memory, uint32_t address,
+    uint32_t count, uint32_t first_sample, uint8_t *out, uint32_t bytes_per_pixel,
+    bool coverage)
 {
     uint32_t x = 0;
     if (bytes_per_pixel == 2u && (address & 2u) && count) {
-        const uint16_t raw = sr_memory_read_be16_fast(memory, address);
-        sr_rgba8 color = vi_rgba5551_table[raw];
-        if (coverage)
-            color.a = (uint8_t)(((raw & 1u) << 2) | sr_memory_read_hidden_fast(memory, address, raw));
-        memcpy(out, &color, sizeof(color));
+        for (unsigned sx = 0; sx < SOFTRDP_SCALE; sx++) {
+            const uint32_t sample = first_sample + sx;
+            const uint16_t raw = sr_memory_read_be16_sample(memory, address, sample);
+            sr_rgba8 color = vi_rgba5551_table[raw];
+            if (coverage)
+                color.a = (uint8_t)(((raw & 1u) << 2) |
+                    sr_memory_read_hidden_sample(memory, address, raw, sample));
+            memcpy(out + 4 * sx, &color, sizeof(color));
+        }
         address = mask_addr(memory, address + 2u);
-        x++;
+        ++x;
     }
     const uint32_t available = (memory->rdram_size - address) / bytes_per_pixel;
     const uint32_t stop = x + (count - x < available ? count - x : available);
-    const uint8_t *input = memory->rdram + address;
+    const uint8_t *input[SOFTRDP_SCALE];
+    for (unsigned sx = 0; sx < SOFTRDP_SCALE; sx++)
+        input[sx] = SR_SAMPLE_BASE_CONST(memory, first_sample + sx) + address;
+    out += 4 * x * SOFTRDP_SCALE;
+    uint32_t i = 0;
     if (bytes_per_pixel == 2u) {
-        const uint8_t *hidden = coverage && memory->hidden ? memory->hidden + (address >> 1) : NULL;
-        for (uint32_t i = 0; stop - x >= 8; x += 8, i += 8)
-            sr_vi_decode16(input + 2 * i, hidden ? hidden + i : NULL, out + 4 * x, coverage);
+        const uint8_t *hidden[SOFTRDP_SCALE];
+        for (unsigned sx = 0; sx < SOFTRDP_SCALE; sx++) {
+            const uint8_t *plane = memory->hidden;
+#if SOFTRDP_SCALE > 1
+            const uint32_t sample = first_sample + sx;
+            if (sample && memory->sample_hidden)
+                plane = memory->sample_hidden + (sample - 1u) * (memory->rdram_size >> 1);
+#endif
+            hidden[sx] = coverage && plane ? plane + (address >> 1) : NULL;
+        }
+        for (; stop - x >= 8; x += 8, i += 8, out += 32 * SOFTRDP_SCALE) {
+            __m128i low[SOFTRDP_SCALE], high[SOFTRDP_SCALE];
+            for (unsigned sx = 0; sx < SOFTRDP_SCALE; sx++)
+                sr_vi_decode16(input[sx] + 2 * i, hidden[sx] ? hidden[sx] + i : NULL,
+                    coverage, &low[sx], &high[sx]);
+            sr_vi_store_samples(out, low);
+            sr_vi_store_samples(out + 16 * SOFTRDP_SCALE, high);
+        }
     } else {
-        for (uint32_t i = 0; stop - x >= 4; x += 4, i += 4) {
-            const __m128i pixels = sr_vi_decode32(sr_vi_load4(input + 4 * i), coverage);
-            sr_vi_store4(out + 4 * x, pixels);
+#ifdef SR_AVX2
+        for (; stop - x >= 8; x += 8, i += 8, out += 32 * SOFTRDP_SCALE) {
+#if SOFTRDP_SCALE == 1
+            _mm256_storeu_si256((__m256i *)out, sr_vi_decode32x8(input[0] + 4 * i, coverage));
+#else
+            __m128i low[SOFTRDP_SCALE], high[SOFTRDP_SCALE];
+            for (unsigned sx = 0; sx < SOFTRDP_SCALE; sx++) {
+                const __m256i pixels = sr_vi_decode32x8(input[sx] + 4 * i, coverage);
+                low[sx] = _mm256_castsi256_si128(pixels);
+                high[sx] = _mm256_extracti128_si256(pixels, 1);
+            }
+            sr_vi_store_samples(out, low);
+            sr_vi_store_samples(out + 16 * SOFTRDP_SCALE, high);
+#endif
+        }
+#endif
+        for (; stop - x >= 4; x += 4, i += 4, out += 16 * SOFTRDP_SCALE) {
+            __m128i samples[SOFTRDP_SCALE];
+            for (unsigned sx = 0; sx < SOFTRDP_SCALE; sx++)
+                samples[sx] = sr_vi_decode32(sr_vi_load4(input[sx] + 4 * i), coverage);
+            sr_vi_store_samples(out, samples);
         }
     }
     return x;
@@ -750,9 +794,10 @@ static inline void decode_row_16(const vi_scanout_plan *plan,
     const uint32_t width = plan->source_width;
     const sr_rgba8 *restrict table = vi_rgba5551_table;
     uint32_t x = 0;
-#if defined(SR_PACKED) && SOFTRDP_SCALE == 1
+#ifdef SR_PACKED
     if (!apply_aa)
-        x = vi_decode_native_row(memory, mask_addr(memory, row_base), width, (uint8_t *)row, 2u, false);
+        x = vi_decode_packed_row(memory, mask_addr(memory, row_base), width,
+            sub_row * SOFTRDP_SCALE, (uint8_t *)row, 2u, false);
 #endif
     for (; x < width; x++) {
         const uint32_t address = mask_addr(memory, row_base + x * 2u);
@@ -783,9 +828,10 @@ static inline void decode_row_32(const vi_scanout_plan *plan,
     const uint32_t row_base = plan->origin + source_y * plan->source_stride * 4u;
     const uint32_t width = plan->source_width;
     uint32_t x = 0;
-#if defined(SR_PACKED) && SOFTRDP_SCALE == 1
+#ifdef SR_PACKED
     if (!apply_aa)
-        x = vi_decode_native_row(memory, mask_addr(memory, row_base), width, (uint8_t *)row, 4u, false);
+        x = vi_decode_packed_row(memory, mask_addr(memory, row_base), width,
+            sub_row * SOFTRDP_SCALE, (uint8_t *)row, 4u, false);
 #endif
     for (; x < width; x++) {
         const uint32_t address = mask_addr(memory, row_base + x * 4u);
@@ -844,11 +890,17 @@ static void decode_row_filtered(const vi_scanout_plan *plan,
         taken[s] = true;
         slot_of[r] = s;
         int32_t x = -VI_ROW_MARGIN;
-#if defined(SR_PACKED) && SOFTRDP_SCALE == 1
-        const uint32_t pixel = (uint32_t)((raster_y - 1 + r) * (int32_t)plan->source_stride + x);
+#ifdef SR_PACKED
+        const int32_t sample_y = raster_y - 1 + r;
+        for (; x & (SOFTRDP_SCALE - 1); ++x)
+            texels[s][x + VI_ROW_MARGIN] = vi_fetch_texel(plan, memory, x, sample_y);
+        const uint32_t pixel = (uint32_t)((sample_y >> SR_SCALE_LOG2) *
+            (int32_t)plan->source_stride + (x >> SR_SCALE_LOG2));
         const uint32_t address = mask_addr(memory, plan->origin + pixel * plan->bytes_per_pixel);
-        x += (int32_t)vi_decode_native_row(memory, address, (uint32_t)(count + 2 * VI_ROW_MARGIN),
-            (uint8_t *)texels[s], plan->bytes_per_pixel, true);
+        const uint32_t pixels = (uint32_t)(count + VI_ROW_MARGIN - x) / SOFTRDP_SCALE;
+        const uint32_t first_sample = sr_sample_of(0, (uint32_t)sample_y);
+        x += (int32_t)(SOFTRDP_SCALE * vi_decode_packed_row(memory, address, pixels,
+            first_sample, (uint8_t *)&texels[s][x + VI_ROW_MARGIN], plan->bytes_per_pixel, true));
 #endif
         for (; x < count + VI_ROW_MARGIN; x++)
             texels[s][x + VI_ROW_MARGIN] =

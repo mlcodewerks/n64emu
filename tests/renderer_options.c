@@ -6,6 +6,7 @@ static unsigned version, registered, timing_queries;
 static const char *obsolete_timing;
 static const char *cycle_timing;
 static const char *cpu_overclock;
+static const char *rdp_scale;
 static const char *compatibility_hack;
 static unsigned timing_registered;
 static const char *overscan;
@@ -74,6 +75,8 @@ static bool environment(unsigned command, void *data)
                        !strcmp(d->key, "n64emu_disable_expansion_pak")) {
                 assert(d->category_key && !strcmp(d->category_key, "hacks"));
                 assert(!strcmp(d->default_value, "disabled") && !strcmp(d->values[1].value, "enabled"));
+            } else if (!strcmp(d->key, "n64emu_rdp_scale")) {
+                assert(d->category_key && !strcmp(d->category_key, "hacks"));
             } else assert(!d->category_key);
             ++registered;
             if (!strcmp(d->key, "wtfn64_crop_overscan")) {
@@ -90,6 +93,9 @@ static bool environment(unsigned command, void *data)
         }
         if (!strcmp(v->key, "n64emu_cpu_overclock")) {
             v->value = cpu_overclock; return cpu_overclock != NULL;
+        }
+        if (!strcmp(v->key, "n64emu_rdp_scale")) {
+            v->value = rdp_scale; return rdp_scale != NULL;
         }
         if (!strcmp(v->key, "n64emu_ignore_tlb_exceptions") ||
             !strcmp(v->key, "n64emu_disable_expansion_pak")) {
@@ -117,7 +123,7 @@ int main(void)
 #ifdef N64EMU_USF
         assert(registered == 9 && timing_registered == 0);
 #else
-        assert(registered == 13 && timing_registered == 1);
+        assert(registered == 14 && timing_registered == 1);
 #endif
         assert(crop_registered == 1);
         for (unsigned i = 0; i < sizeof(old_values)/sizeof(old_values[0]); ++i) {
@@ -131,6 +137,20 @@ int main(void)
         }
     }
     assert(timing_queries == 0);
+    const char *scales[] = {NULL, "1x", "2x", "4x", "3x"};
+    for (unsigned i = 0; i < sizeof(scales) / sizeof(scales[0]); ++i) {
+        rdp_scale = scales[i];
+        renderer_read_options(environment);
+#ifdef N64EMU_USF
+        unsigned expected = 1;
+#else
+        unsigned expected = i == 2 ? 2 : i == 3 ? 4 : 1;
+#endif
+        assert(renderer_settings.upscale == expected);
+        rdp_scale = "1x";
+        renderer_read_live_options(environment);
+        assert(renderer_settings.upscale == expected);
+    }
     const char *clock_values[] = {"1x", "2x", "4x", NULL, "invalid"};
     for (unsigned i = 0; i < sizeof(clock_values) / sizeof(clock_values[0]); ++i) {
         cpu_overclock = clock_values[i];

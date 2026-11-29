@@ -148,25 +148,39 @@ void sr_memory_import_foreign(sr_memory *mem, uint32_t addr, uint32_t bytes)
 
 #ifdef SR_PACKED
     const uint32_t hidden_plane = mem->rdram_size >> 1;
-    for (; end - word >= 4; word += 4) {
+#ifdef SR_AVX2
+    enum { block_words = 8 };
+#else
+    enum { block_words = 4 };
+#endif
+    const unsigned all_lanes = (1u << block_words) - 1;
+    for (; end - word >= block_words; word += block_words) {
+#ifdef SR_AVX2
+        const __m256i values = _mm256_loadu_si256((const __m256i *)(live + word));
+        const __m256i prev = _mm256_loadu_si256((const __m256i *)(reference + word));
+        const __m256i same = _mm256_cmpeq_epi32(values, prev);
+        unsigned changed = all_lanes ^ (unsigned)_mm256_movemask_ps(_mm256_castsi256_ps(same));
+        if (!changed) continue;
+#else
         const __m128i values = _mm_loadu_si128((const __m128i *)(live + word));
         const __m128i prev = _mm_loadu_si128((const __m128i *)(reference + word));
         const __m128i same = _mm_cmpeq_epi32(values, prev);
         if (sr_all_mask32(same)) continue;
-        if (!sr_any_mask32(same)) {
+        unsigned changed = all_lanes ^ (unsigned)_mm_movemask_ps(_mm_castsi128_ps(same));
+#endif
+        if (changed == all_lanes) {
             const uint32_t hidden_index = word * 2u;
             for (uint32_t sample = 0; sample < (uint32_t)SR_SCALE_SIDE_SAMPLES; sample++) {
                 uint8_t *plane = mem->sample_pixels + sample * (mem->rdram_size & ~3u);
-                _mm_storeu_si128((__m128i *)(plane + word * 4u), values);
+                memcpy(plane + word * 4u, &values, sizeof(values));
                 if (mem->sample_hidden && mem->hidden) {
                     uint8_t *hidden = mem->sample_hidden + sample * hidden_plane;
-                    memcpy(hidden + hidden_index, mem->hidden + hidden_index, 8);
+                    memcpy(hidden + hidden_index, mem->hidden + hidden_index, block_words * 2u);
                 }
             }
-            _mm_storeu_si128((__m128i *)(reference + word), values);
+            memcpy(reference + word, &values, sizeof(values));
         } else {
             /* Clean lanes can still hold distinct RDP samples. */
-            unsigned changed = 15u ^ (unsigned)_mm_movemask_ps(_mm_castsi128_ps(same));
             while (changed) {
                 const uint32_t index = word + (unsigned)__builtin_ctz(changed);
                 import_word(mem, index, live[index], reference);

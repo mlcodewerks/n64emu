@@ -4,6 +4,12 @@
 #include <stddef.h>
 #include <string.h>
 
+#ifdef SOFTRDP_HAVE_SSE42
+#include <stdatomic.h>
+enum softrdp_x86_isa { SOFTRDP_ISA_SSE2 = 1, SOFTRDP_ISA_SSE42, SOFTRDP_ISA_AVX2 };
+extern atomic_uint softrdp_x86_isa;
+#endif
+
 #if !defined(SOFTRDP_SCALAR) && (defined(__aarch64__) || defined(__ARM_NEON))
 #include <sse2neon.h>
 #define SR_NEON 1
@@ -17,6 +23,10 @@
 #if defined(__SSE4_1__)
 #include <smmintrin.h>
 #define SR_PACKED_MUL32 1
+#endif
+#if defined(__AVX2__)
+#include <immintrin.h>
+#define SR_AVX2 1
 #endif
 #define SR_PACKED 1
 #endif
@@ -93,10 +103,34 @@ static inline __m128i sr_blend4(__m128i a, __m128i b, __m128i fraction)
 }
 #endif
 
+#ifdef SR_AVX2
+static inline __m256i sr_blend8(__m256i a, __m256i b, __m256i fraction)
+{
+    const __m256i zero = _mm256_setzero_si256();
+    const __m256i round = _mm256_set1_epi16(16);
+    const __m256i lo = _mm256_unpacklo_epi8(a, zero);
+    const __m256i hi = _mm256_unpackhi_epi8(a, zero);
+    const __m256i dl = _mm256_mullo_epi16(_mm256_sub_epi16(_mm256_unpacklo_epi8(b, zero), lo), fraction);
+    const __m256i dh = _mm256_mullo_epi16(_mm256_sub_epi16(_mm256_unpackhi_epi8(b, zero), hi), fraction);
+    return _mm256_packus_epi16(
+        _mm256_add_epi16(lo, _mm256_srai_epi16(_mm256_add_epi16(dl, round), 5)),
+        _mm256_add_epi16(hi, _mm256_srai_epi16(_mm256_add_epi16(dh, round), 5)));
+}
+#endif
+
 static inline void sr_blend_bytes(const uint8_t *a, const uint8_t *b,
                                   uint8_t *out, size_t bytes, unsigned fraction)
 {
     size_t i = 0;
+#ifdef SR_AVX2
+    const __m256i fraction8 = _mm256_set1_epi16((short)fraction);
+    for (; bytes - i >= 32; i += 32) {
+        const __m256i x = _mm256_loadu_si256((const __m256i *)(a + i));
+        const __m256i y = _mm256_loadu_si256((const __m256i *)(b + i));
+        _mm256_storeu_si256((__m256i *)(out + i),
+            fraction == 16 ? _mm256_avg_epu8(x, y) : sr_blend8(x, y, fraction8));
+    }
+#endif
 #ifdef SR_PACKED
     if (fraction == 16) {
         for (; i + 16 <= bytes; i += 16) {
@@ -170,6 +204,21 @@ static inline void sr_noise_block(uint32_t begin, uint32_t end, uint32_t frame_s
 {
     uint32_t x = begin;
     const uint32_t prime = 1103515245u;
+#ifdef SR_AVX2
+    const __m256i prime8 = _mm256_set1_epi32((int)prime);
+    const __m256i f8 = _mm256_set1_epi32((int)frame_shift);
+    const __m256i b8 = _mm256_set1_epi32((int)b1_shift);
+    const __m256i a8 = _mm256_set1_epi32((int)a2_shift);
+    __m256i positions = _mm256_add_epi32(_mm256_set1_epi32((int)x), _mm256_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7));
+    for (; end - x >= 8; x += 8) {
+        __m256i n = _mm256_mullo_epi32(_mm256_xor_si256(f8, positions), prime8);
+        positions = _mm256_add_epi32(positions, _mm256_set1_epi32(8));
+        n = _mm256_mullo_epi32(_mm256_xor_si256(b8, n), prime8);
+        n = _mm256_srli_epi32(_mm256_mullo_epi32(_mm256_xor_si256(a8, n), prime8), 16);
+        const __m128i packed = _mm_packus_epi32(_mm256_castsi256_si128(n), _mm256_extracti128_si256(n, 1));
+        _mm_storeu_si128((__m128i *)(out + x), packed);
+    }
+#endif
 #ifdef SR_PACKED
     __m128i p = _mm_set1_epi32((int)prime), f = _mm_set1_epi32((int)frame_shift);
     __m128i b = _mm_set1_epi32((int)b1_shift), a = _mm_set1_epi32((int)a2_shift);

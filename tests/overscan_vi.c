@@ -89,12 +89,12 @@ static uint32_t check_filtered_scanout(void)
 #if SOFTRDP_SCALE > 1
 static void check_sample_import(void)
 {
-    enum { WORDS = 16 };
+    enum { WORDS = 32, CLEAN_BEGIN = 9, CLEAN_END = 22 };
     uint32_t live[WORDS], reference[WORDS], samples[SR_SCALE_SIDE_SAMPLES * WORDS];
     uint8_t hidden[2 * WORDS], sample_hidden[SR_SCALE_SIDE_SAMPLES * 2 * WORDS];
     for (unsigned i = 0; i < WORDS; i++) {
         live[i] = 10 + i;
-        reference[i] = (i >= 5 && i < 11) ? live[i] : 0;
+        reference[i] = (i >= CLEAN_BEGIN && i < CLEAN_END) ? live[i] : 0;
         hidden[2 * i] = (uint8_t)(i & 3u);
         hidden[2 * i + 1] = SR_HIDDEN_CLEAN;
     }
@@ -104,10 +104,10 @@ static void check_sample_import(void)
         .rdram = (uint8_t *)live, .rdram_size = sizeof(live), .reference = (uint8_t *)reference,
         .sample_pixels = (uint8_t *)samples, .hidden = hidden, .sample_hidden = (uint8_t *)sample_hidden,
     };
-    /* Four dirty words, four clean words, a mixed group and a clamped tail. */
+    /* Eight dirty words, eight clean words, a mixed group and a clamped tail. */
     sr_memory_import_foreign(&memory, 4, sizeof(live));
     for (unsigned i = 0; i < WORDS; i++) {
-        const bool dirty = i != 0 && (i < 5 || i >= 11);
+        const bool dirty = i != 0 && (i < CLEAN_BEGIN || i >= CLEAN_END);
         assert(reference[i] == (i ? live[i] : 0u));
         for (unsigned s = 0; s < SR_SCALE_SIDE_SAMPLES; s++) {
             assert(samples[s * WORDS + i] == (dirty ? live[i] : 0u));
@@ -163,6 +163,21 @@ int main(void)
         assert(plan.active_x_begin == v[5] && plan.active_x_end == v[6]);
         assert(plan.active_y_begin == v[7] && plan.active_y_end == v[8]);
         ++checks;
+    }
+    /* CPU-drawn RGBA32 sprites may use alpha without supplying RDP coverage.
+     * Like RGBA16, the VI only feeds coverage into divot in the AA modes. */
+    for (unsigned type = VI_TYPE_RGBA5551; type <= VI_TYPE_RGBA8888; ++type)
+    for (unsigned aa = 0; aa <= VI_AA_REPLICATE; ++aa) {
+        const vi_state vi = {
+            .control = type | VI_CONTROL_DIVOT | (aa << VI_CONTROL_AA_MODE_SHIFT),
+            .origin = 0x1000, .width = 320, .v_sync = 525,
+            .h_start = (108u << 16) | 748u, .v_start = (34u << 16) | 514u,
+            .x_scale = 512, .y_scale = 1024,
+        };
+        vi_scanout_plan plan;
+        vi_build_scanout_plan(&vi, &memory, &plan);
+        assert(plan.state == VI_SCANOUT_READY);
+        assert(plan.divot_enable == (aa < VI_AA_RESAMP_ONLY));
     }
     printf("Overscan VI bounds: %u NTSC/PAL, RGBA16/32, progressive/interlaced, filter/bypass checks at %ux passed.\n",
            checks, SOFTRDP_SCALE);

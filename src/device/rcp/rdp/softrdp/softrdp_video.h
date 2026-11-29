@@ -85,6 +85,7 @@ struct n64video_config
 };
 
 void n64video_config_init(struct n64video_config* config);
+const char *softrdp_simd_name(void);
 unsigned int n64video_noise_state_size(void);
 void n64video_save_noise(void *buffer);
 void n64video_load_noise(const void *buffer);

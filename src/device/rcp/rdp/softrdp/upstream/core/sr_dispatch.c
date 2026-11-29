@@ -1,9 +1,7 @@
 /*
- * Scale selection.
- *
- * The core is linked in twice, once compiled for each scale, with its symbols
- * renamed by sr_namespace.h. This file provides the public sr_* API and forwards
- * each call to the copy that owns the context.
+ * Scale and ISA selection. Each copy of the core has a fixed scale and
+ * namespaced symbols. This file forwards the public API to the copy that
+ * owns the context.
  *
  * Why this shape rather than a runtime scale inside one core: inside a core the
  * scale is a compile-time constant, so every expression that depends on it is
@@ -14,16 +12,18 @@
  * until one function stops being inlined, with no diagnostic when it fails.
  *
  * The cost is one indirect call per API entry - a handful per frame, not per
- * pixel - and a binary carrying both cores.
+ * pixel.
  */
 
 #include "sr.h"
 #include "sr_scale.h"
+#include "../../simd.h"
+#include "../../softrdp_video.h"
 
 #include <stdlib.h>
 #include <string.h>
 
-/* Both cores, under their namespaced names. Declared by hand rather than by
+/* The cores under their namespaced names. Declared by hand rather than by
  * including sr.h twice, because sr.h describes the API, not these copies. */
 #define SR_DECLARE_CORE(suffix)                                                \
     sr_context *sr_create##suffix(const sr_host_interface *host);              \
@@ -49,6 +49,11 @@
 SR_DECLARE_CORE(_s1)
 SR_DECLARE_CORE(_s2)
 SR_DECLARE_CORE(_s4)
+#ifdef SOFTRDP_HAVE_AVX2
+SR_DECLARE_CORE(_avx2_s1)
+SR_DECLARE_CORE(_avx2_s2)
+SR_DECLARE_CORE(_avx2_s4)
+#endif
 
 typedef struct sr_core_api {
     sr_context *(*create)(const sr_host_interface *);
@@ -80,6 +85,51 @@ typedef struct sr_core_api {
 static const sr_core_api sr_core_1x = SR_CORE_TABLE(_s1);
 static const sr_core_api sr_core_2x = SR_CORE_TABLE(_s2);
 static const sr_core_api sr_core_4x = SR_CORE_TABLE(_s4);
+#ifdef SOFTRDP_HAVE_AVX2
+static const sr_core_api sr_core_avx2_1x = SR_CORE_TABLE(_avx2_s1);
+static const sr_core_api sr_core_avx2_2x = SR_CORE_TABLE(_avx2_s2);
+static const sr_core_api sr_core_avx2_4x = SR_CORE_TABLE(_avx2_s4);
+#endif
+
+#ifdef SOFTRDP_HAVE_SSE42
+atomic_uint softrdp_x86_isa;
+
+static unsigned select_x86_isa(void)
+{
+    unsigned chosen = atomic_load_explicit(&softrdp_x86_isa, memory_order_relaxed);
+    if (chosen) return chosen;
+
+    /* The environment may cap the ISA. GCC's CPU detection also checks
+     * whether the OS saves the YMM registers before reporting AVX2. */
+    const char *limit = getenv("N64EMU_SOFTRDP_SIMD");
+    chosen = SOFTRDP_ISA_SSE2;
+    /* POPCNT can be masked separately from SSE4.2 in a VM. */
+    if ((!limit || strcmp(limit, "sse2")) &&
+        softrdp_has_sse42() && __builtin_cpu_supports("popcnt")) {
+        chosen = SOFTRDP_ISA_SSE42;
+#ifdef SOFTRDP_HAVE_AVX2
+        if ((!limit || strcmp(limit, "sse42")) && __builtin_cpu_supports("avx2"))
+            chosen = SOFTRDP_ISA_AVX2;
+#endif
+    }
+    atomic_store_explicit(&softrdp_x86_isa, chosen, memory_order_relaxed);
+    return chosen;
+}
+#endif
+
+const char *softrdp_simd_name(void)
+{
+#ifdef SOFTRDP_HAVE_SSE42
+    unsigned isa = select_x86_isa();
+    if (isa == SOFTRDP_ISA_AVX2) return "AVX2";
+    if (isa == SOFTRDP_ISA_SSE42) return "SSE4.2";
+    return "SSE2";
+#elif defined(SR_NEON)
+    return "NEON";
+#else
+    return "scalar";
+#endif
+}
 
 /*
  * A context handle that remembers which core made it, so a caller holding two
@@ -93,6 +143,15 @@ typedef struct sr_context_wrapper {
 
 static const sr_core_api *core_for_scale(uint32_t scale)
 {
+#ifdef SOFTRDP_HAVE_SSE42
+    const unsigned isa = select_x86_isa();
+#ifdef SOFTRDP_HAVE_AVX2
+    if (isa == SOFTRDP_ISA_AVX2)
+        return scale >= 4u ? &sr_core_avx2_4x : scale >= 2u ? &sr_core_avx2_2x : &sr_core_avx2_1x;
+#else
+    (void)isa;
+#endif
+#endif
     /* 0 means "no preference"; anything above the build maximum is clamped
      * rather than rejected, so a stale config still starts. */
     return scale >= 4u ? &sr_core_4x : scale >= 2u ? &sr_core_2x : &sr_core_1x;

@@ -75,6 +75,7 @@ def main():
         "wtfn64_timing": args.timing,
         "wtfn64_hle": args.hle,
         "wtfn64_angrylion_upscale": str(args.scale),
+        "n64emu_rdp_scale": f"{args.scale}x",
         "wtfn64_parallel_upscale": str(args.scale),
     }
     option_text = "".join(f'{key} = "{value}"\n' for key, value in options.items())

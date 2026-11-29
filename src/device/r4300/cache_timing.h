@@ -164,26 +164,22 @@ static inline void r4300_icache_fill_wait(struct r4300_core* r)
 }
 static inline void r4300_write_buffer_drain(struct r4300_core* r)
 {
-    if(r->compat_issue_clock||!r->write_buffer_count)return;
-    uint64_t now=r4300_cpu_clock(r),end=r->write_buffer_end[r->write_buffer_count-1];
-    if(end>now)cp0_step_cycles(&r->cp0,(unsigned)(end-now));
-    r->write_buffer_count=0;
+    if (r->write_buffer_count && (!r->compat_issue_clock || r->write_buffer_pending))
+        r4300_write_buffer_wait(r);
 }
-static inline void r4300_write_buffer_store(struct r4300_core* r,unsigned cycles)
+
+static inline int r4300_can_post_rdram_write(const struct r4300_core* r,
+    uint32_t address, unsigned size)
 {
-    uint64_t now=r4300_cpu_clock(r);
-    unsigned count=r->write_buffer_count,expired=0;
-    while(expired<count&&r->write_buffer_end[expired]<=now)++expired;
-    if(expired){count-=expired;memmove(r->write_buffer_end,r->write_buffer_end+expired,count*sizeof(uint64_t));}
-    if(count==4){
-        cp0_step_cycles(&r->cp0,(unsigned)(r->write_buffer_end[0]-now));
-        now=r->write_buffer_end[0];
-        memmove(r->write_buffer_end,r->write_buffer_end+1,3*sizeof(uint64_t));--count;
-    }
-    uint64_t start=count?r->write_buffer_end[count-1]:now;
-    if(!r->compat_issue_clock&&r->icache_fill_index&&start<r->icache_fill_end)start=r->icache_fill_end;
-    r->write_buffer_end[count]=start+cycles;
-    r->write_buffer_count=count+1;
+    if (address >= UINT32_C(0x00800000)) return 0;
+    const struct mem_handler* handler = mem_get_handler(r->mem, address);
+    const struct rdram* ram;
+    if (handler->write32 == write_rdram_dram)
+        ram = (const struct rdram*)handler->opaque;
+    else if (handler->write32 && handler->write32 == r->mem->cpu_notification.write32)
+        ram = r->rdram;
+    else return 0;
+    return ram && address + size <= ram->dram_size;
 }
 
 static inline void r4300_dcache_writeback(struct r4300_core* r, uint32_t va)
@@ -208,7 +204,19 @@ static R4300_CACHE_NOINLINE void r4300_dcache_refill(struct r4300_core* r,
                                                    uint32_t va, uint32_t pa)
 {
     unsigned index = (va >> 4) & 511;
-    if ((r->dcache_tags[index] & 3) == 3) r4300_dcache_writeback(r, va);
+#ifndef N64EMU_USF
+    uint32_t victim = (r->dcache_tags[index] & 0x1ffff000) | (va & 0xff0);
+    uint32_t victim_words[4];
+    int post_victim = 0;
+#endif
+    if ((r->dcache_tags[index] & 3) == 3) {
+#ifndef N64EMU_USF
+        post_victim = !r->compat_issue_clock && r4300_can_post_rdram_write(r, victim, 16);
+        if (post_victim) memcpy(victim_words, r->dcache_words[index], sizeof(victim_words));
+        else
+#endif
+            r4300_dcache_writeback(r, va);
+    }
     r4300_icache_fill_wait(r);
     r4300_write_buffer_drain(r);
     unsigned cycles = r->compat_issue_clock ? R4300_COMPAT_DCACHE_FILL_CYCLES :
@@ -223,6 +231,16 @@ static R4300_CACHE_NOINLINE void r4300_dcache_refill(struct r4300_core* r,
     else for (unsigned i = 0; i < 4; ++i)
         mem_read32(handler, line + i * 4, &r->dcache_words[index][i]);
     r->dcache_tags[index] = (pa & 0x1ffff000) | 1;
+#ifndef N64EMU_USF
+    if (post_victim) {
+        /* The replacement read completes before the dirty victim goes out.
+         * A 16-byte D-cache line occupies two doubleword FIFO entries. */
+        unsigned service = r4300_bus_cycles(r, R4300_DCACHE_WRITEBACK_CYCLES / 2);
+        for (unsigned i = 0; i < 4; i += 2)
+            r4300_write_buffer_post(r, service, victim + i * 4,
+                ((uint64_t)victim_words[i] << 32) | victim_words[i + 1], UINT64_MAX);
+    }
+#endif
 }
 
 /* Return cacheability as well as charging the access, so callers do not repeat
@@ -235,6 +253,7 @@ static osal_force_inline int r4300_data_access_cycles_explicit(struct r4300_core
     uint32_t key;
     if (!r->cache_timing) {
 #ifndef N64EMU_USF
+        r4300_write_buffer_drain(r);
         uint32_t physical = pa & UINT32_C(0x1fffffff);
         if (!cached && physical >= UINT32_C(0x04000000) && physical < UINT32_C(0x05000000))
             cp0_step_cycles(&r->cp0, r4300_bus_cycles(r,
@@ -252,13 +271,6 @@ static osal_force_inline int r4300_data_access_cycles_explicit(struct r4300_core
             cycles = write ? R4300_RCP_WRITE_CYCLES : R4300_RCP_READ_CYCLES;
         else if (!write && physical < 0x00800000) cycles = R4300_UNCACHED_READ_CYCLES+r4300_vi_bus_latency(r,physical,0);
         cycles = r4300_bus_cycles(r, cycles);
-        if(!r->compat_issue_clock&&write&&physical<0x00800000) {
-            /* The pipeline stalls on capacity, not on each posted store.
-             * Memory visibility retains the existing in-order write path;
-             * later external accesses wait for these bus deadlines. */
-            r4300_write_buffer_store(r,cycles);
-            return 0;
-        }
         /* RCP register transactions use SysAD without occupying RDRAM. */
         if(physical<0x00800000)r4300_icache_fill_wait(r);
         r4300_write_buffer_drain(r);

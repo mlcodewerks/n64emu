@@ -520,6 +520,15 @@ static void emit_memory_native(uint32_t instruction, unsigned index,
     if (size > 1 && (!constant_address || (address & (size-1)))) {
         JIT(test(Xbyak::Reg32(R11),size-1)); memory_guard(exit, 5);
     }
+#ifndef N64EMU_USF
+    if (!config->cache_timing && write) {
+        /* The precise path owns uncached stores and their write deadlines. */
+        emit_mov(R11, RAX); emit_imm_op(4, RAX, UINT32_C(0xe0000000), 0);
+        emit_imm_op(7, RAX, UINT32_C(0x80000000), 0); memory_guard(exit, 5);
+        emit_mem(0x8b, 0, RAX, R12, -1, 0, offsetof(struct r4300_core,cp0.regs[CP0_CONFIG_REG]));
+        emit_imm_op(4, RAX, 7, 0); emit_imm_op(7, RAX, 2, 0); memory_guard(exit, 4);
+    }
+#endif
     unsigned char *direct_cache_hit = nullptr;
     if (config->cache_timing == 1 && (!write || !config->fastmem) &&
         (!constant_address || (fixed_direct && !(address & UINT32_C(0x20000000))))) {

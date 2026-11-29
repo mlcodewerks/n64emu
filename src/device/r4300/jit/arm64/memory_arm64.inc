@@ -469,6 +469,15 @@ static void emit_memory_native(uint32_t instruction, unsigned index,
         emit_mov(ADDRESS, T0); emit_imm_op(4, T0, size - 1, 0);
         emit_reg_op(0x85, T0, T0, 0); memory_guard(exit, 5);
     }
+#ifndef N64EMU_USF
+    if (!config->cache_timing && write) {
+        /* The precise path owns uncached stores and their write deadlines. */
+        emit_mov(ADDRESS, T0); emit_imm_op(4, T0, UINT32_C(0xe0000000), 0);
+        emit_imm_op(7, T0, UINT32_C(0x80000000), 0); memory_guard(exit, 5);
+        emit_mem(0x8b, 0, T0, STATE, -1, 0, offsetof(struct r4300_core,cp0.regs[CP0_CONFIG_REG]));
+        emit_imm_op(4, T0, 7, 0); emit_imm_op(7, T0, 2, 0); memory_guard(exit, 4);
+    }
+#endif
     unsigned char *direct_cache_hit = nullptr;
     if (config->cache_timing == 1 &&
         (!constant_address || (fixed_direct && !(address & UINT32_C(0x20000000))))) {

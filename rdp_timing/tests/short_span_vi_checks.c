@@ -23,6 +23,37 @@ static uint64_t span_cost(struct rdp_timing *t, int y, int left, int right)
     return rdp_timing_span(t, &vi, y, left, right);
 }
 
+static unsigned rgba32_depth_turnaround_checks(void)
+{
+    static const struct {
+        unsigned cycle, pixels, depth, modes, clocks;
+    } cases[] = {
+        {1, 4,  0x110000, 0x30, 64},
+        {1, 8,  0x110000, 0x30, 69},
+        {1, 12, 0x110000, 0x30, 98},
+        {1, 12, 0x200000, 0x30, 81},
+        {1, 12, 0x110000, 0x70, 120},
+        {0, 12, 0x110000, 0x30, 90},
+    };
+    unsigned checks = 0;
+    for (unsigned off = 0; off < 2; ++off)
+    for (unsigned i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+        struct rdp_timing t;
+        memset(&t, 0, sizeof(t));
+        t.words[0] = 0x0fu << 24;
+        t.fb_size = 3;
+        t.fb_width = 320;
+        t.fb_address = 0x100000;
+        t.z_address = cases[i].depth;
+        t.cycle_type = cases[i].cycle;
+        t.modes = cases[i].modes;
+        t.overlap_span_startup = off;
+        assert(span_cost(&t, 0, 0, cases[i].pixels) == cases[i].clocks);
+        ++checks;
+    }
+    return checks;
+}
+
 
 static unsigned shared_bank_read_response(const struct rdp_timing *t, uint64_t service,
     uint64_t color, uint64_t depth, unsigned color_read, unsigned depth_read)
@@ -553,6 +584,7 @@ int main(void)
     checks += shared_bank_checks();
     checks += parallel_pipeline_checks();
     checks += readback_span_startup_checks();
+    checks += rgba32_depth_turnaround_checks();
     checks += single_cycle_feedback_checks();
     checks += interlaced_store_and_compare_checks();
     checks += vertical_scanout_checks();

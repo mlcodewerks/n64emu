@@ -72,7 +72,9 @@ void poweron_r4300(struct r4300_core* r4300)
     memset(r4300->dcache_tags, 0, sizeof(r4300->dcache_tags));
     memset(r4300->dcache_words, 0, sizeof(r4300->dcache_words));
     memset(r4300->write_buffer_end,0,sizeof(r4300->write_buffer_end));
+    memset(r4300->write_buffer_data, 0, sizeof(r4300->write_buffer_data));
     r4300->write_buffer_count=0;
+    r4300->write_buffer_pending=0;
     r4300->count_write_valid=0;r4300->count_write_clock=0;r4300->count_write_value=0;
     r4300->prefetch_pc=r4300->prefetch_op=r4300->prefetch_valid=0;
     r4300->retired_ops=r4300->random_epoch=0;r4300->random_value=31;r4300->random_bound=0;r4300->random_wired_count=0;
@@ -161,6 +163,67 @@ unsigned int get_r4300_emumode(struct r4300_core* r4300)
     return r4300->emumode;
 }
 
+void r4300_write_buffer_retire(struct r4300_core* r, uint64_t deadline)
+{
+    unsigned count = r->write_buffer_count;
+    unsigned retired = 0;
+    while (retired < count && r->write_buffer_end[retired] <= deadline) {
+        const struct r4300_buffered_write* write = &r->write_buffer_data[retired++];
+        if (!(write->mask[0] | write->mask[1])) continue;
+        uint32_t address = write->address;
+        invalidate_r4300_cached_code(r, address, write->mask[1] ? 8 : 4);
+        for (unsigned i = 0; i < 2; ++i) {
+            uint32_t word = address + i * 4;
+            if (write->mask[i])
+                mem_write32(mem_get_handler(r->mem, word), word, write->data[i], write->mask[i]);
+        }
+    }
+    if (!retired) return;
+
+    count -= retired;
+    memmove(r->write_buffer_end, r->write_buffer_end + retired,
+        count * sizeof(r->write_buffer_end[0]));
+    memmove(r->write_buffer_data, r->write_buffer_data + retired,
+        count * sizeof(r->write_buffer_data[0]));
+    r->write_buffer_count = count;
+    if (r->write_buffer_pending) {
+        r->write_buffer_pending = count != 0;
+        r4300_write_buffer_reschedule(r);
+    }
+}
+
+void r4300_write_buffer_wait(struct r4300_core* r)
+{
+    if (!r->write_buffer_count) return;
+    uint64_t now = r4300_cpu_clock(r);
+    uint64_t end = r->write_buffer_end[r->write_buffer_count - 1];
+    if (end > now) cp0_step_cycles(&r->cp0, (unsigned)(end - now));
+    r4300_write_buffer_retire(r, r4300_cpu_clock(r));
+}
+
+void r4300_write_buffer_post(struct r4300_core* r, unsigned cycles,
+    uint32_t address, uint64_t value, uint64_t mask)
+{
+    r4300_write_buffer_retire(r, r4300_cpu_clock(r));
+    if (r->write_buffer_count == 4) {
+        cp0_step_cycles(&r->cp0, (unsigned)(r->write_buffer_end[0] - r4300_cpu_clock(r)));
+        r4300_write_buffer_retire(r, r4300_cpu_clock(r));
+    }
+    unsigned i = r->write_buffer_count++;
+    uint64_t start = i ? r->write_buffer_end[i - 1] : r4300_cpu_clock(r);
+    if (r->icache_fill_index && r->icache_fill_end > start)
+        start = r->icache_fill_end;
+    r->write_buffer_end[i] = start + cycles;
+    r->write_buffer_data[i] = (struct r4300_buffered_write) {
+        address, { (uint32_t)(value >> 32), (uint32_t)value },
+        { (uint32_t)(mask >> 32), (uint32_t)mask }
+    };
+    if (!r->write_buffer_pending) {
+        r->write_buffer_pending = 1;
+        r4300_write_buffer_reschedule(r);
+    }
+}
+
 uint32_t *fast_mem_access(struct r4300_core* r4300, uint32_t address)
 {
     /* This code is performance critical for precise instruction helpers.
@@ -189,6 +252,19 @@ uint32_t *fast_mem_access(struct r4300_core* r4300, uint32_t address)
             return &r4300->icache_shadow_words[index][(address>>2)&7];
     }
 
+    /* A fetch that observes backing RAM must see any older write to that
+     * instruction. Resident I-cache shadows above retain their old bytes. */
+    if (r4300->write_buffer_pending) {
+        unsigned count = r4300->write_buffer_count;
+        for (unsigned i = 0; i < count; i++) {
+            const struct r4300_buffered_write* write = &r4300->write_buffer_data[i];
+            if ((address == write->address && write->mask[0]) ||
+                (address == write->address + 4 && write->mask[1])) {
+                r4300_write_buffer_wait(r4300);
+                break;
+            }
+        }
+    }
     return mem_base_u32(r4300->mem->base, address);
 }
 

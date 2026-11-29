@@ -19,6 +19,7 @@ static const struct retro_variable options[] = {
     {"n64emu_cpu_overclock", "CPU clock multiplier (restart required); 1x|2x|4x"},
     {"n64emu_ignore_tlb_exceptions", "Ignore TLB exceptions (restart required); disabled|enabled"},
     {"n64emu_disable_expansion_pak", "Disable Expansion Pak (restart required); disabled|enabled"},
+    {"n64emu_rdp_scale", "RDP resolution scale (restart required); 1x|2x|4x"},
 #endif
     {"wtfn64_angrylion_deinterlace", "VI deinterlacing; weave|bob"},
     {"wtfn64_vi_filter", "VI filtering; enabled|disabled"},
@@ -81,6 +82,8 @@ void renderer_register_options(retro_environment_t environment)
                 d->info = "Boot with a Jumper Pak and 4 MiB of RDRAM. Some games require 8 MiB. Save states require the same memory size.";
                 d->category_key = "hacks";
             }
+            if (!strcmp(d->key, "n64emu_rdp_scale"))
+                d->category_key = "hacks";
             if (!strcmp(d->key, "wtfn64_vi_filter") || !strcmp(d->key, "wtfn64_vi_dedither") ||
                 !strcmp(d->key, "wtfn64_vi_blur"))
                 d->info = "Applies immediately to SoftRDP.";
@@ -149,19 +152,21 @@ void renderer_read_options(retro_environment_t env)
     /* USF snapshots retain the ripper's legacy instruction clock. */
     s->per_cycle_timing = false;
     s->component_timing = false;
+    s->upscale = 1;
 #else
     /* Explicit opt-in; obsolete/invalid settings leave Accurate enabled. */
     const char *timing = value(env, "n64emu_cycle_timing", "on");
     const char *overclock = value(env, "n64emu_cpu_overclock", "1x");
+    const char *scale = value(env, "n64emu_rdp_scale", "1x");
     s->per_cycle_timing = strcmp(timing, "off") != 0;
     s->cpu_overclock_shift = !strcmp(overclock, "2x") ? 1 : !strcmp(overclock, "4x") ? 2 : 0;
     s->ignore_tlb_exceptions = toggle(env, "n64emu_ignore_tlb_exceptions", false);
     s->disable_expansion_pak = toggle(env, "n64emu_disable_expansion_pak", false);
     s->relaxed_fp_status = N64EMU_RELAXED_FP_STATUS_AVAILABLE && !s->per_cycle_timing;
     s->component_timing = true;
+    s->upscale = !strcmp(scale, "4x") ? 4 : !strcmp(scale, "2x") ? 2 : 1;
 #endif
     s->threads = rendering_thread_count();
-    s->upscale = 1;
     renderer_read_live_options(env);
 }
 

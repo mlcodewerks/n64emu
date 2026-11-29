@@ -28,7 +28,7 @@ int main(int argc, char **argv)
     CHECK(n64emu_cheat_validate("80000000 0001;81000002 0400"));
     CHECK(!n64emu_cheat_validate("80000000 XXXX"));
     CHECK(!n64emu_cheat_set(0, true, "80000000 0001"));
-    CHECK(n64emu_option_count() == 13);
+    CHECK(n64emu_option_count() == 14);
     CHECK(n64emu_option_category_count() == 1);
     n64emu_option_category category;
     CHECK(n64emu_get_option_category(0, &category));
@@ -54,6 +54,13 @@ int main(int argc, char **argv)
     CHECK(n64emu_set_option("n64emu_cpu_overclock", "2x"));
     CHECK(!n64emu_set_option("n64emu_cpu_overclock", "3x"));
     CHECK(n64emu_set_option("n64emu_cpu_overclock", "1x"));
+    CHECK(n64emu_get_option(option_index("n64emu_rdp_scale"), &option));
+    CHECK(option.category && !strcmp(option.category, "hacks"));
+    CHECK(!strcmp(option.value, "1x") && option.count == 3 && strstr(option.label, "(restart required)"));
+    CHECK(n64emu_set_option("n64emu_rdp_scale", "2x"));
+    CHECK(n64emu_set_option("n64emu_rdp_scale", "4x"));
+    CHECK(!n64emu_set_option("n64emu_rdp_scale", "3x"));
+    CHECK(n64emu_set_option("n64emu_rdp_scale", "1x"));
     const char *switches[] = {"n64emu_ignore_tlb_exceptions", "n64emu_disable_expansion_pak"};
     for (unsigned i = 0; i < 2; ++i) {
         CHECK(n64emu_get_option(option_index(switches[i]), &option));
@@ -63,7 +70,8 @@ int main(int argc, char **argv)
     }
     for (unsigned i = 0; i < n64emu_option_count(); ++i) {
         CHECK(n64emu_get_option(i, &option));
-        if (!strcmp(option.key, "n64emu_cpu_overclock") || !strcmp(option.key, switches[0]) || !strcmp(option.key, switches[1]))
+        if (!strcmp(option.key, "n64emu_cpu_overclock") || !strcmp(option.key, "n64emu_rdp_scale") ||
+            !strcmp(option.key, switches[0]) || !strcmp(option.key, switches[1]))
             CHECK(option.category && !strcmp(option.category, "hacks"));
         else CHECK(option.category == NULL);
         CHECK(strcmp(option.key, "wtfn64_timing"));

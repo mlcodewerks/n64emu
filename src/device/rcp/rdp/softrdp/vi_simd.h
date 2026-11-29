@@ -54,8 +54,20 @@ static inline __m128i sr_vi_decode32(__m128i pixels, bool coverage)
         _mm_and_si128(_mm_srli_epi32(pixels, 5), _mm_set1_epi32(0x07000000)));
 }
 
+#ifdef SR_AVX2
+static inline __m256i sr_vi_decode32x8(const uint8_t *input, bool coverage)
+{
+    const __m128i reverse = _mm_setr_epi8(3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12);
+    const __m256i source = _mm256_loadu_si256((const __m256i *)input);
+    const __m256i pixels = _mm256_shuffle_epi8(source, _mm256_broadcastsi128_si256(reverse));
+    if (!coverage) return pixels;
+    return _mm256_or_si256(_mm256_and_si256(pixels, _mm256_set1_epi32(0x00ffffff)),
+        _mm256_and_si256(_mm256_srli_epi32(pixels, 5), _mm256_set1_epi32(0x07000000)));
+}
+#endif
+
 static inline void sr_vi_decode16(const uint8_t *pixels, const uint8_t *hidden,
-                                  uint8_t *out, bool coverage)
+                                  bool coverage, __m128i *low, __m128i *high)
 {
     __m128i raw = sr_vi_load4(pixels);
 #ifdef SR_NEON
@@ -84,8 +96,43 @@ static inline void sr_vi_decode16(const uint8_t *pixels, const uint8_t *hidden,
     const __m128i b = _mm_and_si128(_mm_slli_epi16(raw, 2), _mm_set1_epi16(0xf8));
     const __m128i rg = _mm_or_si128(r, g);
     const __m128i ba = _mm_or_si128(b, _mm_slli_epi16(alpha, 8));
-    sr_vi_store4(out, _mm_unpacklo_epi16(rg, ba));
-    sr_vi_store4(out + 16, _mm_unpackhi_epi16(rg, ba));
+    *low = _mm_unpacklo_epi16(rg, ba);
+    *high = _mm_unpackhi_epi16(rg, ba);
+}
+
+/* Four hardware pixels in parallel, with one vector from each sample plane. */
+static inline void sr_vi_store_samples(uint8_t *out, const __m128i samples[SOFTRDP_SCALE])
+{
+#if SOFTRDP_SCALE == 1
+    sr_vi_store4(out, samples[0]);
+#elif defined(SR_NEON)
+#if SOFTRDP_SCALE == 2
+    const uint32x4x2_t pixels = {{
+        vreinterpretq_u32_s64(samples[0]), vreinterpretq_u32_s64(samples[1])
+    }};
+    vst2q_u32((uint32_t *)out, pixels);
+#else
+    const uint32x4x4_t pixels = {{
+        vreinterpretq_u32_s64(samples[0]), vreinterpretq_u32_s64(samples[1]),
+        vreinterpretq_u32_s64(samples[2]), vreinterpretq_u32_s64(samples[3])
+    }};
+    vst4q_u32((uint32_t *)out, pixels);
+#endif
+#else
+    const __m128i ab0 = _mm_unpacklo_epi32(samples[0], samples[1]);
+    const __m128i ab1 = _mm_unpackhi_epi32(samples[0], samples[1]);
+#if SOFTRDP_SCALE == 2
+    sr_vi_store4(out, ab0);
+    sr_vi_store4(out + 16, ab1);
+#else
+    const __m128i cd0 = _mm_unpacklo_epi32(samples[2], samples[3]);
+    const __m128i cd1 = _mm_unpackhi_epi32(samples[2], samples[3]);
+    sr_vi_store4(out, _mm_unpacklo_epi64(ab0, cd0));
+    sr_vi_store4(out + 16, _mm_unpackhi_epi64(ab0, cd0));
+    sr_vi_store4(out + 32, _mm_unpacklo_epi64(ab1, cd1));
+    sr_vi_store4(out + 48, _mm_unpackhi_epi64(ab1, cd1));
+#endif
+#endif
 }
 
 /* Lanes are RGB followed by the coverage byte of each source texel. */

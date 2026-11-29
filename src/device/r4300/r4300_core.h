@@ -151,7 +151,13 @@ struct r4300_core
     /* Native uncached RAM writes retire into the four-entry external FIFO.
      * Deadlines use CPU clocks, independently of software writes to COUNT. */
     uint64_t write_buffer_end[4];
+    struct r4300_buffered_write {
+        uint32_t address;
+        uint32_t data[2];
+        uint32_t mask[2];
+    } write_buffer_data[4];
     unsigned int write_buffer_count;
+    unsigned int write_buffer_pending;
     uint64_t count_write_clock;
     uint32_t count_write_value,count_write_valid;
     uint32_t prefetch_pc,prefetch_op,prefetch_valid;
@@ -213,6 +219,11 @@ unsigned int get_r4300_emumode(struct r4300_core* r4300);
  * Useful for getting fast access to a zone with executable code. */
 uint32_t *fast_mem_access(struct r4300_core* r4300, uint32_t address);
 
+void r4300_write_buffer_post(struct r4300_core* r, unsigned cycles,
+    uint32_t address, uint64_t value, uint64_t mask);
+void r4300_write_buffer_retire(struct r4300_core* r, uint64_t deadline);
+void r4300_write_buffer_reschedule(struct r4300_core* r);
+void r4300_write_buffer_wait(struct r4300_core* r);
 int r4300_read_aligned_word(struct r4300_core* r4300, uint32_t address, uint32_t* value);
 int r4300_read_aligned_dword(struct r4300_core* r4300, uint32_t address, uint64_t* value);
 int r4300_write_aligned_word(struct r4300_core* r4300, uint32_t address, uint32_t value, uint32_t mask);

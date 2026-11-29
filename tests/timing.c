@@ -1,7 +1,20 @@
 #include "headless.h"
+#define CPU_JIT_REAL_RDRAM
 #define main unused_legacy_timing_main
 #include "../benchmarks/cpu_timing.c"
 #undef main
+
+void read_rdram_dram(void *opaque, uint32_t address, uint32_t *value)
+{
+    const struct rdram *ram = opaque;
+    *value = ram->dram[rdram_dram_address(address)];
+}
+
+void write_rdram_dram(void *opaque, uint32_t address, uint32_t value, uint32_t mask)
+{
+    struct rdram *ram = opaque;
+    masked_write(&ram->dram[rdram_dram_address(address)], value, mask);
+}
 static void fresh(unsigned accurate,unsigned phase)
 {
     r4300_jit_destroy(&cpu);memset(&memory,0,sizeof(memory));memset(&mi,0,sizeof(mi));setup(0);
@@ -42,9 +55,93 @@ static void check_scaled_jit(unsigned accurate, unsigned shift)
     }
 }
 
+static void check_posted_writes(unsigned accurate, unsigned native)
+{
+    struct rdram ram = {0};
+    setup(native);
+    ram.dram = code;
+    ram.dram_size = sizeof(code);
+    memory.handlers[0] = (struct mem_handler){&ram, read_rdram_dram, write_rdram_dram};
+    cpu.cache_timing = accurate;
+    cpu.compat_issue_clock = !accurate;
+    cpu.cp0.regs[CP0_CONFIG_REG] = 3;
+    cpu.icache_tags[0] = 1;
+    cpu.regs[1] = (int64_t)(int32_t)0xa0000200;
+    cpu.regs[2] = UINT32_C(0x12345678);
+    cpu.regs[3] = 0xab;
+    code[0] = UINT32_C(0xac220000); /* SW r2, 0(r1) */
+    code[1] = UINT32_C(0xa0230002); /* SB r3, 2(r1) */
+    code[2] = UINT32_C(0x8c240000); /* LW r4, 0(r1) */
+
+    cpu.execute_one(&cpu);
+    assert(cpu.write_buffer_count == 1 && code[0x200 / 4] == 0);
+    assert(get_event(&cpu.cp0.q, CPU_WRITE_EVT));
+    cpu.execute_one(&cpu);
+    assert(cpu.write_buffer_count == 2 && code[0x200 / 4] == 0);
+    cpu.execute_one(&cpu);
+    assert(cpu.regs[4] == UINT32_C(0x1234ab78) && code[0x200 / 4] == cpu.regs[4]);
+    assert(!cpu.write_buffer_count && !get_event(&cpu.cp0.q, CPU_WRITE_EVT));
+}
+
+static void check_write_buffer_capacity(void)
+{
+    setup(0);
+    uint64_t start = r4300_cpu_clock(&cpu);
+    for (unsigned i = 0; i < 5; ++i) {
+        r4300_write_buffer_post(&cpu, 6, 0x300 + 8 * i,
+            ((uint64_t)(i + 1) << 32) | (i + 6), UINT64_MAX);
+    }
+    assert(r4300_cpu_clock(&cpu) == start + 6);
+    assert(code[0x300 / 4] == 1 && code[0x304 / 4] == 6);
+    assert(code[0x308 / 4] == 0 && cpu.write_buffer_count == 4);
+
+    cp0_step_cycles(&cpu.cp0, 6);
+    assert(cpu.cp0.cycle_count == 0);
+    gen_interrupt(&cpu);
+    assert(code[0x308 / 4] == 2 && code[0x30c / 4] == 7);
+    assert(code[0x310 / 4] == 0 && cpu.write_buffer_count == 3);
+    r4300_write_buffer_wait(&cpu);
+    assert(r4300_cpu_clock(&cpu) == start + 30 && !cpu.write_buffer_count);
+    assert(code[0x320 / 4] == 5 && code[0x324 / 4] == 10);
+    assert(!get_event(&cpu.cp0.q, CPU_WRITE_EVT));
+}
+
+static void check_dirty_victim(void)
+{
+    static uint32_t words[4096];
+    struct rdram ram = {0};
+    setup(0);
+    ram.dram = words;
+    ram.dram_size = sizeof(words);
+    memory.handlers[0] = (struct mem_handler){&ram, read_rdram_dram, write_rdram_dram};
+    cpu.cache_timing = 1;
+    cpu.dcache_tags[0] = 3;
+    for (unsigned i = 0; i < 4; ++i) {
+        cpu.dcache_words[0][i] = 0x20 + i;
+        words[0x2000 / 4 + i] = 0x40 + i;
+    }
+    uint64_t start = r4300_cpu_clock(&cpu);
+    assert(r4300_data_access_cycles_explicit(&cpu, 0x80002000, 0x2000, 0, 1));
+    assert(r4300_cpu_clock(&cpu) == start + R4300_DCACHE_FILL_CYCLES);
+    assert(cpu.dcache_words[0][0] == 0x40 && words[0] == 0);
+    assert(cpu.write_buffer_count == 2);
+    r4300_write_buffer_wait(&cpu);
+    assert(r4300_cpu_clock(&cpu) == start + R4300_DCACHE_FILL_CYCLES + R4300_DCACHE_WRITEBACK_CYCLES);
+    for (unsigned i = 0; i < 4; ++i) assert(words[i] == 0x20 + i);
+}
+
 int main(void)
 {
     unit_headless();unsigned cases=0;
+    for (unsigned accurate = 0; accurate <= 1; ++accurate)
+        for (unsigned native = 0; native <= 1; ++native) {
+            check_posted_writes(accurate, native);
+            ++cases;
+        }
+    check_write_buffer_capacity();
+    ++cases;
+    check_dirty_victim();
+    ++cases;
     const struct {uint32_t op;unsigned clocks;} ops[]={
         {0,1},{0x00220018,5},{0x0022001a,37},{0x0022001c,8},{0x0022001e,69},
         {0x40816000,2},{0x44810000,1},{0x460208c0,3},{0x460208c2,5},

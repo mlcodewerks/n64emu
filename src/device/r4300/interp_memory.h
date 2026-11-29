@@ -196,6 +196,24 @@ static osal_force_inline int interp_read_aligned_dword(struct r4300_core* r4300,
     return 1;
 }
 
+static osal_force_inline int interp_post_rdram_write(struct r4300_core* r,
+    uint32_t address, int cached, uint64_t value, uint64_t mask)
+{
+#ifdef N64EMU_USF
+    (void)r; (void)address; (void)cached; (void)value; (void)mask;
+#else
+    if (cached || !mask ||
+        (r->mi && (r->mi->regs[MI_INIT_MODE_REG] & 0x80))) return 0;
+    if (!r4300_can_post_rdram_write(r, address, (uint32_t)mask ? 8 : 4)) return 0;
+
+    unsigned cycles = r->cache_timing ? R4300_UNCACHED_DATA_CYCLES :
+        r4300_off_ram_cycles(r->fast_memory_timing);
+    r4300_write_buffer_post(r, r4300_bus_cycles(r, cycles), address, value, mask);
+    return 1;
+#endif
+    return 0;
+}
+
 static osal_force_inline int interp_write_aligned_word(struct r4300_core* r4300,
                                                        uint64_t effective,
                                                        uint32_t value,
@@ -207,6 +225,9 @@ static osal_force_inline int interp_write_aligned_word(struct r4300_core* r4300,
     if (!interp_resolve_address(r4300, effective, 1, &address, &cached)) return 0;
 
     if (interp_reverse_endian(r4300)) address ^= 4;
+
+    if (interp_post_rdram_write(r4300, address & ~UINT32_C(3), cached,
+        (uint64_t)value << 32, (uint64_t)mask << 32)) return 1;
 
     /* Translation is complete: a clear physical-page bit means no decoded
      * instruction can be invalidated by this store. Page generations still
@@ -237,6 +258,7 @@ static osal_force_inline int interp_write_aligned_dword(struct r4300_core* r4300
     if (!interp_resolve_address(r4300, effective, 1, &address, &cached)) return 0;
 
     address &= ~UINT32_C(7);
+    if (interp_post_rdram_write(r4300, address, cached, value, mask)) return 1;
     uint32_t code_page = (address & UINT32_C(0x1fffffff)) >> 12;
     if (INTERP_MEM_UNLIKELY(r4300->cached_code_pages != NULL &&
         ((r4300->cached_code_pages[code_page >> 6] >> (code_page & 63)) & 1)))

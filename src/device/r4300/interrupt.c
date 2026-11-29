@@ -111,7 +111,9 @@ static void insert_interrupt_event(struct cp0* cp0, int type, uint32_t count, in
     event->data.type = type;
     event->data.deadline = deadline;
 
-    if (cp0->q.first == NULL || deadline < cp0->q.first->data.deadline)
+    /* Retire same-tick CPU writes before an RCP event samples RDRAM. */
+    if (cp0->q.first == NULL || deadline < cp0->q.first->data.deadline ||
+        (type == CPU_WRITE_EVT && deadline == cp0->q.first->data.deadline))
     {
         event->next = cp0->q.first;
         cp0->q.first = event;
@@ -119,7 +121,8 @@ static void insert_interrupt_event(struct cp0* cp0, int type, uint32_t count, in
     else
     {
         e = cp0->q.first;
-        while (e->next != NULL && e->next->data.deadline <= deadline)
+        while (e->next != NULL && (e->next->data.deadline < deadline ||
+            (type != CPU_WRITE_EVT && e->next->data.deadline == deadline)))
             e = e->next;
 
         event->next = e->next;
@@ -147,6 +150,18 @@ void add_interrupt_event(struct cp0* cp0, int type, unsigned int delay)
 {
     const uint32_t count = cp0->regs[CP0_COUNT_REG] + delay;
     insert_interrupt_event(cp0, type, count, cp0->count_clock + delay);
+}
+
+void r4300_write_buffer_reschedule(struct r4300_core* r)
+{
+    struct cp0* cp0 = &r->cp0;
+    remove_event(&cp0->q, CPU_WRITE_EVT);
+    if (r->write_buffer_pending) {
+        unsigned shift = cp0_cpu_clock_shift(cp0);
+        int64_t deadline = (r->write_buffer_end[0] + (1u << shift) - 1) >> shift;
+        uint32_t count = cp0->regs[CP0_COUNT_REG] + (uint32_t)(deadline - cp0->count_clock);
+        insert_interrupt_event(cp0, CPU_WRITE_EVT, count, deadline);
+    } else update_next_interrupt(cp0);
 }
 
 void add_interrupt_event_count(struct cp0* cp0, int type, unsigned int count)
@@ -272,6 +287,8 @@ int save_eventqueue_infos(const struct cp0* cp0, char *buf)
 
     for (e = cp0->q.first; e != NULL; e = e->next)
     {
+        /* Reconstructed from the CPU's exact-clock deadlines on load. */
+        if (e->data.type == CPU_WRITE_EVT) continue;
         memcpy(buf + len    , &e->data.type , 4);
         memcpy(buf + len + 4, &e->data.count, 4);
         len += 8;
@@ -399,6 +416,8 @@ void nmi_int_handler(void* opaque)
     struct r4300_core* r4300 = &dev->r4300;
     uint32_t* cp0_regs = r4300_cp0_regs(&r4300->cp0);
 
+    if (r4300->write_buffer_count)
+        r4300_write_buffer_wait(r4300);
     reset_pif(&dev->pif, 1);
 
     // setup r4300 Status flags: reset TS and SR, set BEV, ERL, and SR
@@ -545,6 +564,11 @@ void gen_interrupt(struct r4300_core* r4300)
         case RSP_DMA_EVT:
             remove_interrupt_event(&r4300->cp0);
             call_interrupt_handler(&r4300->cp0, 11);
+            break;
+
+        case CPU_WRITE_EVT:
+            r4300_write_buffer_retire(r4300,
+                (uint64_t)r4300->cp0.q.first->data.deadline << cp0_cpu_clock_shift(&r4300->cp0));
             break;
 
         default:

@@ -834,8 +834,15 @@ static inline uint64_t rdp_timing_span(struct rdp_timing* t, struct rdp_timing_v
     /* A depth read followed by color/Z stores must activate the color row
      * without an earlier color fetch. Expose one/two extra clocks per
      * conflicting buffer in one/two-cycle mode, respectively. */
-    if (color_write && depth_read && depth_write && !color_read && t->fb_size == 2)
-        bus += (row_clocks / 3) * (1u + t->cycle_type);
+    if (color_write && depth_read && depth_write && !color_read) {
+        if (t->fb_size == 2)
+            bus += (row_clocks / 3) * (1u + t->cycle_type);
+        /* Estimate the store-to-read handoff between conflicting RGBA32
+         * buffers when the two-cycle pipeline also updates Z. The first
+         * buffer has no preceding store. */
+        if (t->fb_size == 3 && t->cycle_type == 1 && row_clocks > 3)
+            bus += 4 * (row_clocks / 3 - 1);
+    }
     bus += segments * 3 * turnarounds;
     uint64_t bank_overlap = 0;
     /* Aggregate write-buffer overlap, constrained by console RGBA16 tests.
