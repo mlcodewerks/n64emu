@@ -32,6 +32,9 @@ static DWORD WINAPI timeout(void *unused) {
     __typeof__(&n) p_##n = (__typeof__(&n))SYMBOL(library, #n);                                    \
     CHECK(p_##n)
 static unsigned videos;
+static unsigned memory_map_updates, memory_regions;
+static struct retro_memory_descriptor memory_map[3];
+static bool memory_map_supported = true, disable_expansion_pak;
 static void log_message(enum retro_log_level level, const char *format, ...) {
     if (level < RETRO_LOG_ERROR)
         return;
@@ -41,6 +44,17 @@ static void log_message(enum retro_log_level level, const char *format, ...) {
     va_end(args);
 }
 static bool environment(unsigned command, void *data) {
+    if (command == RETRO_ENVIRONMENT_SET_MEMORY_MAPS) {
+        const struct retro_memory_map *map = data;
+        ++memory_map_updates;
+        if (!memory_map_supported || map->num_descriptors > sizeof(memory_map) / sizeof(memory_map[0]))
+            return false;
+        memory_regions = map->num_descriptors;
+        memset(memory_map, 0, sizeof(memory_map));
+        if (memory_regions)
+            memcpy(memory_map, map->descriptors, memory_regions * sizeof(memory_map[0]));
+        return true;
+    }
     if (command == RETRO_ENVIRONMENT_GET_LOG_INTERFACE) {
         ((struct retro_log_callback *)data)->log = log_message;
         return true;
@@ -51,6 +65,8 @@ static bool environment(unsigned command, void *data) {
             v->value = "softrdp";
         else if (!strcmp(v->key, "wtfn64_hle"))
             v->value = "off";
+        else if (!strcmp(v->key, "n64emu_disable_expansion_pak"))
+            v->value = disable_expansion_pak ? "enabled" : "disabled";
         else
             return false;
         return true;
@@ -102,6 +118,7 @@ int main(int argc, char **argv) {
     LOAD(retro_deinit);
     LOAD(retro_load_game);
     LOAD(retro_run);
+    LOAD(retro_reset);
     LOAD(retro_unload_game);
     LOAD(retro_get_memory_size);
     LOAD(retro_get_memory_data);
@@ -126,13 +143,49 @@ int main(int argc, char **argv) {
     game.data = rom;
     game.size = sizeof(rom);
     CHECK(p_retro_load_game(&game));
+    CHECK(memory_map_updates == 1 && memory_regions == 3);
+    void *rdram = p_retro_get_memory_data(RETRO_MEMORY_SYSTEM_RAM);
+    CHECK(rdram && p_retro_get_memory_size(RETRO_MEMORY_SYSTEM_RAM) == 0x800000);
+    CHECK(*(const uint32_t *)rdram == 0 && ((const uint32_t *)rdram)[0x1fffff] == 0);
+    const size_t addresses[] = {0, 0x80000000, 0xa0000000};
+    const uint16_t endian_test = 1;
+    const uint64_t required_flags = RETRO_MEMDESC_SYSTEM_RAM | RETRO_MEMDESC_ALIGN_4 | RETRO_MEMDESC_MINSIZE_4;
+    for (unsigned i = 0; i < memory_regions; ++i) {
+        const struct retro_memory_descriptor *region = &memory_map[i];
+        CHECK(region->ptr == rdram && region->start == addresses[i] && region->len == 0x800000);
+        CHECK(region->flags == (required_flags | (*(const uint8_t *)&endian_test ? 0 : RETRO_MEMDESC_BIGENDIAN)));
+        CHECK(!region->select && !region->disconnect && !region->offset);
+    }
+    CHECK(!p_retro_load_game(&game) && memory_map_updates == 1);
     p_retro_run();
     p_retro_run();
     CHECK(videos >= 2);
-    CHECK(p_retro_get_memory_size(RETRO_MEMORY_SYSTEM_RAM) == 0x800000);
-    CHECK(p_retro_get_memory_data(RETRO_MEMORY_SYSTEM_RAM));
+    p_retro_reset();
+    p_retro_run();
+    CHECK(p_retro_get_memory_data(RETRO_MEMORY_SYSTEM_RAM) == rdram && memory_map_updates == 1);
+    p_retro_unload_game();
+    CHECK(memory_map_updates == 2 && memory_regions == 0);
+    CHECK(!p_retro_get_memory_data(RETRO_MEMORY_SYSTEM_RAM));
+
+    game.size = 0;
+    CHECK(!p_retro_load_game(&game) && memory_map_updates == 2);
+    game.size = sizeof(rom);
+    disable_expansion_pak = true;
+    CHECK(p_retro_load_game(&game) && memory_map_updates == 3 && memory_regions == 3);
+    for (unsigned i = 0; i < memory_regions; ++i) {
+        CHECK(memory_map[i].len == 0x400000);
+        CHECK(memory_map[i].ptr == p_retro_get_memory_data(RETRO_MEMORY_SYSTEM_RAM));
+    }
+    p_retro_deinit();
+    CHECK(memory_map_updates == 4 && memory_regions == 0);
+
+    memory_map_supported = false;
+    p_retro_init();
+    CHECK(p_retro_load_game(&game) && memory_map_updates == 5);
+    CHECK(p_retro_get_memory_size(RETRO_MEMORY_SYSTEM_RAM) == 0x400000);
     p_retro_unload_game();
     p_retro_deinit();
-    puts("libretro load, portable CPU/VI execution, RAM and unload checks passed.");
+    CHECK(memory_map_updates == 5);
+    puts("libretro load, portable CPU/VI execution, 4/8 MiB memory maps and unload checks passed.");
     return 0;
 }

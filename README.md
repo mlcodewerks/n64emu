@@ -27,7 +27,8 @@ This includes:
 Many bits of info was gleaned from CEN64 and Ares. \
 SoftRDP is used for the RDP renderer. RSP emulator derived from parallel-rsp. \
 Many thanks to the authors of these emulators. \
-Thanks to [LongplayArchive](https://www.youtube.com/user/Longplayarchive) for the useful NTSC N64 hardware reference behaviour recordings.
+Thanks to [LongplayArchive](https://www.youtube.com/user/Longplayarchive) for the useful NTSC N64 hardware reference behaviour recordings. \
+Thanks also to kev4cards for the verified-as-hardware YouTube recordings for real game analysis.
 
 This emulator fork is based on  **very** extensive tests such as:
 - Lemmy's nemu64-test
@@ -80,11 +81,20 @@ Explicit `CC`, `CXX` and `CROSS_COMPILE` overrides remain supported.
 The Linux aliases use the host compiler with `-m64` or `-m32`; the existing
 `platform=unix ARCH=x86_64` and `platform=unix ARCH=i686` forms also work.
 
+Libretro frontends that support memory maps can inspect active RDRAM at
+physical address `0x00000000` and through its `0x80000000` and `0xA0000000`
+aliases. The map exposes aligned 32-bit words in host byte order and reflects
+the loaded content's 4 MiB or 8 MiB memory configuration.
+
 ### Compatibility hacks
 
 
 Open **Settings → Core → Hacks** in standalone or **Core Options → Hacks**
-in RetroArch. All four settings take effect when content restarts.
+in RetroArch. These settings take effect when content restarts.
+
+**Cycle timing** (`n64emu_cycle_timing`) defaults to On, which models CPU
+caches and pipeline interlocks. Off uses a fixed CPU RAM timing estimate.
+Both modes retain RCP timing.
 
 **RDP resolution scale** supports 1x, 2x, or 4x. Restart the game to apply it.
 

@@ -70,7 +70,8 @@ int main(int argc, char **argv)
     }
     for (unsigned i = 0; i < n64emu_option_count(); ++i) {
         CHECK(n64emu_get_option(i, &option));
-        if (!strcmp(option.key, "n64emu_cpu_overclock") || !strcmp(option.key, "n64emu_rdp_scale") ||
+        if (!strcmp(option.key, "n64emu_cycle_timing") || !strcmp(option.key, "n64emu_cpu_overclock") ||
+            !strcmp(option.key, "n64emu_rdp_scale") ||
             !strcmp(option.key, switches[0]) || !strcmp(option.key, switches[1]))
             CHECK(option.category && !strcmp(option.category, "hacks"));
         else CHECK(option.category == NULL);

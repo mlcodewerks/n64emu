@@ -67,8 +67,8 @@ static bool environment(unsigned command, void *data)
             if (!strcmp(d->key, "n64emu_cycle_timing")) {
                 assert(!strcmp(d->default_value, "on")); ++timing_registered;
                 assert(d->values[2].value==NULL);
-            }
-            if (!strcmp(d->key, "n64emu_cpu_overclock")) {
+                assert(d->category_key && !strcmp(d->category_key, "hacks"));
+            } else if (!strcmp(d->key, "n64emu_cpu_overclock")) {
                 assert(!strcmp(d->default_value, "1x") && !strcmp(d->values[1].value, "2x"));
                 assert(d->category_key && !strcmp(d->category_key, "hacks"));
             } else if (!strcmp(d->key, "n64emu_ignore_tlb_exceptions") ||

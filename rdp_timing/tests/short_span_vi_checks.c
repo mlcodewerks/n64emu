@@ -242,6 +242,32 @@ static unsigned shared_bank_checks(void)
     assert(!shared_bank_read_response(&t, 0, color, color + 8, 1, 1)); ++checks;
     assert(!shared_bank_read_response(&t, 0, color, UINT64_C(0x210000) * 8, 1, 1)); ++checks;
     assert(!shared_bank_read_response(&t, UINT64_MAX, color, depth, 1, 1)); ++checks;
+    for (unsigned fast = 0; fast < 2; ++fast) {
+        struct rdp_timing span = t;
+        span.cycle_type = 1;
+        span.words[0] = 0x0fu << 24;
+        span.modes = 0x70;
+        span.vi_elapsed = 27;
+        span.overlap_span_startup = fast;
+        uint64_t clocks = buffered_span_cost(&span, 0, 8, color, depth, 1, 1, 1, 1);
+        assert(clocks == 2 * RDP_SHARED_BANK_BUFFERED_TRIANGLE_RESPONSE + 9 &&
+            !span.span_fraction); ++checks;
+
+        /* A wide span still waits for all reserved memory service. */
+        clocks = buffered_span_cost(&span, 0, 64, color, depth, 1, 1, 1, 1);
+        assert(clocks == 354 && span.span_fraction == 103); ++checks;
+
+        span.span_fraction = 0;
+        span.atomic_primitive = 1;
+        clocks = buffered_span_cost(&span, 0, 8, color, depth, 1, 1, 1, 1);
+        assert(clocks == 233 && span.span_fraction == 199); ++checks;
+
+        span.span_fraction = 0;
+        span.atomic_primitive = 0;
+        span.words[0] = 0x24u << 24;
+        clocks = buffered_span_cost(&span, 0, 8, color, depth, 1, 1, 1, 1);
+        assert(clocks == 233 && span.span_fraction == 199); ++checks;
+    }
     vi[1] = 0x100000;
     assert(!shared_bank_read_response(&t, 0, color, depth, 1, 1)); ++checks;
     /* The current source row, rather than ORIGIN alone, selects the bank. */
@@ -343,9 +369,9 @@ static unsigned single_cycle_feedback_checks(void)
     static const struct {
         unsigned op, modes, pixels, atomic, on, off;
     } cases[] = {
-        {0x0e, 0x504240,  8, 0, 80, 80},
+        {0x0e, 0x504240,  8, 0, 83, 83},
         {0x0e, 0x504240,  9, 0, 64, 58},
-        {0x0c, 0x504240, 16, 0, 54, 48},
+        {0x0c, 0x504240, 16, 0, 49, 46},
         {0x0c, 0x504240, 17, 0, 64, 58},
         {0x0e, 0x504240,  8, 1, 64, 64},
         {0x0e, 0x504248,  8, 0, 64, 58},
@@ -386,6 +412,78 @@ static unsigned single_cycle_feedback_checks(void)
     t.vi_regs = same_pitch;
     assert(span_cost(&t, 0, 0, 8) == 64);
     return 2 * i + 3;
+}
+
+static unsigned split_bank_coverage_recovery_checks(void)
+{
+    static const struct {
+        unsigned op, modes, pixels, write_depth, atomic, depth, on, off;
+    } cases[] = {
+        {0x0f, 0xc8112078u,  8, 1, 0, 0x1900000, 170, 135},
+        {0x0f, 0xc81049d8u,  8, 0, 0, 0x1900000, 171, 155},
+        {0x0f, 0xc8112478u,  8, 1, 0, 0x1900000, 135, 135},
+        {0x0f, 0xc8112070u,  8, 1, 0, 0x1900000, 135, 135},
+        {0x0f, 0xc8112078u, 33, 1, 0, 0x1900000, 158, 158},
+        {0x0f, 0xc8112078u,  8, 1, 1, 0x1900000, 135, 135},
+        {0x24, 0xc8112078u,  8, 1, 0, 0x1900000, 135, 135},
+        {0x0f, 0xc8112078u,  8, 1, 0, 0x1101000, 113, 113},
+        {0x0f, 0xc8112078u,  8, 1, 0, 0x2100000, 113, 113},
+        {0x0f, 0xc8113078u,  8, 1, 0, 0x1900000, 221, 213},
+        {0x0f, 0xc8113078u,  8, 1, 1, 0x1900000, 135, 135},
+        {0x0f, 0xc8113078u,  8, 1, 0, 0x2100000, 113, 113},
+    };
+    unsigned checks = 0;
+    for (unsigned off = 0; off < 2; ++off)
+    for (unsigned i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+        struct rdp_timing t;
+        memset(&t, 0, sizeof(t));
+        t.words[0] = cases[i].op << 24;
+        t.cycle_type = 1;
+        t.fb_size = 2;
+        t.modes = cases[i].modes;
+        t.atomic_primitive = cases[i].atomic;
+        t.overlap_span_startup = off;
+        uint64_t actual = buffered_span_cost(&t, 0, cases[i].pixels,
+            UINT64_C(0x1100000), cases[i].depth, 1, 1, 1, cases[i].write_depth);
+        assert(actual == (off ? cases[i].off : cases[i].on));
+        ++checks;
+    }
+    return checks;
+}
+
+static unsigned narrow_one_cycle_setup_checks(void)
+{
+    static const uint32_t interlaced[14] = {0x42, 0, 640};
+    struct rdp_timing t;
+    memset(&t, 0, sizeof(t));
+    t.words[0] = 0x0eu << 24;
+    t.length = rdp_timing_packet_words(t.words[0]);
+    t.vi_elapsed = t.length / 2 + 1;
+    t.fb_size = 2;
+    t.fb_width = 320;
+    t.vi_regs = interlaced;
+    uint64_t unblended = span_cost(&t, 0, 0, 8);
+    t.vi_elapsed = t.length / 2 + 1;
+    t.span_fraction = 0;
+    t.modes = 0x4000;
+    assert(span_cost(&t, 0, 0, 8) + 2 == unblended);
+    t.vi_elapsed = t.length / 2 + 1;
+    t.span_fraction = 0;
+    t.overlap_span_startup = 1;
+    assert(span_cost(&t, 0, 0, 8) + 3 == unblended);
+
+    for (unsigned off = 0; off < 2; ++off) {
+        memset(&t, 0, sizeof(t));
+        t.words[0] = 0x0bu << 24;
+        t.modes = 0x504a50u;
+        t.overlap_span_startup = off;
+        assert(buffered_span_cost(&t, 0, 16, 0x1100000, 0x2100000, 1, 1, 1, 0) == 143);
+        assert(buffered_span_cost(&t, 0, 17, 0x1100000, 0x2100000, 1, 1, 1, 0) == 113);
+        assert(buffered_span_cost(&t, 0, 16, 0x1100000, 0x1900000, 1, 1, 1, 0) == 113);
+        t.words[0] = 0x0fu << 24;
+        assert(buffered_span_cost(&t, 0, 16, 0x1100000, 0x2100000, 1, 1, 1, 0) == 113);
+    }
+    return 10;
 }
 
 static unsigned interlaced_store_and_compare_checks(void)
@@ -586,6 +684,8 @@ int main(void)
     checks += readback_span_startup_checks();
     checks += rgba32_depth_turnaround_checks();
     checks += single_cycle_feedback_checks();
+    checks += split_bank_coverage_recovery_checks();
+    checks += narrow_one_cycle_setup_checks();
     checks += interlaced_store_and_compare_checks();
     checks += vertical_scanout_checks();
     checks += scanout_filter_checks();

@@ -1316,11 +1316,20 @@ The existing response can cover the extra work; it is not charged again after
 the maximum. One-cycle, single-read, same-bank and independent-device service
 retain their old rates. Bank-crossing spans still use the conservative fallback.
 
-The live three-client same-bank read response estimate is 95 clocks per read
-stream, with its row, bank, enabled-scanout and vertical-phase guards retained.
-This bound and the exposed turnaround are aggregate recording calibrations,
-not independent measurements of per-request hardware latency. No ROM identity,
-test number, framebuffer dimensions or CPU-profile flag selects these estimates.
+The live three-client same-bank read response estimate uses 95 clocks per read
+stream for the pre-arbitration floor. Buffered, non-atomic two-cycle triangles
+let VI-arbitrated transfers satisfy a 77-clock floor under the same row, bank,
+enabled-scanout and vertical-phase guards. Both estimates come from aggregate
+recordings. Lowering the buffered floor from 89 to 77 clocks brings the
+Batman Beyond Gotham Air & Space cinematic from 11.567 to 10.865 seconds
+with Cycle Timing On and from 11.533 to 10.798 seconds with it Off. The
+corresponding NTSC capture spans 10.744 seconds. Two 57-second Knife Edge
+captures place the replay on opposite sides of the recorded duration.
+The spans shorten by 134 and 184 ms with Cycle Timing On and by 267 ms
+with it Off. This improves one fit and worsens the other. The shorter
+floor is selected by the command, buffering and memory access pattern
+in both CPU timing profiles.
+https://youtu.be/-IvYoeQcEu8
 
 The source and standalone headers remain byte-identical. All 200 original
 hardware counter bounds pass through the host transport. C99/C++11 checks cover
@@ -1356,3 +1365,912 @@ Tile and palette loads use the source geometry and transfer phases in section
 17.6. Copy mode uses the framebuffer alignment and throughput in section 4.
 Constant primitive Z can prove a triangle rejects all writes. The span then
 retains its scheduled reads and leaves existing depth proofs in place.
+
+
+21. VIRTUAL CHESS 64 AND SP DMA FOLLOW-UP (2026-11-28)
+-----------------------------------------------------
+
+The 60 fps Virtual Chess 64 longplay at https://youtu.be/zR5Pf_jxQzA provides
+visual landmarks. The capture does not expose guest DMA or DPC timestamps.
+The emulator replay uses the USA ROM and identical inputs in both modes. It
+runs for 1,400 VI fields and reaches the 3D board. The early change to
+59.826097857 Hz occurs at field 540 in On and field 537 in Off. The return to
+59.940052329 Hz occurs at field 945 in both. The 3.50-second animated logo
+landmark in the capture matches the same field in both emulator modes with a
+frame correlation of 0.940. Absolute times after the title depend on the
+input sequence, including menu confirmation and piece movement.
+
+The trace completed all 782 decoded FullSync deadlines in On and all 740 in
+Off. Neither replay encountered an already queued DP event at a decoded fence
+or an RSP DMA request while CPU DMA was busy. The largest decoded fence latency
+was 2,224,189 COUNT ticks in On and 2,184,846 in Off. These are model values
+that can be investigated with an instrumented hardware run.
+
+Archived recordings were matched by frame correlation and aligned using VI
+rate changes. The table gives mean absolute residual in seconds after
+subtracting each mode's median offset. It uses common landmarks with
+correlation at least 0.80 and separation at least 0.008.
+
+Recording                   Landmarks    On       Off
+Body Harvest                         9    0.446    0.426
+Body Harvest alternative            16    0.415    0.383
+Beetle Adventure Racing             11    5.324    4.756
+Beetle recording 3                  15    0.843    1.372
+Earthworm Jim 3D                     15    0.259    0.144
+Knife Edge                           9    0.435    0.145
+Knife Edge alternative              14    0.374    0.490
+The Muscular Demo                    10    0.068    0.047
+Point Borealis                       6    0.313    0.467
+
+The second Beetle recording and Blues Brothers did not produce enough shared
+landmarks for this table. These fits do not isolate a DMA setup or RDP span
+constant that explains the residuals across both modes. Isolated timing
+questions include delivery within a DMA row and DP interrupt acknowledgement
+when two FullSync fences are outstanding.
+
+SP DMA notification ranges now follow the 24-bit transfer address. A row
+crossing 8 MiB notifies only the mapped prefix. A row crossing 16 MiB notifies
+the mapped suffix starting at zero. Native read and write regressions exercise
+both boundaries and a wholly unmapped row. The RSP cycle charges and RDP
+latency model are unchanged by the coherency fix.
+
+
+22. COMMAND SUPPLY, VI CONTENTION AND FULLSYNC (2026-11-28)
+----------------------------------------------------------
+
+22.1. Replay and measurement
+
+The diagnostic campaign covered 213,600 fields in 22 cold-boot replays of
+11 titles, with the same ROM and scripted inputs in each timing mode. It
+includes MGC 2011, Point Borealis, The Muscular Demo and Emotion Engine.
+Virtual Chess 64 follows the intro through the 3D board. GoldenEye is a
+replay control. The captures are under build/rdp-deep-2026-11-28/runs.
+
+The audit records DPC submission source and bytes, partial packets, status
+and counter observations, packet delivery, command work, VI field clocks,
+decoded FullSync, interrupt enqueue and interrupt service. Work shares use
+62.5 MHz RDP clocks. Idle inside a list counts only time between packets of
+the same FullSync interval while the model waits for another submission. It
+excludes idle before the first packet of a new list. FullSync p95 measures
+from the CPU enqueue timestamp to the raw decoded deadline before the Off
+allowance. These values describe the emulator replay and its model.
+
+22.2. Work and delivery in both timing modes
+
+Each pair is On / Off. Fields are counted per mode. Retrace crossings count
+Off allowances that moved a decoded deadline through a recorded VI boundary.
+
+Title                    Fields    Raw p95 (ms)   Raster (%)   TMEM (%)  Idle in list (%)  Crossings
+Virtual Chess 64          1,400    28.97 / 27.90  94.5 / 94.6   2.9 / 2.9     0.4 / 0.4       10
+Body Harvest             16,400    22.21 / 21.72  96.8 / 96.7   1.0 / 1.0     5.8 / 6.0       11
+Beetle Adventure Racing   8,500    21.88 / 21.43  92.0 / 91.9   5.2 / 5.2     0.6 / 0.8        0
+Knife Edge               12,500    52.74 / 52.09  97.2 / 97.1   1.2 / 1.2     0.3 / 0.3        0
+Earthworm Jim 3D           6,800     7.91 /  7.90  92.2 / 92.3   4.8 / 4.8    30.3 / 30.3       0
+Blues Brothers 2000       6,300    22.32 / 21.82  90.1 / 90.2   2.9 / 2.9     0.1 / 0.1        0
+GoldenEye 007             7,200    12.72 / 14.32  93.6 / 93.7   2.8 / 2.7    19.2 / 17.5       0
+MGC 2011                 11,500    25.62 / 23.99  93.2 / 92.8   4.2 / 4.5     0.1 / 0.1       40
+Point Borealis            8,400     1.92 /  1.80  92.6 / 92.1   5.3 / 5.7    27.5 / 39.6       0
+The Muscular Demo        11,600    19.13 / 18.86  95.5 / 95.3   3.5 / 3.7    14.8 / 16.2      14
+Emotion Engine           16,200     0.39 /  0.35  97.9 / 97.7   0.4 / 0.4    79.9 / 86.5       0
+
+The observer counted 85,983,066 submissions and 197,925 decoded FullSync
+events. It found one fence per submitting window, with zero already-queued
+DP interrupts at those fences. All seven events still pending at capture stop
+had scheduled deadlines beyond the last captured field. The largest per-run
+p95 enqueue-to-service lateness relative to the scheduled deadline was
+58 COUNT ticks, about 1.24 microseconds. The 75 Off allowance crossings were
+concentrated in four titles. All ten Virtual Chess crossings occurred after
+field 945 on the board. Its p95 rose from 3.91 / 3.35 ms in the title and
+transition to 43.27 / 41.72 ms on the board.
+
+The Muscular Demo sends its commands from RSP DMEM over XBUS. It contains
+95,496 / 92,499 partial-packet continuations. Body Harvest uses RDRAM and
+contains 642,014 / 641,895 continuations. The fetch charge in the model is
+below 2% of total work in these captures. The large difference in command
+sources and fragment counts makes command-buffer watermarks a distinct
+measurement target. The programming guide describes independent command DMA
+and an RSP stall when the XBUS command buffer fills. The batch estimator
+approximates fetch cost without modeling those per-word producer stalls.
+
+22.3. Fixed-packet VI and startup sensitivity
+
+On every fourth field, the audit re-evaluated primitive and load packets from
+clones of the same pre-command timing state. One calculation removed the VI
+memory reservations and the VI-dependent shared-bank response. Another
+substituted the opposite mode's span-startup policy. The original state drove
+the emulator. RDP and VI timing traces, interrupt timestamps and PCM matched
+the ordinary replay prefixes in all eight sample runs.
+
+Title                 Sampled packets       VI contribution (%)   Opposite startup (%)
+Virtual Chess 64       154,544 / 144,881       26.50 / 25.93           -2.80 / +3.08
+MGC 2011              586,133 / 598,475       14.93 / 14.93           -3.76 / +3.87
+Point Borealis         111,454 / 105,782       15.26 / 15.23           -1.60 / +1.25
+The Muscular Demo      136,678 /  79,287       17.04 / 16.29           -0.67 / +0.35
+
+The percentages divide the paired cycle difference by original sampled
+cycles. Virtual Chess board packets exposed about 29.5% VI-related work in
+both modes. The title and transition exposed 14.1% / 9.4%. MGC's framebuffer-
+read-enabled raster work ranged from 67.7% / 67.8% around 38–71 s down to
+10.2% / 6.4% around 84–117 s. A full-replay VI bypass also changed command
+counts and scene progression. Its p95 shifts include that scheduling effect.
+Point Borealis and Emotion Engine spent large fractions of their lists waiting
+for commands. Their FullSync durations alone cannot explain their clip drift.
+
+22.4. Video alignment and renderer repeatability
+
+The following are mean absolute landmark residuals in seconds after removing
+one median offset per capture and mode. Common anchors require correlation
+of at least 0.80 and a margin of at least 0.008 over a distant match. The
+Beetle alternate was matched at full framing. Cropping it lost most anchors.
+The Emotion Engine reference was captured from an emulator. Its residuals
+in this section and the wider recheck measure replay agreement only.
+
+Recording                    Common anchors   On       Off
+Virtual Chess 64                    6         0.282    0.276
+MGC 2011                           28         1.178    0.445
+Point Borealis                      6         0.313    0.467
+Emotion Engine (emulator)          23         0.040    0.511
+The Muscular Demo                  10         0.068    0.047
+Knife Edge                         9         0.435    0.145
+Knife Edge alternate               14         0.374    0.490
+Body Harvest                        9         0.446    0.426
+Body Harvest alternate             16         0.415    0.383
+Beetle Adventure Racing            11         5.325    4.756
+Beetle second recording            15         0.346    0.601
+Beetle third recording             14         0.901    1.419
+Earthworm Jim 3D                   15         0.260    0.144
+
+The selected Blues Brothers recording lacked shared identifiable landmarks.
+The Virtual Chess mode-to-mode shift stayed within 0.034 s after removing its
+common offset. MGC favors Off in this video alignment. The two alternate
+Beetle recordings both favor On. These scene fits constrain different parts
+of the model for different titles.
+
+Point Borealis has a separate renderer repeatability issue. Repeating the
+same timing mode and two renderer workers changed 147 of 720 grayscale
+fields in On and 128 in Off. The PCM and the complete RDP, VI and IRQ traces
+matched byte for byte. With one worker, two Off captures matched all 420
+fields, including the previously differing interval after field 312. Visual
+fits for that demo therefore carry a renderer uncertainty in addition to
+the footage alignment uncertainty.
+
+Two additional 420-field Off runs serialized VI scanout while retaining
+parallel rasterization. Eleven fields still differed. Serializing raster
+replay while retaining two-worker VI scanout produced identical grayscale,
+PCM and timing traces in two runs. This isolates the observed variation to
+parallel raster replay in the sampled window. The exact dependency between
+raster workers still needs to be identified.
+
+The raw data and scripts are in build/rdp-deep-2026-11-28. Summary files
+include summary.json, scenes.csv, contrasts.json and visual-landmarks.csv.
+
+Hardware documentation
+https://ultra64.ca/files/documentation/silicon-graphics/SGI_Nintendo_64_RSP_Programmers_Guide.pdf
+https://ultra64.ca/files/documentation/online-manuals/man/pro-man/pro12/12-02.html
+https://ultra64.ca/files/documentation/online-manuals/man-v5-1/n64man/gdp/gDPFullSync.htm
+
+23. USER-SUPPLIED INTRO REFERENCES (2026-11-28)
+
+All traces in this section use the stock emulated CPU clock. Reported field
+numbers are emulator VI fields. Video landmarks use upload presentation
+timestamps, with each emulator timestamp integrated across VI rate changes.
+The video layer observes visible pacing. The command work, interrupt and
+VI measurements come from the corresponding emulator replays.
+
+23.1. Perfect Dark
+
+Hardware recording: https://www.youtube.com/watch?v=dA-BuL_A6WM
+
+Removing the pillarbox bars from the 60 fps upload produces 37 shared
+landmarks from 6 to 90 s. The mean absolute residual is 0.180 s in On and
+0.566 s in Off after fitting one offset to each mode. The initial VI change
+to 59.940 Hz occurs at field 113 in both. The cinematic change to 59.826 Hz
+occurs at field 2294 in On and 2534 in Off. The hardware clip's 28-to-90 s
+landmarks span 62.130 s in On and 61.997 s in Off. The largest mode effect in
+the clip is entry into the building cinematic. Pace inside that segment is
+close in both modes.
+
+The logo and building windows have different RDP workloads. The logo window
+gets 67–69% of command bytes from the CPU via RDRAM. Its raw FullSync p95 is
+10.99 / 10.39 ms. The building window gets 99% / 80% from the RSP via RDRAM,
+with a 40.07 / 41.12 ms p95 and 16.2% / 12.1% command starvation within lists.
+The Off allowance crosses zero VI boundaries in the logo window and 76 in
+the building window. A diagnostic Off replay removed the allowance and
+entered 20 fields earlier, at field 2514. That recovers about a third of a
+second of the four-second entry difference. The earlier RSP/CPU submission
+sequence and the guest's transition logic remain relevant to that gap.
+
+23.2. Beetle Adventure Racing
+
+Definitive recording: https://www.youtube.com/watch?v=pUaYkDMrIIQ
+
+The 29.97 fps upload contains the Volkswagen and EA logos, the Action,
+Adventure, Excitement and Thrills montage, and the title. The emulator's
+cold run pauses at the Controller Pak selection. The existing replay accepts
+the prompt with A at fields 200–219 and reaches the same montage. Comparing
+full frames preserves more landmarks than cropping the upload. For this
+clip, the accepted common montage anchors have correlation at least 0.53,
+a distant-match margin of at least 0.03, and plausible offsets of 5.5–9.5 s
+in On or 5.5–10.5 s in Off. The lower correlation threshold reflects the
+capture framing and analogue differences and limits precision of the fit.
+
+The 26 common anchors from 17 to 86 s establish a median offset of +7.222 s
+for On and +7.910 s for Off. Residuals are 0.164 s and 0.672 s respectively.
+The modes agree at the first anchor. At the last anchor, Off is 1.655 s
+later than On. The second and third earlier clips are independent checks
+and also favor On on their matched excerpts.
+
+All matched montage command bytes come from the RSP via RDRAM. Two-cycle
+triangles consume 82–88% of modeled work, and idle time inside lists is
+0.91–1.62%. The first-half raw FullSync p95 is 19.33 / 18.54 ms and the
+second-half p95 is 15.85 / 17.38 ms. The Off allowance adds at most 1.164 ms
+and crosses zero VI boundaries over the matched montage. That bounds its
+direct effect on retrace delivery. The traces also show more completed
+lists in Off in these windows. A global raster correction would mix that
+guest submission difference with the apparent footage drift.
+
+Diagnostic Off runs reused the same prompt input. Removing the interrupt
+allowance changed the mean absolute residual from 0.700 s to 0.692 s over
+26 shared anchors. Two increasingly complete VI bypasses raised residuals
+from 0.460 s to 0.470 s and 0.532 s over their 16 shared anchors with stock
+Off. Their shorter shared interval means those numbers describe only that
+interval. The definitive upload supports the measured On pacing as a
+calibration target and provides little support for those Off adjustments.
+
+23.3. Body Harvest
+
+Definitive recording: https://www.youtube.com/watch?v=g5yWz5epGRY
+
+The 29.97 fps upload provides 80 common landmarks from 3 to 231 s over
+the opening text crawl, alien attack and the ship sequence. The median
+offset is +16.941 s On and +16.958 s Off. After removing those offsets,
+mean absolute residuals are 0.605 s and 0.585 s. The endpoint difference
+is three emulator fields. Both older uploads show similar mode agreement.
+
+The first and second halves have 4,490 / 4,491 and 3,905 / 3,904 FullSyncs.
+All command bytes come from the RSP via RDRAM. The composition changes
+from about 69% one-cycle triangles and 22% rectangles in the first half
+to 90% one-cycle triangles and 3% rectangles in the second. Raw FullSync
+p95 is 24.53 / 24.01 ms and 22.29 / 21.84 ms respectively. Off moves eleven
+delivery boundaries past a retrace in the first half and zero in the
+second. The trace differences have little effect on this clip's overall
+scene progression.
+
+The landmark CSVs and followup-metrics.log are under
+build/rdp-deep-2026-11-28. The uploads establish per-scene pacing constraints
+for future timing fits. The available timestamps cannot uniquely identify
+an RSP DMA or per-command RDP latency correction.
+
+24. SUB-TICK RCP DEADLINES AND CONFORMANCE (2026-11-28)
+
+CPU-initiated SP DMA now carries its quarter-COUNT remainder through a
+continuous FIFO. Two queued 16-byte requests use 20 RSP clocks, which
+complete at 15 COUNT ticks. Rounding each request independently gave 16.
+The CPU still observes each event at an integer COUNT tick. DMA restart
+after an idle period establishes a new phase.
+
+RSP reads of DPC_STATUS now use the RDP pipe's fractional FullSync deadline.
+The RSP can observe retirement on its actual modeled clock edge even when
+the CPU interrupt must wait for the next COUNT tick. This changes the
+status boundary by at most three quarter ticks. For a renderer-reported
+fence without a decoded FullSync, the fallback now uses the submission's
+scheduled RSP slice time relative to the current CPU clock. A continued
+slice that begins 20 COUNT ticks in the future contributes those 20 ticks,
+in addition to its own issue time. A submission from an already elapsed
+slice avoids charging time already consumed. Both fractions survive save
+and load using previously reserved bytes. Older states start these phases
+at zero.
+
+Virtual Chess through field 1,400 and Perfect Dark, Body Harvest and Beetle
+Adventure Racing through field 3,000 produced the same scanout and PCM as
+the preceding release in both timing modes. These replays exercise the
+established timing fits.
+Quarter-tick phase and fallback deadlines are also covered by synthetic
+RSP DMA and DPC register tests.
+
+MGC 2011 and The Muscular Demo also matched the earlier 3,000-field scanout
+and PCM captures in both modes. Point Borealis reproduced its previously
+recorded parallel raster variation while PCM remained identical. The
+single-worker Off replay matched the earlier 420 fields and PCM exactly.
+
+The nemu64-test suite uses revision 9a8b9f7d94ee2f6f57d7feed70c98c22cdc30e6c.
+At the stock clock, x86, x64, ARMv7, AArch64 and the portable CPU/RSP build
+passed all 6,259 Base, Timing, Cycle and CP0-hazard cases in Cycle Timing On.
+The portable CPU now snapshots each filled I-cache line before a subsequently
+committed store can change RAM. This resolves nine Base and six Cycle failures.
+Off executes the 4,637 Base cases. Alignment exceptions for CACHE now work
+in Off, reducing failures from 266 to 264. The other Base failures exercise
+the cache and floating-point status behavior of that profile.
+
+The x86 and x64 JITs also execute with the 2x and 4x COUNT dividers. Their
+On replays passed 4,633 Base cases at each multiplier. The four differences
+measure the cartridge write latch after a fixed number of CPU iterations.
+At higher guest CPU rates, those iterations can finish before the fixed
+cartridge-bus decay interval. The scaled COUNT write-forwarding window
+now covers the entire first tick, keeping the old COUNT value from becoming
+visible between forwarding and the first increment. ROM-free generated-code
+tests compare clock, register, PC and interrupt results against the precise
+executor at both multipliers in both timing modes.
+
+Full-system ARM Linux runs exposed an ARMv7 scanout crash while generating VI
+noise. Four 16-bit samples can start on any sample boundary, but the previous
+NEON store required eight-byte alignment. The byte-vector store preserves all
+eight bytes and works at each sample alignment. The scanout unit now checks
+four offsets, including bytes outside the write range, and passes on ARMv7.
+
+ARMv7 now executes the scalar single/double width conversions inside its
+controlled FPSCR transaction. This restores both inexact and underflow for
+CVT.S.D and preserves directed rounding when the operand is too small for a
+normal float. The native/portable differential check, including four explicit
+tiny positive and negative inputs, passes 147,460 checks in the ARM Linux guest.
+
+ARMv7 and AArch64 at stock clock in Off completed the full Base set, with
+the same 4,373/4,637 result as the Windows backends. ARMv7's focused stock
+On test of the conversion and compare cases passed 474/474. In stock On,
+each ARM backend passed all 627 cases in the architecture-focused ROM.
+ARMv7 and AArch64 at 2x and 4x completed the full On Base set with the same
+four cartridge-latch differences as x86 and x64. The focused ARM
+overclock replays pass all 215 Base cases. Their Timing assertions use the
+stock CPU cycle rate. Generated-code unit checks in both modes cover each
+ARM clock multiplier against the scaled CPU clock, memory waits and event
+deadlines.
+
+Virtual Chess 64 produced scanout and PCM through 600 fields with the x64
+JIT at each of 2x and 4x in both timing modes. A 4x run saved and restored
+at field 95 and continued through field 120.
+
+25. DONKEY KONG 64 RAP AUDIO AND SCENE PACING
+
+Reference: LongplayArchive, Longplay of Donkey Kong 64, qPfMomlCeBk.
+https://www.youtube.com/watch?v=qPfMomlCeBk
+
+The opening 190 seconds were decoded at 30 video samples per second and
+44.1 kHz audio. Rap audio cues were matched separately from the visual cuts.
+The emulator video timestamps use the exact number of stereo frames delivered
+by the core, including the fractional VI rate. The source and emulator are
+aligned by shared audio cues to remove their different startup lengths.
+
+The stock-clock video follows the song by about 0.76 / 0.13 seconds at
+reference second 50 (On / Off), and about 1.50 / 0.98 seconds at second 182.
+The song aligns to within about 10 ms after a fixed offset throughout the
+strong rap audio matches. Repeated visual motifs can give false peaks, so
+these positions use discriminating, independently matched cues. Field-by-field
+audio delivery stayed within 735–738 stereo frames throughout the cold runs.
+
+The ROM writes DAC dividers 16,383 and 2,207 at about 0.501 seconds and
+then keeps the latter through the rap. The sampled AI trace has no idle
+samples after second 17 and nearly all DMA buffers contain 736 stereo frames.
+Moving the refill notification to DMA completion or halving the audio RSP
+task delay reproduced the same rap landmarks through reference second 62.
+Halving the audio task delay also reproduced the same Off run. Reducing only
+the delivery delay for DP interrupts by 25% recovered about 0.13–0.15 seconds
+in On at those mid-rap anchors, with little change in Off. A 2x CPU with
+Cycle Timing On brought the mid-rap anchors close to the normal Off results
+and reduced the gap at second 182 to about 0.85 seconds.
+These probes identify scheduling sensitivity and leave a cold-boot drift
+that cannot be attributed to a measured audio underrun or DAC-rate change.
+
+A DAC divider write now emits the samples already played at the old rate,
+schedules the remaining DMA frames at the new rate, and starts the queued
+descriptor at the current divider. The RCP register test verifies the sample
+split, the two DMA deadlines and the normal queue interrupt.
+
+Loading a save state now clears the queued PCM, pending audio budget and
+resampler history and restores the DAC rate before playback resumes. New
+states preserve the active and queued AI buffer addresses in reserved bytes.
+During the DK Rap, withholding 12 fields of audio callbacks and round-tripping
+a save state previously delivered 9,583 stereo frames in the first resumed
+field. Both timing modes now deliver 737 frames in that field. The first
+10,300 fields of DK64 cold-boot PCM and scanout remained identical in both
+modes. Perfect Dark and Mario Kart 64 also matched their 1,800-field controls.
+Measurements and replay tools are under build/dk-rap-sync-2026-11-28.
+
+26. DONKEY KONG 64 FRAME HANDOFFS AND INDEPENDENT HARDWARE CAPTURE
+
+Cross-check: The Layman Video Gamer, rrA1jccFYbA, recorded via UltraHDMI on an
+N64. The LongplayArchive clip remains the comparison from section 25.
+https://www.youtube.com/watch?v=rrA1jccFYbA
+
+Both sources match the same guest audio to about 10 ms once each run's startup
+offset is removed. They differ in picture timing. The LongplayArchive clip
+advances 4,921 game updates over its seconds 18-182, close to 30 per second.
+The game programs 59.826 VI fields per second during the rap, and ordinarily
+advances one animation update every two fields. The UltraHDMI capture advances
+about 4,898 updates over its own seconds 18-182 and includes irregular holds.
+The LongplayArchive picture is about 0.76 seconds further ahead of its matched
+audio by second 182. A faster VI or retimed DAC would mask this source
+difference while changing the emulated hardware.
+
+At each guest VI, the trace samples the game mode, object timer, framebuffer
+handoff retrace counters, SP and DP timing metrics, and AI timing. The tested
+retail USA ROM is MD5 9EC41ABF2519FC386CADD0731F6E868C. Its scheduler normally
+allows a swap every two retraces, defers a completed frame when it cannot
+accept another swap at the current retrace, and starts audio work separately.
+The rap timer decrements as the main loop builds each new frame.
+
+At 1x, On logged 57 three-retrace handoffs through guest field 11,100, including
+37 of them by field 2,400. Off logged 27, concentrated later. Time between
+audio landmarks stayed stable. Against the UltraHDMI clip, the stock picture
+lags by 740 ms at seconds 50 and 182 in On, and by 117 and 216 ms in Off.
+The 4x/near-immediate-fence probe has no three-retrace handoffs. Its picture
+still trails the LongplayArchive clip by about 0.5 seconds near the end and
+leads the UltraHDMI clip by about 0.25 seconds. RDP delivery alone removes
+18 of the early On misses and does not reproduce the hardware cadence.
+
+An exploratory 64-cycle CPU I-cache contention estimate reduces the early On
+lag substantially at the stock CPU clock. Applying it for the entire game
+makes all three vine control replays miss the far bank. The scene-only version
+also fails the saved-game vine replay at that estimate. These experiments
+remain in the diagnostic data. The core uses the shared timing model.
+
+The field traces, per-fence records and independent A/V alignments are under
+build/dk-rap-clock-2026-11-29.
+
+The hardware replay is available through `rdp_timing/validate_hardware.py`.
+It takes the local NTSC-U `.z64` dump, the linked UltraHDMI video, FFmpeg and a
+Windows core built with `make platform=win64 HEADLESS_BENCHMARK=1`. For the
+640x360 copy of the video, run the following from the repository root.
+
+    python rdp_timing/validate_hardware.py --core n64emu_libretro.dll --rom "Donkey Kong 64 (USA).z64" --reference console.mp4
+
+The replay checks both Cycle Timing modes at 1x, matches the song and the
+picture independently, and records VI, RDP, RSP DMA and AI deadlines. It also
+checks AI FIFO occupancy, divider stability and host sample budgeting. The
+default A/V tolerances cover the observed shared-model residuals. The script
+accepts tighter limits for comparing experimental builds.
+
+27. AI FIFO FEEDBACK IN DK64
+
+The NTSC-U ROM's audio task builder reads AI_LEN at 0x80601F0C, converts the
+active descriptor's remaining bytes to stereo sample frames and normally
+asks the synthesizer for 736 frames. Below 92 frames it can choose a larger
+buffer, and at 277 or more it can choose a smaller one. A two-task cooldown
+limits these corrections. The second AI_LEN read is in the audio thread after
+its task completion. The picture and lyric counters advance in the graphics
+loop, and that loop depends on framebuffer handoffs at VI retrace.
+
+From roughly 17 to 34 guest seconds both timing modes submitted 508 buffers
+of 736 frames and three of 920 frames. Forcing only the guest-visible AI_LEN
+read to zero increased the 920-frame submissions to 170 and produced 41 fewer
+submissions. It disrupted the soundtrack matches. The probe also moved image
+landmarks three fields later at seconds 36, 50 and 62 in the On replay.
+Those landmarks used the unchanged song's epoch. They stayed at the same
+fields in Off. Audio task size can affect the graphics schedule through RSP
+contention, while the game maintains its own rendered-update counter.
+
+The shared AI model now freezes the active byte counter and completion event
+when DMA is disabled. Re-enabling resumes the same descriptor at the DAC's
+sample phase. The register test checks a paused two-entry FIFO, the active
+length mirror, the resumed deadline, FIFO promotion and the interrupt.
+DMA length writes use the final hardware's 18-bit aligned field, and the DAC
+divider uses its 14-bit field. The software FIFO keeps the queued descriptor
+and its original address through both pause and save state.
+https://ultra64.ca/files/documentation/online-manuals/man/header/rcp.htm
+https://gitlab.com/dk64_decomp/dk64
+
+With the shared AI correction, the hardware replay passes in both modes.
+Its song offsets stay constant at 10 ms measurement resolution. A/V lag at
+182 s is 740 ms in On and 216 ms in Off. The 11,400-field raw PCM and scanout
+match the pre-change replay in each mode. DK64 enables AI DMA before starting
+the rap, so the corrected pause path does not alter this cold-boot sequence.
+
+28. GAME AND DEMO RECORDING RECHECK
+
+The wider recheck ran 246,000 fields across 26 stock-clock replays in both
+Cycle Timing modes. Each visual fit removes a single median start offset.
+These figures measure mean absolute landmark residual in seconds.
+
+Recording                  Shared anchors     On        Off
+Perfect Dark                            37    0.180     0.565
+Beetle, definitive                      26    0.164     0.672
+Body Harvest, definitive                 80    0.605     0.584
+Virtual Chess 64                          6    0.282     0.276
+MGC 2011                                 28    1.178     0.445
+Point Borealis                            6    0.313     0.467
+Emotion Engine (emulator)                23    0.040     0.511
+The Muscular Demo                        10    0.068     0.047
+Knife Edge                                9    0.435     0.145
+Earthworm Jim 3D                         15    0.260     0.144
+
+The alternate recordings and all accepted landmarks are in the recalibration
+CSV and JSON under build/dk-rap-clock-2026-11-29. The selected Blues Brothers
+2000 clip yields zero shared anchors with this replay. GoldenEye is a replay
+control. The modes favor different calibrations across the recordings. The
+latest shared AI fix also passed byte-for-byte 1,800-field checks against the
+pre-change scanout, PCM and sample counts in Mario Kart 64, Perfect Dark and
+The Muscular Demo, with both Cycle Timing modes exercised.
+
+29. DK RAP RDP PACKET AND FULLSYNC AUDIT
+
+The observer records each decoded FullSync, the queued and serviced interrupt,
+packet source, primitive work, RDRAM read-response estimate and VI phase. At
+every field it samples the game's framebuffer handoff counters via coherent
+guest reads. The instrumented stock run reproduces the hardware replay's
+11,400-field PCM, grayscale scanout and field timing CSV byte for byte in
+each mode.
+
+Over rap updates 100-599, one-cycle triangles account for 83.4% of modeled
+work in both modes. The exposed RDRAM read-response estimate accounts for
+34.5%. Command fetch consumes 2.3%, with negligible idle gaps inside lists.
+The RSP submits 496 of the 500 fences in each mode. Cycle Timing On has 37
+three-retrace handoffs and Off has zero in this interval. Some On interrupts
+arrive 0.15-1.1 ms after the missed retrace, while others arrive about 12 ms
+after it. The early On misses occur on the decoded deadline itself. They do
+not require the additional Off delivery allowance.
+
+The diagnostic DLLs retain original command submission and sample clocks.
+The first probe charges only 90% of estimated primitive work, leaving loads
+and fixed sync and packet-delivery clocks intact. Two other probes overlap
+primitive packet fetch with raster work or bypass the unbuffered VI service
+adjustment. The focused read-response probe lowers the existing 49-clock
+one-cycle floor to 44 where that floor would otherwise apply.
+
+                                   Three-retrace     Picture minus audio (ms)
+Probe                              On, early          50 s On/Off    182 s On/Off
+Stock                                       37           +740 / +117    +740 / +216
+90% primitive work                           0           +139 /  +76     -13 /  -65
+Primitive fetch overlap                     25           +557 / +117           -
+Unbuffered VI service bypass                35           +707 /  +97           -
+44-clock one-cycle read floor               10           +306 /  +97           -
+
+The 11,400-field runs cover the late cues. Short probes cover the early
+misses and the visual anchor at 62 seconds. A negative difference means the
+picture leads the console capture after matching the song's startup offset.
+
+The 44-clock probe also ran against matched stock replays of Virtual Chess
+64 and MGC 2011. With seven shared Chess anchors, mean absolute landmark
+residual changed from 296 to 298 ms in On and 322 to 317 ms in Off. With 15
+shared MGC anchors, it increased from 566 to 589 ms in On and 458 to 512 ms
+in Off. The saved DK64 vine route reached the far bank at field 3411 with
+the probe versus field 3423 in the stock On replay.
+
+The measurements identify short one-cycle primitive read response as a
+candidate for a hardware microbenchmark. The existing hardware timings for
+wide rectangles primarily constrain steady-state throughput. The model
+keeps its shipping RDP parameters. Raw traces and the independent A/V
+matches are under build/dk-rap-clock-2026-11-29/rdp-study, with comparisons
+in rdp-study-alignment.log and rdp-control.log in the parent directory.
+https://ultra64.ca/files/documentation/online-manuals/man/pro-man/pro12/12-02.html
+https://github.com/Thar0/RDP-Timing-Tests
+
+30. SHORT ONE-CYCLE READ RESPONSE IN GAMEPLAY
+
+The span audit separates buffered RGBA16 traffic by live color/depth clients,
+RDRAM device and bank, and width. It accumulates only the exposed part of
+the default 49-clock floor, after subtracting modeled memory and pixel work.
+During the early DK Rap this represents 31.6% of decoded command work. Dual
+color/depth reads and writebacks on separate RDRAM devices account for 97.3%
+of that exposed cost. About 81% of the cost in this topology comes from
+spans one to four pixels wide. The 44-clock probe restricted to this case
+alone recovers the same 27 early On handoffs as the blanket 44-clock probe.
+
+The alternative keeps the 49-clock floor. It applies that floor after VI
+arbitration for the independent-device dual read/write case. This lets actual
+VI-adjusted transfer work overlap the pipeline latency. The prior calculation
+submitted the raised floor to VI arbitration as if it were all transfer work.
+The same-bank path, split banks on one device, two-cycle draws and the existing
+reduced floor for independent pixel-alpha feedback retain their schedules.
+
+Probe                                      Early On      Picture lag at 50 s     At 182 s
+                                           three-VI      On / Off (ms)           On / Off (ms)
+Stock                                            37      +740 / +117             +740 / +216
+44 clocks on independent dual read/write         10      +306 /  +97               -- /   --
+49 clocks applied after VI arbitration            0      +139 / +117              -63 / -101
+
+Positive values indicate picture lag after matching the song to the UltraHDMI
+capture. The song offsets remain stable within 10 ms. The post-arbitration
+Off replay completed all 11,400 fields. The On audit saved 11,196 scanout
+fields and stopped progressing after the last rap cues. The 182-second
+anchor is in the saved prefix. The cause of that later stall is unconfirmed.
+https://www.youtube.com/watch?v=rrA1jccFYbA
+
+The first Knife Edge canyon, sampled from the playable part of Stage 1,
+exposes the default read floor on only 0.39% of modeled work in either mode.
+The largest contributor is a split-bank compare-only depth path. The earlier
+opening cinematic exposes 9.8% On and 10.9% Off and primarily uses both banks
+of the same device with depth writeback. In the canyon, the adjusted replay
+shifts a landmark by at most three fields in On and one field in Off. After
+one startup offset, average landmark residual is 617 to 621 ms On over 35
+anchors and 277 to 279 ms Off over 23 anchors. The public run and the scripted
+replay have different aiming and firing inputs. The cutscene and first canyon
+therefore constrain separate parts of the model.
+https://www.youtube.com/watch?v=fGYkwGrRTSg&t=231s
+
+The definitive Body Harvest capture ends at the title screen. The supplemental
+Greece Stage 1 clip provides the ship landing, the ground-camera transition,
+and the first playable area. The early local stage is covered by fields
+4880-6399. The default response contributes 0.33% On and 0.35% Off, mostly
+split-bank compare-only depth and color-only feedback. All ten matched
+landing and spawn landmarks stay on the same fields in both modes.
+https://www.youtube.com/watch?v=g5yWz5epGRY
+https://www.youtube.com/watch?v=jAcFHRZ96_c&t=254s
+
+Earthworm Jim 3D is a contrasting gameplay control. Around the first room
+and initial dialogue the default floor contributes 10.5% On and 10.8% Off,
+mostly the same separate-device dual response seen in DK64. Across 23 On
+and 22 Off landmarks, only one On landmark moves by one field. All twelve
+early MGC 2011 landmarks in each mode stay on their original fields.
+https://www.youtube.com/watch?v=tGJG7rDmYfA&t=75s
+
+Blues Brothers 2000 reaches the first prison room in both modes after using
+the on-screen option to continue without a Rumble Pak. In the On replay the
+default floor accounts for 20.6% of work between fields 4700 and 6399. Almost
+96% of that cost is separate-device read/write feedback. The On probe moves
+the 15 shared prison landmarks by at most six fields. The Off replay enters
+the room and advances its dialogue on different input epochs, so a whole-route
+clock fit cannot isolate the RDP change there. The captures include the bunk
+camera, playable room and the first dialogue.
+https://www.youtube.com/watch?v=qXjJ_-2yTcE&t=36s
+
+The saved DK64 vine route rejects both candidates. Stock Cycle Timing Off
+grabs at fields 3102, 3174 and 3249 and lands at 3345. With either the
+five-clock reduction or post-arbitration floor, the same replay misses all
+three grabs. Both probes reach the far bank in On. The timing experiments
+were reverted from the core after this gameplay regression. The research
+traces, input sequences and match CSVs are under
+build/rdp-read-response-2026-11-29.
+
+The short-primitive counter ROM runs 336 cases. It varies triangle widths
+from one to 64 pixels, enables color and depth reads independently, and
+chooses same-bank, split-bank or separate-device addresses. It submits
+serial triangles with PipeSync and queued triangles without it, both during
+blanking and during scanout. Each row reports DPC pipeline and command
+counters and CPU COUNT deltas against an empty FullSync. The ROM and results
+are under build/rdp-read-response-2026-11-29/microbench. The emulator smoke
+completes the matrix. These counter values still require a console run.
+https://github.com/Thar0/RDP-Timing-Tests
+
+31. INDEPENDENT-DEVICE READ FILL IN CYCLE TIMING ON
+
+The short-span trace keys include render mode, triangle opcode, atomic
+primitive mode, segment count, and the RDRAM device and bank targeted by the
+active VI halfline. In the early rap and at the sensitive Off vine boundary,
+the exposed VI stretch in this path has the same render mode (0x00552078),
+textured and shaded Z triangle opcode (0x0f), atomic primitive mode, and VI
+color-bank relationship. Selecting by these flags cannot distinguish the
+two workloads. In the Off vine run, the original model clamps the adjusted
+fence to the retrace at several consecutive handoffs. At field 2797, moving
+the decoded fence about 0.158 ms earlier can release that clamp and change
+the gameplay update cadence. The sampled boundary is especially sensitive
+even though the decoded fence already precedes the retrace by 4.6 ms.
+
+Four early On replays tested where to apply the read floor. The stock model
+missed 37 handoffs. A VI read from another bank or device gave the same
+result. The probe for two or more span buffers left 21 misses, and the
+probe for spans at most two pixels wide left 10. The single-buffer probe
+removed all 37, but shifted the scripted Knife Edge canyon by up to 37
+fields around a route transition. Applying the original floor after VI
+arbitration for all eligible spans gave far smaller Knife Edge shifts.
+
+The core applies the arbitration-first response in Cycle Timing On. An
+RGBA16, one-cycle span with independent color/depth devices and both reads
+and writebacks can cover the default read fill with actual VI-adjusted
+memory service. The completion bound is the greater of that service and
+the read floor. The fast timing profile uses its prior read-response
+placement and FullSync allowance. Both modes still evaluate live scanout
+bank and phase. This uses existing timing policy and RDP state, with no
+ROM checks, savestate fields or frontend configuration changes.
+
+Two independent 11,400-field On traces produced the same A/V landmarks.
+The early three-retrace count fell from 37 to zero. The 50-second picture
+lag fell from 740 to 139 ms. The 182-second cue moved from 740 ms late to
+63 ms early, with an audio offset constant at 10 ms resolution. The prior
+end-of-run stall did not recur in either of these traces. The one-pixel Off
+probe retained the saved vine route but improved the 50-second cue by only
+20 ms. The other tested Off overlap probes still lost the automatic grabs.
+
+The release build traversed the saved DK64 vine route in both profiles,
+including serialization and reload at field 2870. The far bank was reached
+at 3408 On and 3345 Off. The fresh On replays with start inputs at fields
+1750 and 2200 reached the far bank at 3264 and 3705. All three grabs occur
+in every one of these replays.
+
+The independently scheduled 11,400-field Off hardware replay matches the
+previous release byte for byte in scanout, PCM, and the device-timing CSV.
+The Off release replays of Knife Edge, Body Harvest, Earthworm Jim 3D, and
+Blues Brothers 2000 also match their earlier scanout and PCM bytes through
+the scripted gameplay segments.
+
+In the earlier gameplay-control runs with the equivalent read-response
+calculation, the Knife Edge canyon cues move by at most three On fields and
+Body Harvest's Greece landing cues stay on the same fields. Earthworm Jim's
+first room shifts one On landmark by one field. The Blues Brothers prison
+sequence reaches the first room and its matched landmarks shift by up to
+six On fields. The opening MGC 2011 cues stay on their original fields.
+The follow-up On replays reproduce Beetle Adventure Racing (7800 fields),
+Virtual Chess 64 (1400 fields) and The Muscular Demo (4000 fields) byte for
+byte in scanout and PCM. Perfect Dark has 33 common hardware landmarks
+through the tested intro at second 84. They move by at most four fields
+and the residual changes from 123.7 to 123.8 ms. Mario Kart 64 completes the
+2300-field smoke replay.
+
+The Win64 release passes all 6,259 nemu64-test checks. RDP and RCP register
+tests pass. The portable C99 and C++11 tests each pass 372 short-span checks.
+Four 320x240 console-counter cases exercise the nearest wide read/write
+paths with and without scanout. Their eight buffer and pipeline measurements
+remain within the published hardware ranges in each timing mode.
+https://github.com/Thar0/RDP-Timing-Tests
+
+The trace summaries, replay logs and counter outputs are under
+build/dk-rap-fix-2026-11-29. The DK Rap hardware replay uses a 250 ms On
+picture tolerance and a 350 ms Off picture tolerance. The rebuilt headless
+core passes both full replays. The largest measured On error is 161.8 ms,
+and the largest Off error is 226.5 ms. Each replay's audio offset is constant
+at the capture analysis resolution.
+
+32. CYCLE TIMING OFF FULLSYNC AT RETRACE
+
+The Off replay has 27 late three-retrace handoffs after the first scene
+transition. Fourteen correlate with an already-late decoded raster fence.
+The other thirteen occur in a run of small display lists at rap updates
+3711-3723. Their decoded fences precede retrace by 0.61-1.22 ms. The fast
+FullSync allowance reaches the retrace clamp, and the DP interrupt is
+serviced either on the retrace or one CPU COUNT tick after it. The hardware
+capture settles the picture/audio fit independently of the frame count.
+https://www.youtube.com/watch?v=rrA1jccFYbA
+
+The saved vine route also reaches the old clamp. Its decoded fences near
+the sensitive handoff precede retrace by about 3.7-4.6 ms. Earlier broad
+read-response changes advanced those fences and lost the automatic grabs.
+This makes the vine playback a control for any Off timing change.
+
+As a separate diagnostic, the independent-device response can overlap VI
+service for one-pixel spans in Off. That probe improves the 182-second
+picture lag from 216 to 96 ms and completes the saved route and two fresh
+vine starts. The checked Knife Edge canyon, Body Harvest Greece landing,
+and Earthworm Jim 3D first-room landmarks stay on their original fields.
+The probe leaves seven late handoffs in the allowance-limited sequence.
+
+A halfline of delivery margin for near-retrace decoded RSP fences removed
+the thirteen-repeat sequence in the saved-state replay. The two-halfline
+probe produced the same result. Margins of 2, 32, and 256 COUNT ticks left
+the sequence intact. Applying a halfline at every clamped fence broke the
+vine replay, and limiting it to the programmed blanking budget preserved
+the route. Applying it to the short fixed allowance still shifted the
+Muscular Demo by up to 24 fields and changed the scripted prison menu path.
+
+The cold-boot trace shows why the allowance ramp alone is too restrictive.
+The initiating RSP fence is submitted at field 8440 with 1.566 fields of
+decoded work remaining. Its decoded deadline is 0.816 ms before retrace.
+The subsequent CPU batches inherit the cadence created at that handoff.
+The default ramp starts at 1.6 fields, so using the ramp as the cutoff misses
+the initiating fence and leaves the long delay sequence intact.
+
+The fix limits the Off allowance for decoded RSP fences from one and a half
+to two fields of remaining work. It applies the margin only when the raw
+fence lies within the programmed vertical blanking budget of the upcoming
+retrace. The remaining allowance leaves one halfline of service time when
+available, and the event never moves earlier than the decoded deadline.
+The register tests exercise the margin, decoded deadline, longer retrace
+gap, a fence below the ramp, and shorter fixed-allowance work. The
+calculation uses the decoded RSP fence and VI geometry for every title.
+
+In the 11,400-field hardware replay, the Off picture lag at 182 seconds
+drops from 216.3 to 32.4 ms, and the largest measured absolute error drops
+from 226.5 to 124.7 ms. The affected 120-field window had 14 three-retrace
+framebuffer holds, including the initiating handoff. Every observed hold
+in the corrected window spans two retraces. Earlier three-retrace holds
+occur at the same rate, and the six later holds drop to four. The audio
+offset spread is 0.0 ms at the capture analysis resolution. The On replay
+matches its earlier scanout, PCM, and register trace byte for byte. The
+hardware regression limit for Off is now 200 ms.
+
+All three Off vine routes grab the three vines and reach the far bank,
+including the run with a save/load roundtrip at field 2870. Off scanout
+and PCM match the previous Knife Edge canyon, Earthworm Jim 3D first room,
+Blues Brothers 2000 prison, Beetle Adventure Racing, and Muscular Demo
+replays over the tested spans. The Body Harvest Greece landing and Perfect
+Dark intro match the earlier scanout and measured landmark timing. Their
+audio streams have the same length and differ by one PCM unit in three
+and 38 channel samples, respectively. Virtual Chess 64 and MGC 2011 keep
+their seven and 17 measured hardware landmarks, respectively, on the same
+fields. The later board scanout and sound in Virtual Chess 64 differ, and
+45 of 5,700 MGC 2011 scanout fields differ. A timestamp audit in those two
+replays confirms that eligible DP interrupts are delivered about 32
+microseconds earlier with the same decoded raster deadlines. The Mario
+Kart 64 smoke replay reaches its 2,300-field limit.
+
+The broader and narrower probes, direct timestamp audit, and replay inputs
+are archived under build/dk-rap-off-2026-11-29.
+
+33. NTSC CAPTURE CONTROLS AND SHORT BUFFERED SPANS
+
+Hardware replay sources:
+
+  Knife Edge: Nose Gunner (USA), opening and Amethyst Ravine
+  https://www.youtube.com/watch?v=fGYkwGrRTSg
+  MGC 2011, author capture from a stock N64 with an Expansion Pak
+  https://www.youtube.com/watch?v=JoO0Cif72vY
+  All Star Tennis '99 (USA), Zoe vs. Amanda on the Italy court
+  https://www.youtube.com/watch?v=zYX6RUEZXl0
+  Chameleon Twist (NTSC), Davy opening and Jungle Land entry
+  https://www.youtube.com/watch?v=KGT_JS0BRuE
+
+The replays compare the visual progression of these recordings against
+scripted input and guest VI timestamps. Transition holds and moving
+landmarks are measured independently when the player can advance a scene.
+
+The interlaced single-cycle feedback estimate uses 68 clocks for narrow
+textured spans and 34 for narrow untextured spans. Untextured feedback
+exposes at least 12 setup clocks. The MGC terrain interval is 29.993 s on
+the console, 29.913 s On and 29.880 s Off. The 25.016 s particle interval
+is 25.442 s On and 24.858 s Off. The late scene still has separate timing
+drift. The timing applies to the render state and VI layout.
+
+Two-cycle RGBA16 coverage-dependent triangle spans of at most 32 pixels
+expose extra setup when the color and depth streams use separate banks of
+one RDRAM device. The opaque depth-writeback path exposes 35 clocks On.
+The translucent compare-only path exposes 36 clocks On and 20 Off. These
+are replay-derived setup estimates. The Knife Edge 57.991 s opening is
+57.684 s On and 57.985 s Off. The 37.004 s Stage 1 firing replay is
+36.757 s On and 36.991 s Off. Batman's 11.244 s cinematic remains within
+89 ms On and 55 ms Off across the same 31 landmarks.
+
+The first 3.503 s of matched court movement in All Star Tennis '99 takes
+3.510 s in each mode. A scripted A-button advance brings the following
+camera cut close to the console timing. Chameleon Twist is within 66 ms
+over the early 17.5 s window. The longer sequence includes a larger lead
+before the transformation. A targeted compare-only probe improves that
+transition and makes the following interval slower than the capture.
+
+All 100 hardware rectangle cases pass with 1,000 samples per case in
+both timing modes. The 400 BUF and PIPE comparisons have a maximum
+relative mean error of 0.08448%. Twelve native RSP fence checks pass.
+The C99 and C++11 suites each pass 426 short-span checks and the 8,192
+command differential. Final headless DK Rap picture-to-audio error
+peaks at 100.9 ms On and 147.9 ms Off over 20 matched cues per mode.
+
+Builds, replay inputs, per-mode landmarks and counter data are archived
+under build/rdp-refinement.
+
+34. VERIFIED YOUTUBE REPLAY MATRIX
+
+youtube_scenarios.json lists the active console recordings, ROM revisions,
+and replay lengths. The Muscular Demo replaces Point Borealis. The
+Muscular recording uses an original N64 and Rad2X, with the gameplay
+cropped away from the livestream chat. Its matching window starts after
+the capture's startup offset and rejects repeated animation poses.
+ClayFighter 63 1/3 uses the original USA ROM. The Sculptor's Cut has its
+own ROM and recording. Carmageddon's two race starts use the USA ROM.
+The supplied first-race footage and the older NTSC longplay give separate
+measurements of the camera pan. The attract-mode clips with unknown
+capture provenance are retained as historical observations.
+
+The revised model credits two setup clocks on later shaded, textured,
+store-only one-cycle spans up to eight pixels in the alternating-row VI
+layout in Cycle Timing On. Cycle Timing Off uses the fast-profile store
+startup estimate. Narrow one-cycle textured Z triangles with
+translucent compare-only feedback on independent devices expose 30
+additional setup clocks in both modes. This estimate applies to spans
+up to 16 pixels.
+
+Two-cycle opaque shaded texture and Z triangles that multiply alpha by
+coverage expose extra elapsed service when both buffers read and write
+on separate banks of one RDRAM device. The estimates are 64 percent
+additional elapsed service On and 58 percent Off. The rule follows the
+RDP mode and bank layout and excludes atomic primitives. The console
+clips constrain aggregate service across the camera pan. They leave
+individual memory transaction latencies unmeasured.
+
+The supplied Carmageddon first-race span lasts 3.253 s on the console
+and 3.243 s On and 3.276 s Off. The previous replay took 2.507 s in both
+modes. The older console recording corroborates the fit within 39 ms.
+The 2.135 s second-race span takes 2.140 s in both modes. The USA
+attract replay changes cadence and still needs a verified console
+reference for that specific sequence.
+
+Over 129 matched Muscular Demo poses, the 170.003 s console interval
+takes 170.076 s On and 170.260 s Off. MGC's 160.020 s matched interval
+takes 160.143 s On and 159.493 s Off. The On interval previously took
+161.611 s. Chameleon Twist's 5.500 s transformation interval takes
+3.527 s On and 4.413 s Off. This phase still accounts for a substantial
+lead. ClayFighter 63 1/3 agrees within 18 ms over the matched opening
+and within 90 ms in the matched Aquadome walk-in.
+
+The final build completed the 23 scenarios in both timing modes. The
+100 native hardware rectangle cases passed with 100 samples per case,
+making 400 successful BUF and PIPE comparisons across the modes.
+Twelve RSP fence checks, 442 portable short-span checks in each
+language, and the RDP and RCP register tests passed. The DK Rap
+picture-to-audio maximum is 100.9 ms On and 147.9 ms Off.
+The per-capture results are in build/rdp-refinement/youtube-audit.md.

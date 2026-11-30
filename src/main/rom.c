@@ -142,7 +142,8 @@ core_result open_rom(const unsigned char* romimage, unsigned int size)
     strcpy(ROM_SETTINGS.MD5, buffer);
 
     /* add some useful properties to ROM_PARAMS */
-    ROM_PARAMS.systemtype = rom_country_code_to_system_type(((const uint8_t*)&ROM_HEADER)[0x3e]);
+    const uint8_t country_code = ((const uint8_t*)&ROM_HEADER)[0x3e];
+    ROM_PARAMS.systemtype = rom_country_code_to_system_type(country_code);
 
     memcpy(ROM_PARAMS.headername, ROM_HEADER.Name, 20);
     ROM_PARAMS.headername[20] = '\0';
@@ -166,7 +167,7 @@ core_result open_rom(const unsigned char* romimage, unsigned int size)
     else
         core_log(CORE_LOG_INFO, "Manufacturer: %" PRIX32, tohl(ROM_HEADER.Manufacturer_ID));
     core_log(CORE_LOG_VERBOSE, "Cartridge_ID: %" PRIX16, ROM_HEADER.Cartridge_ID);
-    countrycodestring(ROM_HEADER.Country_code, buffer);
+    countrycodestring(country_code, buffer);
     core_log(CORE_LOG_INFO, "Country: %s", buffer);
     core_log(CORE_LOG_VERBOSE, "PC = %" PRIX32, tohl(ROM_HEADER.PC));
     core_log(CORE_LOG_VERBOSE, "Save type: %d", ROM_SETTINGS.savetype);

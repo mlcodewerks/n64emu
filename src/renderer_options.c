@@ -68,8 +68,10 @@ void renderer_register_options(retro_environment_t environment)
             d->info = strstr(d->desc, "(restart required)") ?
                 "Changes take effect when content is restarted." :
                 "Changes take effect while content is running.";
-            if (!strcmp(d->key, "n64emu_cycle_timing"))
+            if (!strcmp(d->key, "n64emu_cycle_timing")) {
                 d->info = "On models CPU caches and pipeline interlocks. Off uses a fixed CPU RAM timing estimate and may skip disabled floating-point inexact-status reporting. Both retain arithmetic results, enabled exceptions and RCP timing. Restart content after changing this option.";
+                d->category_key = "hacks";
+            }
             if (!strcmp(d->key, "n64emu_cpu_overclock")) {
                 d->info = "Run more emulated CPU cycles per system tick. 1x is stock. Higher multipliers can change game behavior. Save states require the same multiplier. Restart content after changing this option.";
                 d->category_key = "hacks";

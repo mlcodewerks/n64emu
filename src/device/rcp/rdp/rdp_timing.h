@@ -572,6 +572,7 @@ static inline uint64_t rdp_timing_buffered_vi(struct rdp_timing *t, struct rdp_t
  * Separate banks, open-row reads, blanking and service that already covers
  * the response retain their existing schedule. All addresses are bit offsets. */
 enum { RDP_SHARED_BANK_READ_RESPONSE = 95,
+       RDP_SHARED_BANK_BUFFERED_TRIANGLE_RESPONSE = 77,
        RDP_SHARED_DEVICE_READ_RECOVERY_Q8 = 256 };
 static inline unsigned rdp_timing_shared_bank_read_response(
     const struct rdp_timing *t, struct rdp_timing_vi *vi, uint64_t service,
@@ -634,6 +635,7 @@ static inline uint64_t rdp_timing_buffered_span(struct rdp_timing *t, struct rdp
     uint64_t color,uint64_t depth,unsigned color_read,unsigned depth_read,
     unsigned color_write,unsigned depth_write)
 {
+    unsigned op = (t->words[0] >> 24) & 63;
     unsigned profile=color_read|depth_read*2u|color_write*4u|depth_write*8u;
     if(t->reject && depth_read && (t->modes&0x20u))profile|=16;
     unsigned rate=rdp_buffer_rate[t->cycle_type][profile];
@@ -726,20 +728,30 @@ static inline uint64_t rdp_timing_buffered_span(struct rdp_timing *t, struct rdp
      * pixel alpha against framebuffer color expose different read floors
      * with and without texture work. These are replay-calibrated response
      * estimates. The sustained buffered service above remains applicable. */
-    int narrow_textured_feedback = 0;
+    unsigned feedback_startup = 0;
     if (pixels <= 16 && !t->cycle_type && profile == 5 && pixel_alpha_blend &&
         (t->modes & 0x48c8u) == 0x4040u && !t->atomic_primitive &&
         rdp_timing_vi_alternate_rows(t->vi_regs, t->fb_width)) {
-        unsigned op = (t->words[0] >> 24) & 63;
         if (op == 0x0e && pixels <= 8) {
-            response = 65;
-            narrow_textured_feedback = 1;
+            response = 68;
+            feedback_startup = 15;
         } else if (op == 0x0c) {
-            response = 39;
+            response = 34;
+            feedback_startup = 12;
         }
     }
     unsigned shared=rdp_timing_shared_bank_read_response(t,vi,q,color,depth,color_read,depth_read);
-    if(shared>response)response=shared;
+    if (shared > response) {
+        response = shared;
+        /* This response already includes active VI contention. For buffered
+         * two-cycle triangles, arbitrate the transfers before applying the
+         * video-calibrated floor so that scanout contention can also satisfy
+         * the response. */
+        if (t->cycle_type == 1 && !t->atomic_primitive && op >= 8 && op <= 15) {
+            response = RDP_SHARED_BANK_BUFFERED_TRIANGLE_RESPONSE;
+            response_after_vi = 1;
+        }
+    }
     /* Accurate timing treats the default independent-device one-cycle read
      * fill as elapsed pipeline time. VI arbitration stretches the transfers,
      * then the response floor bounds their completion. The fast profile uses
@@ -754,9 +766,35 @@ static inline uint64_t rdp_timing_buffered_span(struct rdp_timing *t, struct rdp
     }
     int memory_overlap = pixels <= 64 && q > raster + 8 * 256 &&
         color_live && depth_live && (color >> 23) != (depth >> 23);
-    /* Use the same setup for exposed textured feedback in both CPU profiles. */
-    unsigned startup = narrow_textured_feedback ? 15u :
-        rdp_timing_span_startup(t, memory_overlap, depth_read, depth_write);
+    /* Narrow textured feedback exposes the full setup. Untextured feedback
+     * can share three setup clocks with the previous buffered span. */
+    unsigned startup = rdp_timing_span_startup(t, memory_overlap, depth_read, depth_write);
+    if (startup < feedback_startup) startup = feedback_startup;
+    /* Buffered stores can overlap setup for the next narrow textured span
+     * in the alternating-row layout. The fast profile already credits
+     * this overlap in its store startup estimate. */
+    if (!t->cycle_type && op == 0x0e && profile == 4 && pixels <= 8 &&
+        !t->atomic_primitive && !t->overlap_span_startup &&
+        t->vi_elapsed > t->length / 2 && (t->modes & 0x4040u) == 0x4000u &&
+        rdp_timing_vi_alternate_rows(t->vi_regs, t->fb_width))
+        startup -= 2;
+    /* Short textured Z triangles without shade or AA still wait for
+     * framebuffer feedback in the translucent compare-only path. */
+    if (!t->cycle_type && op == 0x0b && profile == 7 && pixels <= 16 &&
+        !t->atomic_primitive && independent_devices &&
+        (t->modes & 0x6cc8u) == 0x4840u)
+        startup += 30;
+    /* Short, coverage-dependent color and Z reads from separate banks on
+     * one device expose setup that sustained transfer rates can hide.
+     * Replay calibration distinguishes opaque writeback from translucent
+     * compare-only feedback and credits the fast profile's setup overlap. */
+    if (paired && t->cycle_type == 1 && !t->atomic_primitive &&
+        pixels <= 32 && op >= 8 && op <= 15) {
+        if (profile == 15 && !t->overlap_span_startup && (t->modes & 0x3cc8u) == 0x2048u)
+            startup += 35;
+        else if (profile == 7 && (t->modes & 0x4cc8u) == 0x48c8u)
+            startup += t->overlap_span_startup ? 20u : 36u;
+    }
     if(parallel_depth) {
         uint64_t pipeline=raster+startup*256u;
         if(q<pipeline)q=pipeline;
@@ -768,6 +806,13 @@ static inline uint64_t rdp_timing_buffered_span(struct rdp_timing *t, struct rdp
         RDP_TIMING_OBSERVE_RESPONSE(t,transient>q?(transient-q+255)/256:0);
         if(q<transient)q=transient;
     }
+    /* Two-cycle opaque triangles that derive blend alpha from coverage
+     * expose additional work with both reads and writebacks on a single
+     * split-bank device. The replay-derived estimate scales the elapsed
+     * service, so additional buffers retain the dependency. */
+    if (paired && t->cycle_type == 1 && op == 0x0f && profile == 15 &&
+        !t->atomic_primitive && (t->modes & 0x3cc8u) == 0x3048u)
+        q += q * (t->overlap_span_startup ? 58u : 64u) / 100u;
     q+=t->span_fraction;
     t->span_fraction=(uint32_t)(q&255);
     return q>>8;

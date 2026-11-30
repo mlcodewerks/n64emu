@@ -547,6 +547,11 @@ bool core_runtime_load_game(const struct retro_game_info *game)
 
     frontend_refresh_rate = vi_expected_refresh_rate_from_tv_standard(ROM_PARAMS.systemtype);
     load_game_successful = true;
+#ifndef N64EMU_USF
+    /* Frontends can inspect RDRAM before device power-on in the first frame. */
+    memset(core_runtime_get_memory_data(RETRO_MEMORY_SYSTEM_RAM), 0,
+           core_runtime_get_memory_size(RETRO_MEMORY_SYSTEM_RAM));
+#endif
     return true;
 load_failed:
     free(file_data);
@@ -664,7 +669,7 @@ void *core_runtime_get_memory_data(unsigned type)
     switch (type)
     {
     case RETRO_MEMORY_SYSTEM_RAM:
-        return g_dev.rdram.dram;
+        return mem_base_u32(g_mem_base, MM_RDRAM_DRAM);
     case RETRO_MEMORY_TRANSFERPAK:
     case RETRO_MEMORY_DD:
     case RETRO_MEMORY_SAVE_RAM:
