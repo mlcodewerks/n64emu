@@ -74,19 +74,19 @@ void Core::load(const fs::path &content) {
         if (!n64emu_init(&host)) throw std::runtime_error("Cannot initialize n64emu core");
         initialized = true;
         restore_options();
-        auto bytes = read_file(content_path);
         auto path = content_path.u8string();
-        if (!n64emu_load(path.c_str(), bytes.data(), bytes.size())) throw std::runtime_error("n64emu rejected the ROM");
+        if (!n64emu_load(path.c_str(), nullptr, 0)) throw std::runtime_error("n64emu rejected the ROM");
         game_loaded = true;
         video.set_format(RETRO_PIXEL_FORMAT_XRGB8888);
         n64emu_av av{};
         n64emu_get_av(&av);
         apply_av(av);
         video.start_core({av.width, av.height, av.max_width, av.max_height, av.aspect});
-        static const char *labels[] = {"A Button", "B Button", "L Shoulder", "Start", "D-Pad Up", "D-Pad Down", "D-Pad Left", "D-Pad Right", "C-Down", "C-Up", "C-Left", "C-Right", "Z Trigger", "R Shoulder"};
         std::vector<retro_input_descriptor> descriptors;
         for (unsigned port = 0; port < 4; ++port) {
-            for (unsigned id = 0; id < 14; ++id) descriptors.push_back({port, RETRO_DEVICE_JOYPAD, 0, id, labels[id]});
+            for (unsigned id = 0; id < 16; ++id)
+                if (const char *label = n64emu_get_button_label(port, id))
+                    descriptors.push_back({port, RETRO_DEVICE_JOYPAD, 0, id, label});
             descriptors.push_back({port, RETRO_DEVICE_ANALOG, 0, 0, "Control Stick X"});
             descriptors.push_back({port, RETRO_DEVICE_ANALOG, 0, 1, "Control Stick Y"});
         }

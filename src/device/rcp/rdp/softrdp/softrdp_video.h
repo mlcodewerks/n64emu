@@ -66,6 +66,9 @@ struct n64video_config
         uint32_t** dp_reg;          // display processor registers
         uint32_t* mi_intr_reg;      // MIPS interface interrupt register
         void (*mi_intr_cb)(void);   // interrupt callback function
+        void *overlay_context;
+        void (*draw_overlay)(void *, uint8_t *, unsigned, unsigned, unsigned,
+                             unsigned, unsigned, unsigned, unsigned, unsigned);
     } gfx;
     struct {
         enum vi_mode mode;          // output mode

@@ -66,6 +66,58 @@ static void set_input_descriptors(void)
       environ_cb(RETRO_ENVIRONMENT_SET_INPUT_DESCRIPTORS, (struct retro_input_descriptor*)desc);
 }
 
+static const char *const console_labels[] = {
+    "A Button", "B Button", "L Shoulder", "Start", "D-Pad Up", "D-Pad Down", "D-Pad Left", "D-Pad Right",
+    "C-Down", "C-Up", "C-Left", "C-Right", "Z Trigger", "R Shoulder"
+};
+
+static const char *const arcade_labels[16] = {
+    "Button 1", "Button 2", "Insert Coin", "Start", "Up", "Down", "Left", "Right",
+    [RETRO_DEVICE_ID_JOYPAD_R] = "Button 4", [RETRO_DEVICE_ID_JOYPAD_R2] = "Button 3"
+};
+
+/* The mahjong panel uses the first two frontend ports as one large keypad. */
+static const char *const mahjong_labels[2][16] = {
+    {"Mahjong A", "Mahjong B", "Insert Coin", "Start", "Mahjong C", "Mahjong D", "Mahjong E", "Mahjong F",
+     "Mahjong G", "Mahjong H", "Mahjong I", "Mahjong J", "Mahjong K", "Mahjong L"},
+    {"Mahjong M", "Mahjong N", NULL, NULL, "Kan", "Pon", "Chi", "Reach", "Ron"}
+};
+
+const char *core_input_button_label(enum aleck64_game arcade, unsigned port, unsigned id)
+{
+    if (id >= 16 || port >= 4) return NULL;
+    if (arcade == ALECK64_NONE)
+        return id < sizeof(console_labels) / sizeof(console_labels[0]) ? console_labels[id] :
+            port == 0 && id == RETRO_DEVICE_ID_JOYPAD_L3 ? "GameShark button" : NULL;
+    if (port >= 2) return NULL;
+    if (port == 0 && id == RETRO_DEVICE_ID_JOYPAD_L3) return "Service";
+    if (port == 0 && id == RETRO_DEVICE_ID_JOYPAD_R3) return "Test";
+    if (aleck64_uses_mahjong(arcade)) return mahjong_labels[port][id];
+    return arcade_labels[id];
+}
+
+void core_input_describe(enum aleck64_game arcade)
+{
+    if (arcade == ALECK64_NONE) {
+        set_input_descriptors();
+        return;
+    }
+    static struct retro_input_descriptor desc[2 * 18 + 1];
+    unsigned count = 0;
+    for (unsigned port = 0; port < 2; ++port) {
+        for (unsigned id = 0; id < 16; ++id) {
+            const char *label = core_input_button_label(arcade, port, id);
+            if (label) desc[count++] = (struct retro_input_descriptor){ port, RETRO_DEVICE_JOYPAD, 0, id, label };
+        }
+        if (arcade == ALECK64_ELEVEN_BEAT) {
+            desc[count++] = (struct retro_input_descriptor){ port, RETRO_DEVICE_ANALOG, 0, 0, "Stick X" };
+            desc[count++] = (struct retro_input_descriptor){ port, RETRO_DEVICE_ANALOG, 0, 1, "Stick Y" };
+        }
+    }
+    desc[count] = (struct retro_input_descriptor){0};
+    environ_cb(RETRO_ENVIRONMENT_SET_INPUT_DESCRIPTORS, desc);
+}
+
 /* Controller protocol and libretro input translation. */
 
 void core_input_rumble(unsigned port, uint16_t strength)
@@ -209,23 +261,67 @@ static void translate_analog_axes(int Control, core_buttons* Keys)
    Keys->Y_AXIS = (int)copysign(fabs(y) + 1e-9, -y);
 }
 
+static uint16_t joypad_mask(unsigned port)
+{
+    if (!input_cb) return 0;
+    if (libretro_supports_bitmasks)
+        return (uint16_t)input_cb(port, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_MASK);
+    uint16_t mask = 0;
+    for (unsigned id = 0; id <= RETRO_DEVICE_ID_JOYPAD_R3; ++id)
+        if (input_cb(port, RETRO_DEVICE_JOYPAD, 0, id)) mask |= 1u << id;
+    return mask;
+}
+
+void core_input_poll_aleck64(struct aleck64 *board)
+{
+    const uint16_t p1 = Controls[0].Present ? joypad_mask(0) : 0;
+    const uint16_t p2 = Controls[1].Present ? joypad_mask(1) : 0;
+    const uint16_t pads[] = { p1, p2 };
+    const unsigned buttons[] = { RETRO_DEVICE_ID_JOYPAD_UP, RETRO_DEVICE_ID_JOYPAD_DOWN,
+        RETRO_DEVICE_ID_JOYPAD_LEFT, RETRO_DEVICE_ID_JOYPAD_RIGHT, RETRO_DEVICE_ID_JOYPAD_B,
+        RETRO_DEVICE_ID_JOYPAD_Y, RETRO_DEVICE_ID_JOYPAD_R2, RETRO_DEVICE_ID_JOYPAD_R };
+    for (unsigned port = 0; port < 2; ++port) {
+        board->directions_buttons[port] = 0;
+        for (unsigned bit = 0; bit < sizeof(buttons) / sizeof(buttons[0]); ++bit)
+            board->directions_buttons[port] |= ((pads[port] >> buttons[bit]) & 1u) << bit;
+    }
+    board->cabinet = ((p1 >> RETRO_DEVICE_ID_JOYPAD_START) & 1u) |
+        (((p2 >> RETRO_DEVICE_ID_JOYPAD_START) & 1u) << 1) |
+        (((p1 >> RETRO_DEVICE_ID_JOYPAD_SELECT) & 1u) << 2) |
+        (((p2 >> RETRO_DEVICE_ID_JOYPAD_SELECT) & 1u) << 3) |
+        (((p1 >> RETRO_DEVICE_ID_JOYPAD_L3) & 1u) << 4) |
+        (((p1 >> RETRO_DEVICE_ID_JOYPAD_R3) & 1u) << 5);
+
+    if (!aleck64_uses_mahjong(board->game)) return;
+    /* Positive column bits. -1 identifies a disconnected matrix input. */
+    static const int keys[4][6] = {
+        { -1, 1, 7, 11, 17, 23 }, /* B, F, J, N, Reach */
+        {  3, 0, 6, 10, 16, 20 }, /* Start, A, E, I, M, Kan */
+        { -1, 4, 8, 12, 22, 24 }, /* C, G, K, Chi, Ron */
+        { -1, 5, 9, 13, 21, -1 }, /* D, H, L, Pon */
+    };
+    static const enum retro_key keyboard[4][6] = {
+        { RETROK_UNKNOWN, RETROK_b, RETROK_f, RETROK_j, RETROK_n, RETROK_LSHIFT },
+        { RETROK_1, RETROK_a, RETROK_e, RETROK_i, RETROK_m, RETROK_LCTRL },
+        { RETROK_UNKNOWN, RETROK_c, RETROK_g, RETROK_k, RETROK_SPACE, RETROK_z },
+        { RETROK_UNKNOWN, RETROK_d, RETROK_h, RETROK_l, RETROK_LALT, RETROK_UNKNOWN },
+    };
+    const uint32_t keypad = p1 | ((uint32_t)p2 << 16);
+    for (unsigned row = 0; row < 4; ++row) {
+        board->mahjong_rows[row] = 0;
+        for (unsigned column = 0; column < 6; ++column) {
+            const int key = keys[row][column];
+            if (key >= 0 && ((keypad & (UINT32_C(1) << key)) ||
+                (input_cb && input_cb(0, RETRO_DEVICE_KEYBOARD, 0, keyboard[row][column]))))
+                board->mahjong_rows[row] |= 1u << column;
+        }
+    }
+}
+
 void core_input_keys( int Control, core_buttons *Keys )
 {
-   unsigned i;
-   int16_t ret        = 0;
-   Keys->Value        = 0;
-
-   if (libretro_supports_bitmasks)
-      ret = input_cb(Control, RETRO_DEVICE_JOYPAD,
-            0, RETRO_DEVICE_ID_JOYPAD_MASK);
-   else
-   {
-      for (i = 0; i <= RETRO_DEVICE_ID_JOYPAD_R3; i++)
-      {
-         if (input_cb(Control, RETRO_DEVICE_JOYPAD, 0, i))
-            ret |= (1 << i);
-      }
-   }
+   uint16_t ret = joypad_mask(Control);
+   Keys->Value = 0;
 
    Keys->R_DPAD       = !!((ret & (1 << RETRO_DEVICE_ID_JOYPAD_RIGHT)));
    Keys->L_DPAD       = !!((ret & (1 << RETRO_DEVICE_ID_JOYPAD_LEFT)));

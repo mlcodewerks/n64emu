@@ -168,6 +168,7 @@ struct r4300_core
     uint32_t branch_sequence;
     uint64_t irq_writeback_deadline;
     uint32_t irq_writeback_pending;
+    bool mmio_changed_gpr;
     uint64_t icache_fill_end;
     uint32_t icache_fill_index; /* Cache index plus one; zero means no fill. */
     unsigned fast_memory_timing; /* Content-load option, like cache_timing. */

@@ -7,6 +7,7 @@
 #include "core/types.h"
 #include "device/r4300/r4300_core.h"
 #include "device/rdram.h"
+#include "device/aleck64.h"
 
 #include <assert.h>
 #include <string.h>
@@ -48,6 +49,7 @@ int r4300_translate_address64(struct r4300_core* r, uint64_t address, int w,
 {
     if ((address >> 62) == 2) {
         *physical = (uint32_t)address;
+        if (r->cp0.tlb.aleck64) *physical = aleck64_bus_address(*physical);
         *cached = ((address >> 59) & 7) != 2;
         return 1;
     }
@@ -67,6 +69,7 @@ int r4300_translate_address64(struct r4300_core* r, uint64_t address, int w,
         if (!valid || modified) break;
         *physical = ((odd ? e->pfn_odd : e->pfn_even) << 12 & ~(page_size - 1)) |
             ((uint32_t)address & (page_size - 1));
+        if (r->cp0.tlb.aleck64) *physical = aleck64_bus_address(*physical);
         *cached = (odd ? e->c_odd : e->c_even) != 2;
         return 1;
     }
@@ -124,43 +127,29 @@ void tlb_unmap(struct tlb* tlb, size_t entry)
     }
 }
 
+static void tlb_map_range(struct tlb* tlb, uint32_t start, uint32_t end, uint32_t physical, int writable)
+{
+    if (start >= end || (start >= 0x80000000 && end < 0xc0000000)) return;
+    if (physical >= 0x20000000 && !tlb->aleck64) return;
+    for (uint64_t address = start; address < end; address += 0x1000) {
+        uint32_t page = (uint32_t)(address >> 12);
+        uint32_t page_physical = physical + (uint32_t)(address - start);
+        if (tlb->aleck64) {
+            page_physical = aleck64_bus_address(page_physical);
+            if (page_physical >= 0x20000000) continue;
+        }
+        tlb->LUT_r[page] = UINT32_C(0x80000000) | (page_physical + 0xfff);
+        if (writable) tlb->LUT_w[page] = tlb->LUT_r[page];
+        if (tlb->fastmem) r4300_fastmem_tlb_page(tlb, page);
+    }
+}
+
 void tlb_map(struct tlb* tlb, size_t entry)
 {
-    uint64_t i;
-    const struct tlb_entry* e;
-
     assert(entry < 32);
-    e = &tlb->entries[entry];
-
-    if (e->v_even)
-    {
-        if (e->start_even < e->end_even &&
-            !(e->start_even >= 0x80000000 && e->end_even < 0xC0000000) &&
-            e->phys_even < 0x20000000)
-        {
-            for (i=e->start_even;i<e->end_even;i+=0x1000)
-            {
-                tlb->LUT_r[i>>12] = UINT32_C(0x80000000) | (e->phys_even + (i - e->start_even) + 0xFFF);
-                if (e->d_even) tlb->LUT_w[i>>12] = tlb->LUT_r[i>>12];
-                if (tlb->fastmem) r4300_fastmem_tlb_page(tlb, (uint32_t)(i >> 12));
-            }
-        }
-    }
-
-    if (e->v_odd)
-    {
-        if (e->start_odd < e->end_odd &&
-            !(e->start_odd >= 0x80000000 && e->end_odd < 0xC0000000) &&
-            e->phys_odd < 0x20000000)
-        {
-            for (i=e->start_odd;i<e->end_odd;i+=0x1000)
-            {
-                tlb->LUT_r[i>>12] = UINT32_C(0x80000000) | (e->phys_odd + (i - e->start_odd) + 0xFFF);
-                if (e->d_odd) tlb->LUT_w[i>>12] = tlb->LUT_r[i>>12];
-                if (tlb->fastmem) r4300_fastmem_tlb_page(tlb, (uint32_t)(i >> 12));
-            }
-        }
-    }
+    const struct tlb_entry* e = &tlb->entries[entry];
+    if (e->v_even) tlb_map_range(tlb, e->start_even, e->end_even, e->phys_even, e->d_even);
+    if (e->v_odd) tlb_map_range(tlb, e->start_odd, e->end_odd, e->phys_odd, e->d_odd);
 }
 
 uint32_t virtual_to_physical_address(struct r4300_core* r4300, uint32_t address, int w)

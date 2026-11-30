@@ -62,6 +62,7 @@ static void get_pi_dma_handler(struct cart* cart, struct dd_controller* dd, uint
 void init_device(struct device* dev,
     /* memory */
     void* base,
+    enum aleck64_game arcade,
     /* r4300 */
     unsigned int emumode,
     int no_compiled_jump,
@@ -154,6 +155,7 @@ void init_device(struct device* dev,
 #undef RW
 
     init_memory(&dev->mem, mappings, ARRAY_SIZE(mappings), base, &dbg_handler);
+    aleck64_init(&dev->aleck64, &dev->mem, arcade);
     /* IS-Viewer shares a ROM page. Keep it available for legacy images. */
     if (rom_size <= CART_ROM_LEGACY_SIZE) {
         const struct mem_mapping viewer = {
@@ -167,6 +169,7 @@ void init_device(struct device* dev,
 
     init_r4300(&dev->r4300, &dev->mem, &dev->mi, &dev->rdram, interrupt_handlers,
             emumode, no_compiled_jump, randomize_interrupt, start_address);
+    dev->r4300.cp0.tlb.aleck64 = arcade != ALECK64_NONE;
     dev->r4300.vi=&dev->vi;
     init_rdp(&dev->dp, &dev->sp, &dev->mi, &dev->mem, &dev->rdram, &dev->r4300);
     init_rsp(&dev->sp, mem_base_u32(base, MM_RSP_MEM), &dev->mi, &dev->dp, &dev->ri);
@@ -194,6 +197,7 @@ void init_device(struct device* dev,
         (uint8_t*)mem_base_u32(base, MM_PIF_MEM),
         jbds, ijbds,
         (uint8_t*)mem_base_u32(base, rom_base) + 0x40,
+        arcade != ALECK64_NONE,
         &dev->r4300,
         &dev->si);
 
@@ -226,6 +230,7 @@ void poweron_device(struct device* dev)
     poweron_pif(&dev->pif);
 
     poweron_cart(&dev->cart);
+    aleck64_poweron(&dev->aleck64);
 
     poweron_is_viewer(&dev->is);
 

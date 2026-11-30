@@ -1519,11 +1519,13 @@ static CI_FORCE_INLINE int ci_jit_step_finished(struct r4300_core* r, struct cac
     struct r4300_jit_state* state = r->jit;
     r->regs[0] = 0;
     r4300_finish_irq_writeback(r);
+    const bool mmio_changed_gpr = r->mmio_changed_gpr;
+    r->mmio_changed_gpr = false;
     if (!r->delay_slot && r->cp0.cycle_count >= 0) {
         gen_interrupt(r);
         return 0;
     }
-    if (breakloop || r->prefetch_valid || r->irq_writeback_pending ||
+    if (mmio_changed_gpr || breakloop || r->prefetch_valid || r->irq_writeback_pending ||
         r->write_buffer_pending || r->instruction_pc.addr != pc + 4) return 0;
     return block->epoch == state->epoch &&
            block->page_generation == state->page_generation[block->physical_page] &&

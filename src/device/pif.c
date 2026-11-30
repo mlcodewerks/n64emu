@@ -5,6 +5,9 @@
 #define __STDC_FORMAT_MACROS
 
 #include "device/pif.h"
+#ifndef N64EMU_USF
+#include "device/ique.h"
+#endif
 #include <stdint.h>
 #include <string.h>
 #include "core/types.h"
@@ -39,7 +42,7 @@ void pif_bootrom_hle_execute(struct r4300_core* r4300)
 #ifndef N64EMU_USF
     /* Keep IPL3 timing and separate instruction/data caches during boot.
      * Startup code can write to cached data over code it still executes. */
-    r4300_set_cached_boot(r4300, true);
+    if (!r4300->mi->ique) r4300_set_cached_boot(r4300, true);
 #endif
 
     uint32_t pif24;
@@ -120,6 +123,14 @@ void pif_bootrom_hle_execute(struct r4300_core* r4300)
     r4300_write_aligned_word(r4300, R4300_KSEG1 + MM_PI_REGS + 4*PI_BSD_DOM1_PGS_REG, (bsd_dom1_config >> 16) & 0x0f, ~UINT32_C(0));
     r4300_write_aligned_word(r4300, R4300_KSEG1 + MM_PI_REGS + 4*PI_BSD_DOM1_RLS_REG, (bsd_dom1_config >> 20) & 0x03, ~UINT32_C(0));
 
+#ifndef N64EMU_USF
+    if (r4300->mi->ique) {
+        r4300_write_aligned_word(r4300, R4300_KSEG1 + MM_RI_REGS + 4*RI_SELECT_REG, 0x14, ~UINT32_C(0));
+        ique_boot(r4300, g_rom_size, &ROM_PARAMS.ique_saves);
+        return;
+    }
+#endif
+
     /* XXX: if XBus is used, wait until DPC_pipe_busy is cleared */
 
     /* copy IPL3 to dmem */
@@ -154,6 +165,8 @@ void pif_bootrom_hle_execute(struct r4300_core* r4300)
      * e.g. jump to 0xa4000040 */
     *r4300_cp0_last_addr(&r4300->cp0) = 0xa4000040;
 }
+
+static const struct cic aleck64_cic = { "5101", CIC_5101, 0xac };
 
 void init_cic_using_ipl3(struct cic* cic, const void* ipl3)
 {
@@ -195,7 +208,7 @@ void init_cic_using_ipl3(struct cic* cic, const void* ipl3)
         case UINT64_C(0x000000D2E53E5DDA): i = 9; break; /* CIC 8501 */
     }
 
-    memcpy(cic, &cics[i], sizeof(*cic));
+    *cic = i == 0 ? aleck64_cic : cics[i];
 
     core_log(CORE_LOG_INFO, "Using CIC type %s", cic->name);
 }
@@ -316,6 +329,7 @@ void init_pif(struct pif* pif,
     void* jbds[PIF_CHANNELS_COUNT],
     const struct joybus_device_interface* ijbds[PIF_CHANNELS_COUNT],
     const uint8_t* ipl3,
+    int aleck64,
     struct r4300_core* r4300,
     struct si_controller* si)
 {
@@ -329,7 +343,12 @@ void init_pif(struct pif* pif,
         pif->channels[i].ijbd = ijbds[i];
     }
 
-    init_cic_using_ipl3(&pif->cic, ipl3);
+    if (aleck64) {
+        pif->cic = aleck64_cic;
+        core_log(CORE_LOG_INFO, "Using CIC type %s", pif->cic.name);
+    } else {
+        init_cic_using_ipl3(&pif->cic, ipl3);
+    }
 
     pif->r4300 = r4300;
     pif->si = si;

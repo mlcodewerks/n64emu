@@ -22,6 +22,9 @@
 #include "osal/preproc.h"
 #include "rom.h"
 #include "util.h"
+#ifndef N64EMU_USF
+#include "aleck64_rom.h"
+#endif
 
 #define CHUNKSIZE 1024*128 /* Read files 128KB at a time. */
 
@@ -71,43 +74,27 @@ static int is_valid_rom(const unsigned char *buffer)
  *                 the source block. The value is undefined if 'src' does not
  *                 represent a valid Nintendo 64 ROM image.
  */
-static void swap_copy_rom(void* dst, const void* src, size_t len, unsigned char* imagetype)
+static void swap_copy_rom(void* dst, const void* src, size_t len, unsigned char* imagetype, bool known_arcade)
 {
-    if (memcmp(src, V64_SIGNATURE, sizeof(V64_SIGNATURE)) == 0 ||
+    memcpy(dst, src, len);
+    if (known_arcade || memcmp(src, V64_SIGNATURE, sizeof(V64_SIGNATURE)) == 0 ||
         memcmp(src, DD_V64_SIGNATURE, sizeof(DD_V64_SIGNATURE)) == 0)
     {
-        size_t i;
-        const uint16_t* src16 = (const uint16_t*) src;
-        uint16_t* dst16 = (uint16_t*) dst;
-
         *imagetype = V64IMAGE;
-        /* .v64 images have byte-swapped half-words (16-bit). */
-        for (i = 0; i < len; i += 2)
-        {
-            *dst16++ = core_swap16(*src16++);
-        }
+        swap_buffer(dst, 2, len / 2);
     }
     else if (memcmp(src, N64_SIGNATURE, sizeof(N64_SIGNATURE)) == 0 ||
         memcmp(src, DD_N64_SIGNATURE, sizeof(DD_N64_SIGNATURE)) == 0)
     {
-        size_t i;
-        const uint32_t* src32 = (const uint32_t*) src;
-        uint32_t* dst32 = (uint32_t*) dst;
-
         *imagetype = N64IMAGE;
-        /* .n64 images have byte-swapped words (32-bit). */
-        for (i = 0; i < len; i += 4)
-        {
-            *dst32++ = core_swap32(*src32++);
-        }
+        swap_buffer(dst, 4, len / 4);
     }
     else {
         *imagetype = Z64IMAGE;
-        memcpy(dst, src, len);
     }
 }
 
-core_result open_rom(const unsigned char* romimage, unsigned int size)
+static core_result load_rom(const uint8_t* romimage, size_t size, enum aleck64_game arcade, bool ique_app)
 {
     MD5_CTX state;
     unsigned char digest[16];
@@ -115,11 +102,21 @@ core_result open_rom(const unsigned char* romimage, unsigned int size)
     unsigned char imagetype;
     int i;
 
-    /* check input requirements */
-    if (romimage == NULL || size < sizeof(core_rom_header) ||
-        size > CART_ROM_MAX_SIZE || (size & 3) || !is_valid_rom(romimage))
+    bool ique_prefix = false;
+#ifndef N64EMU_USF
+    /* Some decrypted dumps prepend 32 bytes to the normal ROM header. */
+    if (arcade == ALECK64_NONE && romimage && size > 0x1020 && !is_valid_rom(romimage) &&
+        is_valid_rom(romimage + 0x20)) {
+        romimage += 0x20;
+        size -= 0x20;
+        ique_prefix = true;
+    }
+#endif
+    if (romimage == NULL || size < 0x1000 || size > CART_ROM_MAX_SIZE || (size & 3) ||
+        (arcade == ALECK64_NONE && !is_valid_rom(romimage)))
     {
-        core_log(CORE_LOG_ERROR, "open_rom(): not a valid ROM image");
+        core_log(CORE_LOG_ERROR, ique_app ? "iQue .app requires a decrypted game image." :
+            "open_rom(): not a valid ROM image");
         return CORE_INVALID_INPUT;
     }
 
@@ -127,10 +124,42 @@ core_result open_rom(const unsigned char* romimage, unsigned int size)
     g_RomWordsLittleEndian = 0;
     /* allocate new buffer for ROM and copy into this buffer */
     g_rom_size = size;
-    swap_copy_rom((uint8_t*)mem_base_u32(g_mem_base, MM_CART_ROM), romimage, size, &imagetype);
+    uint8_t *rom = (uint8_t*)mem_base_u32(g_mem_base, MM_CART_ROM);
+    swap_copy_rom(rom, romimage, size, &imagetype, arcade != ALECK64_NONE);
     /* ROM is now in N64 native (big endian) byte order */
 
+#ifndef N64EMU_USF
+    if (arcade == ALECK64_NONE) {
+        const char *incomplete = NULL;
+        arcade = aleck64_identify_rom(rom, size, &incomplete);
+        if (incomplete) {
+            core_log(CORE_LOG_ERROR, "The %s program ROM is incomplete. Open a complete arcade set.", incomplete);
+            return CORE_INVALID_INPUT;
+        }
+    }
+#endif
+    ROM_PARAMS.aleck64 = arcade;
+    ROM_PARAMS.ique_entry = 0;
+
     memcpy(&ROM_HEADER, (uint8_t*)mem_base_u32(g_mem_base, MM_CART_ROM), sizeof(core_rom_header));
+    const uint32_t entry = tohl(ROM_HEADER.PC);
+#ifndef N64EMU_USF
+    /* Retail iQue builds omit the N64 title, media and ID fields. Require
+     * that layout and a libultra version for automatic detection of bare ROMs. */
+    static const uint8_t blank_title_and_id[0x28] = {0};
+    bool ique_header = size >= 0x100000 && rom[0x0e] == 0x14 &&
+        rom[0x0f] >= 'L' && rom[0x0f] <= 'Z' &&
+        memcmp(rom + 0x18, blank_title_and_id, sizeof(blank_title_and_id)) == 0;
+    if (arcade == ALECK64_NONE && (ique_app || ique_prefix || ique_header)) {
+        if (size == 0x1000 || (entry & 3) || entry < 0x80000400u || entry >= 0x80400000u) {
+            core_log(CORE_LOG_ERROR, "iQue game has an invalid RAM entry address.");
+            return CORE_INVALID_INPUT;
+        }
+        ROM_PARAMS.ique_entry = entry;
+    }
+#else
+    (void)ique_prefix;
+#endif
 
     /* Calculate MD5 hash  */
     MD5_Init(&state);
@@ -152,6 +181,20 @@ core_result open_rom(const unsigned char* romimage, unsigned int size)
     rom_database_settings((const uint8_t*)&ROM_HEADER, &ROM_SETTINGS);
     rom_database_mister((const uint8_t*)mem_base_u32(g_mem_base, MM_CART_ROM), size, digest,
         &ROM_SETTINGS, &ROM_PARAMS.systemtype);
+    if (arcade != ALECK64_NONE) {
+        ROM_PARAMS.systemtype = SYSTEM_NTSC;
+        ROM_SETTINGS.savetype = SAVETYPE_EEPROM_4K;
+        ROM_SETTINGS.mempak = ROM_SETTINGS.rumble = ROM_SETTINGS.transferpak = ROM_SETTINGS.biopak = 0;
+        core_log(CORE_LOG_INFO, "System: SETA Aleck64 (%s)", arcade == ALECK64_MAGICAL_TETRIS ? "E90" : "E92");
+    }
+    if (ROM_PARAMS.ique_entry) {
+        ROM_PARAMS.systemtype = SYSTEM_NTSC;
+#ifndef N64EMU_USF
+        ique_default_saves(&ROM_PARAMS.ique_saves,
+            ROM_SETTINGS.savetype == SAVETYPE_EEPROM_16K ? 0x800 : 0x200);
+#endif
+        core_log(CORE_LOG_INFO, "System: iQue Player (decrypted game)");
+    }
 
     /* print out a bunch of info about the ROM */
     core_log(CORE_LOG_INFO, "Name: %s", ROM_PARAMS.headername);
@@ -169,10 +212,34 @@ core_result open_rom(const unsigned char* romimage, unsigned int size)
     core_log(CORE_LOG_VERBOSE, "Cartridge_ID: %" PRIX16, ROM_HEADER.Cartridge_ID);
     countrycodestring(country_code, buffer);
     core_log(CORE_LOG_INFO, "Country: %s", buffer);
-    core_log(CORE_LOG_VERBOSE, "PC = %" PRIX32, tohl(ROM_HEADER.PC));
+    core_log(CORE_LOG_VERBOSE, "PC = %" PRIX32, entry);
     core_log(CORE_LOG_VERBOSE, "Save type: %d", ROM_SETTINGS.savetype);
 
     return CORE_OK;
+}
+
+core_result open_rom(const unsigned char* romimage, unsigned int size, const char *path)
+{
+#ifndef N64EMU_USF
+    if (romimage && rom_is_archive(romimage, size)) {
+        uint8_t *rom = NULL;
+        size_t rom_size = 0;
+        enum aleck64_game arcade = ALECK64_NONE;
+        bool ique_app = false;
+        if (!load_rom_archive(romimage, size, path, &rom, &rom_size, &arcade, &ique_app)) {
+            core_log(CORE_LOG_ERROR, "Archive does not contain a complete Aleck64 set or a supported cartridge image.");
+            return CORE_INVALID_INPUT;
+        }
+        const core_result result = load_rom(rom, rom_size, arcade, ique_app);
+        free(rom);
+        return result;
+    }
+    return load_rom(romimage, size, ALECK64_NONE,
+        rom_has_extension(path, ".app") || rom_has_extension(path, ".cmd"));
+#else
+    (void)path;
+    return load_rom(romimage, size, ALECK64_NONE, false);
+#endif
 }
 
 core_result close_rom(void)
@@ -202,6 +269,8 @@ core_result close_rom(void)
 
     /* Clear Byte-swapped flag, since ROM is now deleted. */
     g_RomWordsLittleEndian = 0;
+    ROM_PARAMS.aleck64 = ALECK64_NONE;
+    ROM_PARAMS.ique_entry = 0;
     core_log(CORE_LOG_STATUS, "Rom closed.");
 
     return CORE_OK;

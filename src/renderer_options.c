@@ -1,13 +1,21 @@
 #include "renderer_options.h"
 #ifndef N64EMU_USF
+#include "device/aleck64.h"
 #include "device/rcp/rdp/performance_cores.h"
 #endif
 #include <string.h>
 
 struct renderer_settings renderer_settings;
 #ifndef N64EMU_USF
+#define ARCADE_OPTION "n64emu_aleck64_"
+#define ARCADE_COINAGE "1 coin / 1 credit|1 coin / 2 credits|1 coin / 3 credits|1 coin / 4 credits|2 coins / 1 credit|3 coins / 1 credit|4 coins / 1 credit|5 coins / 1 credit"
+#define ARCADE_DIFFICULTY "Normal|Easy|Hard|Hardest"
+#define ARCADE_AUTOMATIC_LEVEL "Normal|Slow|Fast 1|Fast 2"
+#define ARCADE_EXTEND "30,000,000|50,000,000|70,000,000|None"
+#define ARCADE_SWITCH "disabled|enabled"
 static struct retro_core_option_v2_category categories[] = {
     {"hacks", "Hacks", "Compatibility settings that can change game timing or behavior."},
+    {"arcade", "Arcade", "SETA Aleck64 cabinet DIP switches. Available settings depend on the game."},
     {NULL, NULL, NULL}
 };
 #endif
@@ -20,6 +28,20 @@ static const struct retro_variable options[] = {
     {"n64emu_ignore_tlb_exceptions", "Ignore TLB exceptions (restart required); disabled|enabled"},
     {"n64emu_disable_expansion_pak", "Disable Expansion Pak (restart required); disabled|enabled"},
     {"n64emu_rdp_scale", "RDP resolution scale (restart required); 1x|2x|4x"},
+    {ARCADE_OPTION "test", "Arcade test mode; " ARCADE_SWITCH},
+    {ARCADE_OPTION "coinage", "Arcade coinage; " ARCADE_COINAGE},
+    {ARCADE_OPTION "difficulty", "Arcade difficulty; " ARCADE_DIFFICULTY},
+    {ARCADE_OPTION "demo_sound", "Arcade demo sound (Star Soldier, Hi Pai); enabled|disabled"},
+    {ARCADE_OPTION "players", "Starting ships (Star Soldier); 3|4|2|1"},
+    {ARCADE_OPTION "auto_level", "Auto level (Star Soldier); " ARCADE_AUTOMATIC_LEVEL},
+    {ARCADE_OPTION "joystick", "Joystick type (Star Soldier); 2D|3D"},
+    {ARCADE_OPTION "extend", "Extra ship score (Star Soldier); " ARCADE_EXTEND},
+    {ARCADE_OPTION "rapid", "Rapid fire (Star Soldier); " ARCADE_SWITCH},
+    {ARCADE_OPTION "language", "Language (Star Soldier); English|Japanese"},
+    {ARCADE_OPTION "lives", "Starting lives (Vivid Dolls); 4|3|2|1"},
+    {ARCADE_OPTION "free_play", "Free play (Hi Pai); " ARCADE_SWITCH},
+    {ARCADE_OPTION "kuitan", "Allow open tanyao (Hi Pai); " ARCADE_SWITCH},
+    {ARCADE_OPTION "continue", "Allow continue (Hi Pai); " ARCADE_SWITCH},
 #endif
     {"wtfn64_angrylion_deinterlace", "VI deinterlacing; weave|bob"},
     {"wtfn64_vi_filter", "VI filtering; enabled|disabled"},
@@ -86,6 +108,10 @@ void renderer_register_options(retro_environment_t environment)
             }
             if (!strcmp(d->key, "n64emu_rdp_scale"))
                 d->category_key = "hacks";
+#ifndef N64EMU_USF
+            if (!strncmp(d->key, ARCADE_OPTION, sizeof(ARCADE_OPTION) - 1))
+                d->category_key = "arcade";
+#endif
             if (!strcmp(d->key, "wtfn64_vi_filter") || !strcmp(d->key, "wtfn64_vi_dedither") ||
                 !strcmp(d->key, "wtfn64_vi_blur"))
                 d->info = "Applies immediately to SoftRDP.";
@@ -146,6 +172,81 @@ static bool toggle(retro_environment_t env, const char *key, bool fallback)
     const char *v = value(env, key, fallback ? "enabled" : "disabled");
     return !strcmp(v, "enabled") ? true : !strcmp(v, "disabled") ? false : fallback;
 }
+
+#ifndef N64EMU_USF
+struct arcade_dip_field {
+    const char *key;
+    unsigned shift, mask;
+    uint8_t encoding[8];
+};
+
+static unsigned arcade_option_index(retro_environment_t env, const char *key)
+{
+    const char *selected = value(env, key, "");
+    for (unsigned i = 0; options[i].key; ++i) {
+        if (strcmp(key, options[i].key)) continue;
+        const char *choice = strchr(options[i].value, ';') + 2;
+        for (unsigned index = 0; index < 8; ++index) {
+            const char *end = strchr(choice, '|');
+            const size_t length = end ? (size_t)(end - choice) : strlen(choice);
+            if (strncmp(selected, choice, length) == 0 && selected[length] == 0)
+                return index;
+            if (!end) break;
+            choice = end + 1;
+        }
+        break;
+    }
+    return 0;
+}
+
+void arcade_read_options(retro_environment_t env, struct aleck64 *board)
+{
+    static const struct arcade_dip_field star_soldier[] = {
+        {ARCADE_OPTION "coinage",     24, 7, {7, 6, 5, 4, 3, 2, 1, 0}},
+        {ARCADE_OPTION "players",    27, 3, {3, 2, 1, 0}},
+        {ARCADE_OPTION "auto_level", 29, 3, {3, 2, 1, 0}},
+        {ARCADE_OPTION "joystick",   31, 1, {0, 1}},
+        {ARCADE_OPTION "difficulty", 16, 3, {3, 2, 1, 0}},
+        {ARCADE_OPTION "extend",     18, 3, {3, 2, 1, 0}},
+        {ARCADE_OPTION "rapid",      20, 1, {0, 1}},
+        {ARCADE_OPTION "demo_sound", 21, 1, {0, 1}},
+        {ARCADE_OPTION "language",   22, 1, {1, 0}},
+        {NULL}
+    };
+    static const struct arcade_dip_field vivid_dolls[] = {
+        {ARCADE_OPTION "coinage",    24, 7, {7, 3, 5, 1, 6, 2, 4, 0}},
+        {ARCADE_OPTION "difficulty", 16, 3, {3, 2, 1, 0}},
+        {ARCADE_OPTION "lives",      18, 3, {3, 2, 1, 0}},
+        {NULL}
+    };
+    static const struct arcade_dip_field hi_pai[] = {
+        {ARCADE_OPTION "coinage",    24, 7, {7, 3, 5, 4, 6, 2, 1, 0}},
+        {ARCADE_OPTION "free_play",  31, 1, {1, 0}},
+        {ARCADE_OPTION "difficulty", 16, 7, {7, 4, 2, 0}},
+        {ARCADE_OPTION "kuitan",     19, 1, {0, 1}},
+        {ARCADE_OPTION "continue",   20, 1, {0, 1}},
+        {ARCADE_OPTION "demo_sound", 21, 1, {0, 1}},
+        {NULL}
+    };
+    if (board->game == ALECK64_NONE) return;
+    const struct arcade_dip_field *fields = NULL;
+    switch (board->game) {
+    case ALECK64_STAR_SOLDIER: fields = star_soldier; break;
+    case ALECK64_VIVID_DOLLS: fields = vivid_dolls; break;
+    case ALECK64_HI_PAI:
+    case ALECK64_HI_PAI_2: fields = hi_pai; break;
+    default: break;
+    }
+    uint32_t dips = 0xffff0000;
+    for (const struct arcade_dip_field *f = fields; f && f->key; ++f) {
+        const unsigned index = arcade_option_index(env, f->key);
+        dips = (dips & ~(f->mask << f->shift)) | ((uint32_t)f->encoding[index] << f->shift);
+    }
+    if (toggle(env, ARCADE_OPTION "test", false)) dips &= ~aleck64_test_dip(board->game);
+    board->dip_switches = dips;
+}
+#endif
+
 void renderer_read_options(retro_environment_t env)
 {
     struct renderer_settings *s = &renderer_settings;

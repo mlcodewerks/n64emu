@@ -137,6 +137,11 @@ void n64video_update_screen(void)
         for (uint32_t y = 0; y < output.height; ++y)
             sr_bgra_pixels((const uint8_t *)(source + (size_t)y * info.width),
                            (uint8_t *)(output.pixels + (size_t)y * output.pitch), output.width);
+    if (config.gfx.draw_overlay)
+        config.gfx.draw_overlay(config.gfx.overlay_context, (uint8_t *)output.pixels,
+                                output.pitch, output.width, output.height,
+                                crop_x, crop_y, info.width, *config.gfx.vi_reg[VI_WIDTH] & 0xfff,
+                                config.upscale * (info.interlaced ? 2 : 1));
     if(config.vi.widescreen) output.height_out=output.height_out*3/4;
     vdac_write(&output); vdac_sync(false);
 }

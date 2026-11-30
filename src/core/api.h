@@ -51,6 +51,7 @@ void n64emu_run(void);
 void n64emu_reset(void);
 void n64emu_get_av(n64emu_av *av);
 void n64emu_set_controller(unsigned port, bool connected);
+const char *n64emu_get_button_label(unsigned port, unsigned button);
 unsigned n64emu_option_count(void);
 bool n64emu_get_option(unsigned index, n64emu_option *option);
 unsigned n64emu_option_category_count(void);

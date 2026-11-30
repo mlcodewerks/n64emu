@@ -85,6 +85,7 @@ void init_pif(struct pif* pif,
     void* jbds[PIF_CHANNELS_COUNT],
     const struct joybus_device_interface* ijbds[PIF_CHANNELS_COUNT],
     const uint8_t* ipl3,
+    int aleck64,
     struct r4300_core* r4300,
     struct si_controller* si);
 

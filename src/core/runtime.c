@@ -11,6 +11,11 @@
 #include "core/file.h"
 #include "core/input.h"
 #include "core/cheats.h"
+#ifndef N64EMU_USF
+#include "device/ique.h"
+#include "main/aleck64_rom.h"
+#include "main/ique_cmd.h"
+#endif
 
 #include "core/frontend.h"
 #include "device/rcp/rdp/softrdp/softrdp_video.h"
@@ -27,6 +32,7 @@
 #include "device/r4300/r4300_core.h"
 #include "device/memory.h"
 #include "main/main.h"
+#include "main/savestates.h"
 #include "core/log.h"
 
 #include "main/util.h"
@@ -198,6 +204,7 @@ void run_emulation_frame()
         main_prerun();
         initializing = false;
 #ifndef N64EMU_USF
+        arcade_read_options(environ_cb, &g_dev.aleck64);
         g_dev.on_boot = apply_boot_cheats;
         apply_boot_cheats(&g_dev);
 #endif
@@ -380,6 +387,15 @@ void core_runtime_set_environment(retro_environment_t cb)
 
     environ_cb(RETRO_ENVIRONMENT_SET_SUBSYSTEM_INFO, (void *)subsystems);
 
+#ifndef N64EMU_USF
+    /* Open the container through VFS so frontends that normally load
+     * compressed members into memory can hand us the whole Aleck64 set. */
+    static const struct retro_system_content_info_override content_overrides[] = {
+        {"zip|7z|cmd", true, false},
+        {NULL, false, false}
+    };
+    environ_cb(RETRO_ENVIRONMENT_SET_CONTENT_INFO_OVERRIDE, (void *)content_overrides);
+#endif
     setup_variables();
 }
 
@@ -387,9 +403,17 @@ void core_runtime_get_system_info(struct retro_system_info *info)
 {
     info->library_name = "n64emu";
     info->library_version = "0.01";
+#ifdef N64EMU_USF
     info->valid_extensions = "n64|v64|z64|bin|u1";
+#else
+    info->valid_extensions = "n64|v64|z64|bin|u1|u2|u3|u4|app|cmd|zip|7z";
+#endif
     info->need_fullpath = false;
+#ifdef N64EMU_USF
     info->block_extract = false;
+#else
+    info->block_extract = true;
+#endif
 }
 
 void core_runtime_get_system_av_info(struct retro_system_av_info *info)
@@ -480,6 +504,25 @@ static char *find_sidecar(const char *path, const char *suffix)
     return result;
 }
 
+#ifndef N64EMU_USF
+static bool load_archive_parent(const char *path, void **data, size_t *size)
+{
+    const char *separator = rom_archive_separator(path);
+    if (!separator) return false;
+    const size_t length = (size_t)(separator - path);
+    char *archive_path = malloc(length + 1);
+    if (!archive_path) return false;
+    memcpy(archive_path, path, length);
+    archive_path[length] = 0;
+    const bool loaded = load_file(archive_path, data, size) == file_ok;
+    free(archive_path);
+    if (loaded && *size <= UINT32_MAX && rom_is_archive(*data, *size)) return true;
+    free(*data);
+    *data = NULL;
+    return false;
+}
+#endif
+
 static void format_saved_memory(void)
 {
     format_sram(saved_memory.sram);
@@ -520,21 +563,64 @@ bool core_runtime_load_game(const struct retro_game_info *game)
 
 
     if (game->size > UINT32_MAX) goto load_failed;
-    if (!content_data) {
-        if (!game->path || load_file(game->path, &file_data, &content_size) != file_ok)
-            goto load_failed;
+    bool load_from_path = !content_data;
+#ifndef N64EMU_USF
+    const bool open_cmd = rom_has_extension(game->path, ".cmd");
+    struct ique_save_layout ique_saves;
+    bool has_cmd = false;
+    if (open_cmd) load_from_path = false;
+#endif
+    if (load_from_path) {
+        if (!game->path) goto load_failed;
+        file_status_t status = load_file(game->path, &file_data, &content_size);
+        if (status != file_ok
+#ifndef N64EMU_USF
+            && (status != file_open_error || !load_archive_parent(game->path, &file_data, &content_size))
+#endif
+        ) goto load_failed;
         if (content_size > UINT32_MAX) goto load_failed;
         content_data = file_data;
     }
+#ifndef N64EMU_USF
+    else if (!open_cmd && !rom_is_archive(content_data, content_size)) {
+        size_t archive_size;
+        if (load_archive_parent(game->path, &file_data, &archive_size)) {
+            content_size = archive_size;
+            content_data = file_data;
+        }
+    }
+    if ((open_cmd || rom_has_extension(game->path, ".app")) &&
+        !ique_load_content(game->path, retro_get_system_directory(), &content_data, &content_size,
+                           &file_data, &ique_saves, &has_cmd))
+        goto load_failed;
+#endif
 
     /* Loading is synchronous and open_rom copies into core-owned storage.
      * Borrow frontend data during this call, avoiding an extra full ROM copy. */
-    bool loaded = core_open_content(content_data, (uint32_t)content_size);
+    bool loaded = core_open_content(content_data, (uint32_t)content_size, game->path);
     free(file_data); file_data = NULL;
     if (!loaded) {
         if (log_cb) log_cb(RETRO_LOG_ERROR, "Failed to load content.\n");
         goto load_failed;
     }
+#ifndef N64EMU_USF
+    if (has_cmd) {
+        if (!ROM_PARAMS.ique_entry) {
+            core_log(CORE_LOG_ERROR, "iQue .cmd does not describe an iQue game image.");
+            goto load_failed;
+        }
+        const uint32_t boot_limit = ROM_PARAMS.ique_entry +
+            (g_rom_size - 0x1000 < 0x100000 ? g_rom_size - 0x1000 : 0x100000);
+        for (unsigned i = 0; i < IQUE_SAVE_COUNT; ++i) {
+            const struct ique_save_region *region = &ique_saves.regions[i];
+            if (region->size && region->address < boot_limit) {
+                core_log(CORE_LOG_ERROR, "iQue .cmd save region overlaps the game boot segment.");
+                goto load_failed;
+            }
+        }
+        ROM_PARAMS.ique_saves = ique_saves;
+    }
+#endif
     if (log_cb)
         log_cb(RETRO_LOG_INFO, "Timing: %s.\n", renderer_settings.per_cycle_timing ?
                 "Accurate" : renderer_settings.relaxed_fp_status ?
@@ -544,6 +630,7 @@ bool core_runtime_load_game(const struct retro_game_info *game)
     init_audio_libretro(audio_buffer_size);
     sync_open();
     emu_step_initialize();
+    if (ROM_PARAMS.aleck64 != ALECK64_NONE) core_input_describe(ROM_PARAMS.aleck64);
 
     frontend_refresh_rate = vi_expected_refresh_rate_from_tv_standard(ROM_PARAMS.systemtype);
     load_game_successful = true;
@@ -595,6 +682,9 @@ void update_variables(bool startup)
     else
     {
         renderer_read_live_options(environ_cb);
+#ifndef N64EMU_USF
+        arcade_read_options(environ_cb, &g_dev.aleck64);
+#endif
         if (renderer_open)
         {
             n64video_set_vi_options(renderer_settings.vi_filter, renderer_settings.dedither,
@@ -623,9 +713,11 @@ void core_runtime_run(void)
     const int64_t audio_start_clock = g_dev.r4300.cp0.count_clock;
     run_emulation_frame();
 #ifndef N64EMU_USF
-    if (input_cb && cheats_use_button() && input_cb(0, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_L3))
+    if (ROM_PARAMS.aleck64 == ALECK64_NONE && input_cb && cheats_use_button() &&
+        input_cb(0, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_L3))
         cheats_press_button();
     cheats_apply(&g_dev, false);
+    if (ROM_PARAMS.ique_entry) ique_sync_save(&g_dev.r4300, &ROM_PARAMS.ique_saves);
 #endif
     /* The frontend must pace these same guest fields, rather than advancing
      * a nominal 60/50 fields per wall-clock second for every VI mode. */
@@ -660,7 +752,7 @@ void core_runtime_run(void)
 }
 void core_runtime_reset(void)
 {
-    if (g_EmulatorRunning) main_reset(0);
+    if (g_EmulatorRunning) main_reset(ROM_PARAMS.aleck64 != ALECK64_NONE || ROM_PARAMS.ique_entry != 0);
 }
 
 void *core_runtime_get_memory_data(unsigned type)
@@ -684,7 +776,9 @@ size_t core_runtime_get_memory_size(unsigned type)
     switch (type)
     {
     case RETRO_MEMORY_SYSTEM_RAM:
-        return renderer_settings.disable_expansion_pak ? RDRAM_BASE_SIZE : RDRAM_MAX_SIZE;
+        return ROM_PARAMS.aleck64 == ALECK64_MAGICAL_TETRIS ||
+            (renderer_settings.disable_expansion_pak && ROM_PARAMS.aleck64 == ALECK64_NONE && !ROM_PARAMS.ique_entry) ?
+            RDRAM_BASE_SIZE : RDRAM_MAX_SIZE;
     case RETRO_MEMORY_TRANSFERPAK:
     case RETRO_MEMORY_DD:
     case RETRO_MEMORY_SAVE_RAM:
@@ -697,7 +791,7 @@ size_t core_runtime_get_memory_size(unsigned type)
 size_t core_runtime_serialize_size(void)
 {
     size_t base=16788288 + 1024 + 4 + RDP_TOTAL_EXTRA_STATE_BYTES;
-    return base;
+    return base + (ROM_PARAMS.aleck64 == ALECK64_NONE ? 0 : ALECK64_STATE_BYTES);
 }
 
 bool core_runtime_serialize(void *data, size_t size)
@@ -715,9 +809,15 @@ bool core_runtime_unserialize(const void *data, size_t size)
                        ((unsigned)header[10] << 8) | header[11];
     size_t extra = version >= 0x00012600 ? RDP_TOTAL_EXTRA_STATE_BYTES : version >= 0x00012100 ? RDP_LEGACY_TOTAL_EXTRA_STATE_BYTES + RDP_CPU_V133_STATE_BYTES : version >= 0x00012000 ? RDP_LEGACY_TOTAL_EXTRA_STATE_BYTES + RDP_CPU_V132_STATE_BYTES : version >= 0x00011f00 ? RDP_LEGACY_TOTAL_EXTRA_STATE_BYTES + RDP_CPU_V131_STATE_BYTES : version >= 0x00011b00 ? RDP_LEGACY_TOTAL_EXTRA_STATE_BYTES : version >= 0x00011a00 ? RDP_EXTRA_STATE_BYTES : version >= 0x00010e00 ? 151552 : version >= 0x00010d00 ? 20480 : version >= 0x00010c00 ? 16384 :
                    version >= 0x00010b00 ? 8192 : version >= 0x00010200 ? 4096 : 0;
+    if (ROM_PARAMS.aleck64 != ALECK64_NONE) {
+        if (version == SAVESTATE_ALECK64_SDRAM_VERSION) extra += ALECK64_STATE_BYTES;
+        else if (version == SAVESTATE_CPU_WRITE_VERSION) extra += ALECK64_LEGACY_STATE_BYTES;
+        else return false;
+    }
     if (size < 16788288 + 1024 + 4 + extra) return false;
     if(!main_stateload(data))return false;
 #ifndef N64EMU_USF
+    if (ROM_PARAMS.ique_entry) ique_sync_save(&g_dev.r4300, &ROM_PARAMS.ique_saves);
     /* Queued PCM and resampler history belong to the abandoned timeline. */
     reset_audio_timeline_libretro(&g_dev.ai);
 #endif
@@ -838,6 +938,10 @@ int renderer_open_content(void)
     config.gfx.mi_intr_cb = gfx_info.CheckInterrupts;
     config.gfx.dp_reg = (uint32_t **)&gfx_info.DPC_START_REG;
     config.gfx.vi_reg = (uint32_t **)&gfx_info.VI_STATUS_REG;
+    if (ROM_PARAMS.aleck64 != ALECK64_NONE) {
+        config.gfx.overlay_context = &g_dev.aleck64;
+        config.gfx.draw_overlay = aleck64_draw_overlay;
+    }
     n64video_init(&config);
     n64video_set_native_lod(renderer_settings.native_lod);
     if (log_cb) {

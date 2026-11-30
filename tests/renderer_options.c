@@ -59,7 +59,8 @@ static bool environment(unsigned command, void *data)
         assert(!v2->categories);
 #else
         assert(v2->categories && !strcmp(v2->categories[0].key, "hacks"));
-        assert(!strcmp(v2->categories[0].desc, "Hacks") && !v2->categories[1].key);
+        assert(!strcmp(v2->categories[0].desc, "Hacks"));
+        assert(!strcmp(v2->categories[1].key, "arcade") && !v2->categories[2].key);
 #endif
         const struct retro_core_option_v2_definition *d = v2->definitions;
         for (; d->key; ++d) {
@@ -77,6 +78,8 @@ static bool environment(unsigned command, void *data)
                 assert(!strcmp(d->default_value, "disabled") && !strcmp(d->values[1].value, "enabled"));
             } else if (!strcmp(d->key, "n64emu_rdp_scale")) {
                 assert(d->category_key && !strcmp(d->category_key, "hacks"));
+            } else if (!strncmp(d->key, "n64emu_aleck64_", sizeof("n64emu_aleck64_") - 1)) {
+                assert(d->category_key && !strcmp(d->category_key, "arcade"));
             } else assert(!d->category_key);
             ++registered;
             if (!strcmp(d->key, "wtfn64_crop_overscan")) {
@@ -123,7 +126,7 @@ int main(void)
 #ifdef N64EMU_USF
         assert(registered == 9 && timing_registered == 0);
 #else
-        assert(registered == 14 && timing_registered == 1);
+        assert(registered == 28 && timing_registered == 1);
 #endif
         assert(crop_registered == 1);
         for (unsigned i = 0; i < sizeof(old_values)/sizeof(old_values[0]); ++i) {

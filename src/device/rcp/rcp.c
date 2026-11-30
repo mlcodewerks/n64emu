@@ -495,6 +495,7 @@ static void update_mi_intr_mask(uint32_t* mi_intr_mask, uint32_t w)
 void init_mi(struct mi_controller* mi, struct r4300_core* r4300)
 {
     mi->r4300 = r4300;
+    mi->ique = 0;
 }
 
 void poweron_mi(struct mi_controller* mi)
@@ -509,13 +510,43 @@ void read_mi_regs(void* opaque, uint32_t address, uint32_t* value)
     struct mi_controller* mi = (struct mi_controller*)opaque;
     uint32_t reg = mi_reg(address);
 
-    *value = mi->regs[reg];
+    if (reg < MI_REGS_COUNT) {
+        *value = mi->regs[reg];
+        return;
+    }
+    *value = 0;
+    if (!mi->ique) return;
+    switch (reg * 4) {
+    case 0x14: {
+        /* BB secure-kernel calls put the operation in v0 and read the
+         * secure exception register. Games use keepalive during SI reads. */
+        int64_t *v0 = &r4300_regs(mi->r4300)[2];
+        *v0 = *v0 == 0x0e ? 0 : -1;
+        mi->r4300->mmio_changed_gpr = true;
+        break;
+    }
+    case 0x38:
+        *value = mi->regs[MI_INTR_REG] | 0x02000000;
+        break;
+    case 0x3c:
+        *value = mi->regs[MI_INTR_MASK_REG];
+        break;
+    }
 }
 
 void write_mi_regs(void* opaque, uint32_t address, uint32_t value, uint32_t mask)
 {
     struct mi_controller* mi = (struct mi_controller*)opaque;
     uint32_t reg = mi_reg(address);
+
+    if (mi->ique && reg == 0x3c / 4) {
+        const uint32_t commands = value & mask;
+        for (unsigned bit = 6; bit < 14; ++bit) {
+            if (commands & (1u << (2 * bit))) mi->regs[MI_INTR_MASK_REG] &= ~(1u << bit);
+            if (commands & (2u << (2 * bit))) mi->regs[MI_INTR_MASK_REG] |= 1u << bit;
+        }
+        reg = MI_INTR_MASK_REG;
+    }
 
     int64_t* cp0_cycle_count = r4300_cp0_cycle_count(&mi->r4300->cp0);
 

@@ -4,12 +4,12 @@
 #include "main/rom.h"
 #include "device/memory.h"
 static bool content_open;
-bool core_open_content(const void *data, unsigned size)
+bool core_open_content(const void *data, unsigned size, const char *path)
 {
-    if (content_open || g_mem_base || !data || size < 4096) return false;
+    if (content_open || g_mem_base || !data || size < 4) return false;
     g_mem_base = init_mem_base();
     if (!g_mem_base) return false;
-    if (open_rom(data, size) != CORE_OK) {
+    if (open_rom(data, size, path) != CORE_OK) {
         release_mem_base(g_mem_base);
         g_mem_base = NULL;
         return false;

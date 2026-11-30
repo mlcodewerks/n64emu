@@ -26,6 +26,7 @@ void init_r4300(struct r4300_core* r4300, struct memory* mem, struct mi_controll
 
     (void)emumode;
     init_cp0(&r4300->cp0, interrupt_handlers);
+    r4300->cp0.tlb.aleck64 = false;
 #if defined(__LIBRETRO__) && !defined(N64EMU_USF)
     r4300->cp0.overclock_shift = renderer_settings.cpu_overclock_shift;
 #endif
@@ -80,6 +81,7 @@ void poweron_r4300(struct r4300_core* r4300)
     r4300->retired_ops=r4300->random_epoch=0;r4300->random_value=31;r4300->random_bound=0;r4300->random_wired_count=0;
     r4300->branch_target=r4300->branch_sequence=0;
     r4300->irq_writeback_deadline=0;r4300->irq_writeback_pending=0;
+    r4300->mmio_changed_gpr = false;
     r4300->icache_fill_end=0;r4300->icache_fill_index=0;
     r4300->fast_memory_timing=0;
     memset(r4300->random_wired_deadline,0,sizeof(r4300->random_wired_deadline));memset(r4300->random_wired_value,0,sizeof(r4300->random_wired_value));

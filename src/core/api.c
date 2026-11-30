@@ -1,5 +1,7 @@
 #include "core/api.h"
+#include "core/input.h"
 #include "core/runtime.h"
+#include "main/rom.h"
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -9,6 +11,11 @@
 static n64emu_host host;
 static char *system_directory;
 static bool initialized, loaded, changed;
+
+const char *n64emu_get_button_label(unsigned port, unsigned button)
+{
+    return core_input_button_label(loaded ? ROM_PARAMS.aleck64 : ALECK64_NONE, port, button);
+}
 static const struct retro_core_option_v2_definition *definitions;
 static const struct retro_core_option_v2_category *categories;
 static const char *selected[64];

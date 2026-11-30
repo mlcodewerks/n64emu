@@ -49,21 +49,39 @@ INCFLAGS += \
 	-I$(CORE_DIR)/src/device/rcp/rdp
 
 ifeq ($(USF),1)
-SOURCES_USF = $(CORE_DIR)/src/usf/usf.cpp $(CORE_DIR)/src/usf/pj64_state.c $(ROOT_DIR)/deps/miniz/miniz.c
-COREFLAGS += -DMINIZ_NO_ARCHIVE_APIS -DMINIZ_NO_STDIO -DMINIZ_NO_ZLIB_COMPATIBLE_NAMES
+SOURCES_USF = $(CORE_DIR)/src/usf/usf.cpp $(CORE_DIR)/src/usf/pj64_state.c
+COREFLAGS += -DMINIZ_NO_ARCHIVE_APIS
+else
+SOURCES_CONTENT = \
+	$(CORE_DIR)/src/main/aleck64_rom.c \
+	$(CORE_DIR)/src/main/ique_cmd.c \
+	$(CORE_DIR)/src/device/ique.c \
+	$(ROOT_DIR)/deps/tiny-aes-c/aes.c \
+	$(ROOT_DIR)/deps/sha1/sha1.c
+LZMA_SDK_DIR = $(ROOT_DIR)/deps/lzma-sdk
+LZMA_SDK_SOURCES = $(addprefix $(LZMA_SDK_DIR)/,7zArcIn.c 7zBuf.c 7zBuf2.c \
+	7zCrc.c 7zCrcOpt.c 7zDec.c 7zStream.c Bcj2.c Bra.c Bra86.c BraIA64.c \
+	CpuArch.c Delta.c LzmaDec.c Lzma2Dec.c Ppmd7.c Ppmd7Dec.c)
+SOURCES_CONTENT += $(LZMA_SDK_SOURCES)
+$(LZMA_SDK_SOURCES:.c=.o): CFLAGS += -DZ7_EXTRACT_ONLY -DZ7_PPMD_SUPPORT
+$(ROOT_DIR)/deps/tiny-aes-c/aes.o $(CORE_DIR)/src/main/ique_cmd.o: CFLAGS += -DECB=0 -DCTR=0
 endif
+COREFLAGS += -DMINIZ_NO_STDIO -DMINIZ_NO_ZLIB_COMPATIBLE_NAMES -DMINIZ_NO_ARCHIVE_WRITING_APIS
 
 ifneq (,$(findstring win,$(platform)))
 	INCFLAGS += -I$(ROOT_DIR)/deps/mman
 endif
 
 SOURCES_C = \
+	$(SOURCES_CONTENT) \
+	$(ROOT_DIR)/deps/miniz/miniz.c \
 	$(CORE_DIR)/src/core/lifecycle.c \
 	$(CORE_DIR)/src/core/file.c \
 	$(CORE_DIR)/src/core/log.c \
 	$(CORE_DIR)/src/core/controller.c \
 	$(CORE_DIR)/src/core/clock.c \
 	$(CORE_DIR)/src/core/storage.c \
+	$(CORE_DIR)/src/device/aleck64.c \
 	$(CORE_DIR)/src/device/cart.c \
 	$(CORE_DIR)/src/device/controllers.c \
 	$(CORE_DIR)/src/device/dd_controller.c \

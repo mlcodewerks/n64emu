@@ -1,0 +1,413 @@
+#include "aleck64_rom.h"
+#include "core/log.h"
+#include "device/memory.h"
+#include "lzma-sdk/7z.h"
+#include "lzma-sdk/7zCrc.h"
+#include "miniz/miniz.h"
+#include <ctype.h>
+#include <encodings/crc32.h>
+#include <encodings/utf.h>
+#include <stdlib.h>
+#include <string.h>
+
+/* Program ROM regions from MAME's Nintendo/SETA driver. CRCs are for the
+ * original 16-bit-swapped chips (ROM_LOAD16_WORD_SWAP in aleck64.cpp).
+ * The other regions in these sets do not appear on the E92 cartridge bus. */
+static const struct aleck64_rom_set {
+    const char *name;
+    enum aleck64_game game;
+    size_t first_size;
+    uint32_t first_crc;
+    uint32_t second_crc; /* optional second chip, same size as the first */
+    uint32_t header_crc1, header_crc2;
+    const char *chips[2];
+} rom_sets[] = {
+    { "11beat",   ALECK64_ELEVEN_BEAT,    0x0800000, 0x02faa8a7, 0,          0xc8141d35, 0x4f631668, {"nus-zhaj.u3"} },
+    { "starsldr", ALECK64_STAR_SOLDIER,   0x0c00000, 0xa4edac93, 0,          0x4fee467a, 0x86ea116c, {"nus-zhbj-0.u3"} },
+    { "vivdolls", ALECK64_VIVID_DOLLS,    0x0800000, 0xf3220e29, 0,          0xbd188617, 0x80a547e4, {"nus-zsaj-0.u3"} },
+    { "mayjin3",  ALECK64_MAYJINSEN,      0x0800000, 0x52a37340, 0,          0x4d6c646b, 0xb98aeeb5, {"nus-zscj-0.u3"} },
+    { "twrshaft", ALECK64_TOWER_SHAFT,    0x1000000, 0x904a91a7, 0,          0xbc535ccd, 0x62de9215, {"ua3012-all02.u3"} },
+    { "doncdoon", ALECK64_DONCHAN,        0x1000000, 0xf362fa82, 0x47c56387, 0xda2fccdf, 0xab7aa3a6, {"ua3003-all01.u3", "ua3003-alh01.u4"} },
+    { "kurufev",  ALECK64_KURUKURU,       0x1000000, 0x00db4dbc, 0xc96bc7c0, 0xa719e33c, 0x2af6d3d9, {"ua3088-all01.u3", "ua3088-alh04.u4"} },
+    { "hipai",    ALECK64_HI_PAI,         0x1000000, 0xeb4b96d0, 0xb8e35ddf, 0xb921fcdf, 0xf7df8d9b, {"ua2011-all02.u3", "ua2011-alh02.u4"} },
+    { "hipai2",   ALECK64_HI_PAI_2,       0x1000000, 0x88b83e93, 0x4f79fa94, 0x2fa70ca1, 0xd4ee5a59, {"ua3029-all01.u3", "ua3029-alh01.u4"} },
+    { "srmvs",    ALECK64_MAHJONG_VS,     0x2000000, 0xdd7dd81f, 0,          0xe49f338c, 0x94de50ff, {"nus-zsej-1.u2"} },
+    { "srmvsa",   ALECK64_MAHJONG_VS,     0x2000000, 0x44f40102, 0,          0x0ba69e6c, 0x2f3e6d8d, {"nus-zsej-0.u2"} },
+    { "mtetrisc", ALECK64_MAGICAL_TETRIS, 0x1000000, 0xc9de64db, 0,          0xe6fcb468, 0xcfac7528, {"nus-zcaj.u4"} },
+};
+enum { ROM_SET_COUNT = sizeof(rom_sets) / sizeof(rom_sets[0]) };
+
+static uint32_t read_be32(const uint8_t *p)
+{
+    return (uint32_t)p[0] << 24 | (uint32_t)p[1] << 16 | (uint32_t)p[2] << 8 | p[3];
+}
+
+static uint32_t chip_crc(const uint8_t *big_endian, size_t size)
+{
+    uint8_t swapped[4096];
+    uint32_t crc = 0;
+    for (size_t offset = 0; offset < size; offset += sizeof(swapped)) {
+        for (size_t i = 0; i < sizeof(swapped); ++i)
+            swapped[i] = big_endian[offset + (i ^ 1u)];
+        crc = encoding_crc32(crc, swapped, sizeof(swapped));
+    }
+    return crc;
+}
+
+enum aleck64_game aleck64_identify_rom(const uint8_t *rom, size_t size, const char **incomplete_set)
+{
+    if (size < 0x1000) return ALECK64_NONE;
+    const uint32_t crc1 = read_be32(rom + 0x10), crc2 = read_be32(rom + 0x14);
+    for (unsigned i = 0; i < ROM_SET_COUNT; ++i) {
+        const struct aleck64_rom_set *set = &rom_sets[i];
+        if (crc1 != set->header_crc1 || crc2 != set->header_crc2) continue;
+        if (size < set->first_size * (set->second_crc ? 2 : 1)) {
+            *incomplete_set = set->name;
+            return ALECK64_NONE;
+        }
+        return set->game;
+    }
+    if (size != 0x0800000 && size != 0x0c00000 && size != 0x1000000 && size != 0x2000000)
+        return ALECK64_NONE;
+
+    /* The 5101 also appears in console conversions. Check the chip bytes
+     * as a fallback when the ROM header does not have a known checksum pair. */
+    if (rom[0x3b] != 'Z') {
+        uint64_t ipl3_sum = 0;
+        for (size_t i = 0x40; i < 0x1000; i += 4)
+            ipl3_sum += (uint32_t)rom[i] << 24 | (uint32_t)rom[i + 1] << 16 |
+                        (uint32_t)rom[i + 2] << 8 | rom[i + 3];
+        if (ipl3_sum != UINT64_C(0xa5f80bf620)) return ALECK64_NONE;
+    }
+
+    const size_t prefix_size = size == 0x2000000 ? 0x1000000 : size;
+    const uint32_t prefix_crc = chip_crc(rom, prefix_size);
+    const uint32_t full_crc = size == prefix_size ? prefix_crc : chip_crc(rom, size);
+    for (unsigned i = 0; i < ROM_SET_COUNT; ++i) {
+        const struct aleck64_rom_set *set = &rom_sets[i];
+        if (set->second_crc) {
+            if (size == set->first_size * 2 && prefix_crc == set->first_crc &&
+                chip_crc(rom + set->first_size, set->first_size) == set->second_crc)
+                return set->game;
+        } else if (size == set->first_size && full_crc == set->first_crc) {
+            return set->game;
+        }
+    }
+    return ALECK64_NONE;
+}
+
+bool rom_has_extension(const char *path, const char *ext)
+{
+    const char *suffix = path ? strrchr(path, '.') : NULL;
+    if (!suffix) return false;
+    while (*suffix && *ext) {
+        char c = *suffix++;
+        if (c >= 'A' && c <= 'Z') c += 'a' - 'A';
+        if (c != *ext++) return false;
+    }
+    return !*suffix && !*ext;
+}
+
+static bool path_equal(const char *a, const char *b, size_t length)
+{
+    for (size_t i = 0; i < length; ++i)
+        if (tolower((unsigned char)a[i]) != tolower((unsigned char)b[i])) return false;
+    return true;
+}
+
+const char *rom_archive_separator(const char *path)
+{
+    if (!path) return NULL;
+    for (const char *hash = strchr(path, '#'); hash; hash = strchr(hash + 1, '#')) {
+        const size_t length = (size_t)(hash - path);
+        if (hash[1] && ((length > 4 && path_equal(hash - 4, ".zip", 4)) ||
+                        (length > 3 && path_equal(hash - 3, ".7z", 3))))
+            return hash;
+    }
+    return NULL;
+}
+
+static bool is_rom_member(const char *name)
+{
+    static const char *const extensions[] = { ".n64", ".v64", ".z64", ".bin", ".u1", ".u2", ".u3", ".u4", ".app" };
+    for (size_t i = 0; i < sizeof(extensions) / sizeof(extensions[0]); ++i)
+        if (rom_has_extension(name, extensions[i])) return true;
+    return false;
+}
+
+enum archive_format { ARCHIVE_NONE, ARCHIVE_ZIP, ARCHIVE_7Z };
+
+static enum archive_format archive_format(const void *data, size_t size)
+{
+    if (size >= 4 && !memcmp(data, "PK\003\004", 4)) return ARCHIVE_ZIP;
+    if (size >= k7zSignatureSize && !memcmp(data, k7zSignature, k7zSignatureSize)) return ARCHIVE_7Z;
+    return ARCHIVE_NONE;
+}
+
+bool rom_is_archive(const void *data, size_t size)
+{
+    return data && archive_format(data, size) != ARCHIVE_NONE;
+}
+
+struct archive_stream {
+    ILookInStream stream;
+    const uint8_t *data;
+    size_t size, position;
+};
+
+static SRes archive_look(ILookInStreamPtr stream, const void **data, size_t *size)
+{
+    const struct archive_stream *source = (const struct archive_stream *)stream;
+    const size_t remaining = source->size - source->position;
+    if (*size > remaining) *size = remaining;
+    *data = source->data + source->position;
+    return SZ_OK;
+}
+
+static SRes archive_skip(ILookInStreamPtr stream, size_t size)
+{
+    struct archive_stream *source = (struct archive_stream *)stream;
+    if (size > source->size - source->position) return SZ_ERROR_INPUT_EOF;
+    source->position += size;
+    return SZ_OK;
+}
+
+static SRes archive_read(ILookInStreamPtr stream, void *data, size_t *size)
+{
+    const void *bytes;
+    archive_look(stream, &bytes, size);
+    if (*size) memcpy(data, bytes, *size);
+    return archive_skip(stream, *size);
+}
+
+static SRes archive_seek(ILookInStreamPtr stream, Int64 *position, ESzSeek origin)
+{
+    struct archive_stream *source = (struct archive_stream *)stream;
+    const Int64 size = (Int64)source->size;
+    Int64 base = 0;
+    switch (origin) {
+    case SZ_SEEK_SET: break;
+    case SZ_SEEK_CUR: base = (Int64)source->position; break;
+    case SZ_SEEK_END: base = size; break;
+    default: return SZ_ERROR_FAIL;
+    }
+    if (*position < -base || *position > size - base) return SZ_ERROR_INPUT_EOF;
+    *position += base;
+    source->position = (size_t)*position;
+    return SZ_OK;
+}
+
+static void *archive_alloc(ISzAllocPtr allocator, size_t size)
+{
+    (void)allocator;
+    /* Bound both metadata allocations and the decoded size of a solid block. */
+    return size <= 2u * CART_ROM_MAX_SIZE ? malloc(size) : NULL;
+}
+
+static void archive_free(ISzAllocPtr allocator, void *address)
+{
+    (void)allocator;
+    free(address);
+}
+
+static const ISzAlloc archive_allocator = { archive_alloc, archive_free };
+
+struct rom_archive {
+    enum archive_format format;
+    mz_zip_archive zip;
+    CSzArEx seven_zip;
+    struct archive_stream source;
+    UInt32 block;
+    Byte *buffer;
+    size_t buffer_size;
+};
+
+struct archive_member {
+    char name[512];
+    size_t size;
+    uint32_t crc;
+    bool has_crc;
+};
+
+static uint32_t open_archive(struct rom_archive *archive, const void *data, size_t size)
+{
+    archive->format = archive_format(data, size);
+    if (archive->format == ARCHIVE_ZIP) {
+        if (!mz_zip_reader_init_mem(&archive->zip, data, size, 0)) return 0;
+        return mz_zip_reader_get_num_files(&archive->zip);
+    }
+    if (archive->format == ARCHIVE_7Z) {
+        archive->source = (struct archive_stream){
+            { archive_look, archive_skip, archive_read, archive_seek }, data, size, 0
+        };
+        archive->block = UINT32_MAX;
+        CrcGenerateTable();
+        SzArEx_Init(&archive->seven_zip);
+        if (SzArEx_Open(&archive->seven_zip, &archive->source.stream,
+                        &archive_allocator, &archive_allocator) == SZ_OK)
+            return archive->seven_zip.NumFiles;
+    }
+    return 0;
+}
+
+static void close_archive(struct rom_archive *archive)
+{
+    if (archive->format == ARCHIVE_ZIP && archive->zip.m_pState) mz_zip_reader_end(&archive->zip);
+    if (archive->format == ARCHIVE_7Z) {
+        free(archive->buffer);
+        SzArEx_Free(&archive->seven_zip, &archive_allocator);
+    }
+}
+
+static bool get_member(struct rom_archive *archive, uint32_t index, struct archive_member *out)
+{
+    if (archive->format == ARCHIVE_ZIP) {
+        mz_zip_archive_file_stat entry;
+        if (!mz_zip_reader_file_stat(&archive->zip, index, &entry) ||
+            entry.m_is_directory || !entry.m_is_supported || entry.m_uncomp_size > CART_ROM_MAX_SIZE)
+            return false;
+        memcpy(out->name, entry.m_filename, sizeof(out->name));
+        out->name[sizeof(out->name) - 1] = 0;
+        out->size = (size_t)entry.m_uncomp_size;
+        out->crc = entry.m_crc32;
+        out->has_crc = true;
+        return true;
+    }
+
+    const CSzArEx *db = &archive->seven_zip;
+    const uint64_t size = SzArEx_GetFileSize(db, index);
+    if (SzArEx_IsDir(db, index) || size > CART_ROM_MAX_SIZE) return false;
+    out->size = (size_t)size;
+    out->has_crc = SzBitWithVals_Check(&db->CRCs, index);
+    out->crc = out->has_crc ? db->CRCs.Vals[index] : 0;
+    out->name[0] = 0;
+    uint16_t utf16[512];
+    size_t chars = SzArEx_GetFileNameUtf16(db, index, NULL);
+    if (chars && chars <= sizeof(utf16) / sizeof(*utf16)) {
+        SzArEx_GetFileNameUtf16(db, index, utf16);
+        size_t bytes;
+        if (utf16_conv_utf8(NULL, &bytes, utf16, chars - 1) && bytes < sizeof(out->name)) {
+            utf16_conv_utf8((uint8_t *)out->name, &bytes, utf16, chars - 1);
+            out->name[bytes] = 0;
+        }
+    }
+    return true;
+}
+
+static bool extract_member(struct rom_archive *archive, uint32_t index, uint8_t *data, size_t size)
+{
+    if (archive->format == ARCHIVE_ZIP)
+        return mz_zip_reader_extract_to_mem(&archive->zip, index, data, size, 0) != 0;
+
+    size_t offset, extracted;
+    if (SzArEx_Extract(&archive->seven_zip, &archive->source.stream, index, &archive->block,
+                     &archive->buffer, &archive->buffer_size, &offset, &extracted,
+                     &archive_allocator, &archive_allocator) != SZ_OK || extracted != size)
+        return false;
+    memcpy(data, archive->buffer + offset, size);
+    return true;
+}
+
+static const char *member_basename(const char *name, const char *end)
+{
+    const char *base = name;
+    for (; name < end; ++name)
+        if (*name == '/' || *name == '\\') base = name + 1;
+    return base;
+}
+
+static bool matches_chip(const struct archive_member *entry, const struct aleck64_rom_set *set, unsigned chip)
+{
+    const uint32_t crc = chip == 0 ? set->first_crc : set->second_crc;
+    if (!crc || entry->size != set->first_size) return false;
+    if (entry->has_crc) return entry->crc == crc;
+    const char *base = member_basename(entry->name, entry->name + strlen(entry->name));
+    return strlen(base) == strlen(set->chips[chip]) && path_equal(base, set->chips[chip], strlen(base));
+}
+
+bool load_rom_archive(const void *data, size_t size, const char *path, uint8_t **rom,
+                      size_t *rom_size, enum aleck64_game *game, bool *ique_app)
+{
+    struct rom_archive archive = {0};
+    const uint32_t count = open_archive(&archive, data, size);
+    const char *hash = rom_archive_separator(path);
+    const char *selected_member = hash ? hash + 1 : NULL;
+    const char *archive_end = hash ? hash : path ? path + strlen(path) : NULL;
+    const char *archive_name = path ? member_basename(path, archive_end) : "";
+    size_t stem_length = archive_end ? (size_t)(archive_end - archive_name) : 0;
+    if (stem_length >= 4 && path_equal(archive_end - 4, ".zip", 4)) stem_length -= 4;
+    else if (stem_length >= 3 && path_equal(archive_end - 3, ".7z", 3)) stem_length -= 3;
+
+    uint32_t chips[ROM_SET_COUNT][2];
+    for (unsigned i = 0; i < ROM_SET_COUNT; ++i)
+        chips[i][0] = chips[i][1] = UINT32_MAX;
+
+    unsigned cartridge_count = 0;
+    uint32_t cartridge = UINT32_MAX, explicit_member = UINT32_MAX;
+    struct archive_member entry;
+    for (uint32_t i = 0; i < count; ++i) {
+        if (!get_member(&archive, i, &entry) || entry.size < 0x1000) continue;
+        const bool selected = selected_member && strlen(entry.name) == strlen(selected_member) &&
+            path_equal(entry.name, selected_member, strlen(entry.name));
+        if (selected) explicit_member = i;
+        if (is_rom_member(entry.name)) {
+            if (!cartridge_count) cartridge = i;
+            ++cartridge_count;
+        }
+        for (unsigned set = 0; set < ROM_SET_COUNT; ++set) {
+            for (unsigned chip = 0; chip < 2; ++chip) {
+                if (matches_chip(&entry, &rom_sets[set], chip) &&
+                    (chips[set][chip] == UINT32_MAX || selected))
+                    chips[set][chip] = i;
+            }
+        }
+    }
+
+    unsigned matched = ROM_SET_COUNT, named = ROM_SET_COUNT, selected = ROM_SET_COUNT, set_count = 0;
+    for (unsigned i = 0; i < ROM_SET_COUNT; ++i) {
+        if (chips[i][0] == UINT32_MAX) continue;
+        matched = i;
+        ++set_count;
+        if (strlen(rom_sets[i].name) == stem_length && path_equal(rom_sets[i].name, archive_name, stem_length))
+            named = i;
+        if (explicit_member != UINT32_MAX &&
+            (explicit_member == chips[i][0] || explicit_member == chips[i][1]))
+            selected = i;
+    }
+    if (selected != ROM_SET_COUNT) matched = selected;
+    else if (named != ROM_SET_COUNT) matched = named;
+    else if (set_count > 1) {
+        core_log(CORE_LOG_ERROR, "Archive contains several Aleck64 sets. Select a program chip or use a split set.");
+        goto done;
+    }
+
+    const struct aleck64_rom_set *set = matched == ROM_SET_COUNT ? NULL : &rom_sets[matched];
+    if (set && set->second_crc && chips[matched][1] == UINT32_MAX) {
+        core_log(CORE_LOG_ERROR, "Aleck64 set %s is missing its second program ROM chip.", set->name);
+        goto done;
+    }
+    if (explicit_member != UINT32_MAX) cartridge = explicit_member;
+    if (!set && (cartridge == UINT32_MAX ||
+                 (explicit_member == UINT32_MAX && cartridge_count != 1) ||
+                 !get_member(&archive, cartridge, &entry))) goto done;
+
+    const size_t first_size = set ? set->first_size : entry.size;
+    const size_t second_size = set && set->second_crc ? first_size : 0;
+    uint8_t *result = malloc(first_size + second_size);
+    if (!result) goto done;
+    if (!extract_member(&archive, set ? chips[matched][0] : cartridge, result, first_size) ||
+        (second_size && !extract_member(&archive, chips[matched][1], result + first_size, second_size)) ||
+        (set && encoding_crc32(0, result, first_size) != set->first_crc) ||
+        (second_size && encoding_crc32(0, result + first_size, second_size) != set->second_crc)) {
+        free(result);
+        goto done;
+    }
+    *rom = result;
+    *rom_size = first_size + second_size;
+    *game = set ? set->game : ALECK64_NONE;
+    *ique_app = !set && rom_has_extension(entry.name, ".app");
+
+done:
+    close_archive(&archive);
+    return *rom != NULL;
+}

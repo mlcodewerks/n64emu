@@ -319,7 +319,7 @@ int main() {
                 pending = [&, path] { core.load(path); };
             };
             auto browse_content = [&] {
-                picker.open("Open Nintendo 64 ROM", "N64 ROMs{.z64,.n64,.v64,.bin,.u1}",
+                picker.open("Open ROM", "ROMs{.z64,.n64,.v64,.bin,.u1,.u2,.u3,.u4,.app,.cmd,.zip,.7z}",
                             content.empty() ? directory : fs::absolute(content).parent_path(), false,
                             [&](const fs::path &path) { select_content(path); });
             };

@@ -50,7 +50,7 @@ _Static_assert(RDP_RASTER_STATE_OFFSET + 192 <= 20480,
     "RDP raster state exceeds its reserved area");
 
 static const char* savestate_magic = "M64+SAVE";
-enum { SAVESTATE_HACKS_VERSION = 0x00012500, SAVESTATE_CPU_WRITE_VERSION = 0x00012600 };
+enum { SAVESTATE_HACKS_VERSION = 0x00012500 };
 
 struct savestate_work {
     char *data;
@@ -103,7 +103,8 @@ int core_state_load(struct device* dev, const void *data)
     version = (version << 8) | *curr++;
     version = (version << 8) | *curr++;
     version = (version << 8) | *curr++;
-    if((version >> 16) != (SAVESTATE_CPU_WRITE_VERSION >> 16) || version > SAVESTATE_CPU_WRITE_VERSION)
+    if ((version >> 16) != (SAVESTATE_CPU_WRITE_VERSION >> 16) ||
+        (version > SAVESTATE_CPU_WRITE_VERSION && version != SAVESTATE_ALECK64_SDRAM_VERSION))
         return 0;
     /* Previous states can contain a partially executed high-level task that
      * has no native instruction continuation. Reject before modifying devices. */
@@ -115,6 +116,8 @@ int core_state_load(struct device* dev, const void *data)
     if(memcmp((char *)curr, ROM_SETTINGS.MD5, 32))
         return 0;
     curr += 32;
+    if (dev->aleck64.sdram && version < SAVESTATE_CPU_WRITE_VERSION) return 0;
+    if (!dev->aleck64.sdram && version == SAVESTATE_ALECK64_SDRAM_VERSION) return 0;
 
     /* CPU-local deadlines are in cycles at the saved multiplier. Check
      * before restoring any device state. Older snapshots used stock speed. */
@@ -1027,6 +1030,27 @@ int core_state_load(struct device* dev, const void *data)
     curr = data_0001_0200 + CPU_CACHED_BOOT_STATE_OFFSET;
     r4300_set_cached_boot(&dev->r4300, (GETDATA(curr, uint32_t) & 1) != 0);
 #endif
+    if (dev->aleck64.sdram) {
+        const unsigned char *arcade = (const unsigned char*)data +
+            16788288 + sizeof(queue) + 4 + RDP_TOTAL_EXTRA_STATE_BYTES;
+        memcpy(&dev->aleck64.expansion_select, arcade, 4);
+        to_little_endian_buffer(&dev->aleck64.expansion_select, 4, 1);
+        arcade += 4;
+        memcpy(dev->aleck64.tiles, arcade, sizeof(dev->aleck64.tiles));
+        to_little_endian_buffer(dev->aleck64.tiles, 4, ALECK64_OVERLAY_WORDS);
+        arcade += sizeof(dev->aleck64.tiles);
+        memcpy(dev->aleck64.palette, arcade, sizeof(dev->aleck64.palette));
+        to_little_endian_buffer(dev->aleck64.palette, 4, ALECK64_OVERLAY_WORDS);
+        arcade += sizeof(dev->aleck64.palette);
+        memcpy(dev->aleck64.video_regs, arcade, sizeof(dev->aleck64.video_regs));
+        to_little_endian_buffer(dev->aleck64.video_regs, 4, 8);
+        arcade += sizeof(dev->aleck64.video_regs);
+        const size_t sdram_size = version >= SAVESTATE_ALECK64_SDRAM_VERSION ?
+            ALECK64_SDRAM_SIZE : ALECK64_SDRAM_LEGACY_SIZE;
+        memcpy(dev->aleck64.sdram, arcade, sdram_size);
+        to_little_endian_buffer(dev->aleck64.sdram, 4, sdram_size / 4);
+        memset(dev->aleck64.sdram + sdram_size / 4, 0, ALECK64_SDRAM_SIZE - sdram_size);
+    }
     if (!dev->r4300.cache_timing) {
         struct r4300_core *cpu = &dev->r4300;
         /* Cached profiles can save dirty RDRAM lines that Off would never
@@ -1040,6 +1064,9 @@ int core_state_load(struct device* dev, const void *data)
                 unsigned word = rdram_dram_address(address);
                 memcpy(dev->rdram.dram + word, cpu->dcache_words[index], sizeof(cpu->dcache_words[index]));
             }
+            else if (dev->aleck64.sdram && address - ALECK64_SDRAM < ALECK64_SDRAM_SIZE)
+                memcpy(dev->aleck64.sdram + (address - ALECK64_SDRAM) / 4, cpu->dcache_words[index],
+                    sizeof(cpu->dcache_words[index]));
         }
         memset(cpu->dcache_tags, 0, sizeof(cpu->dcache_tags));
         memset(cpu->icache_tags, 0, sizeof(cpu->icache_tags));
@@ -1105,7 +1132,7 @@ int core_state_save(const struct device* dev, void *data)
     const uint32_t reduced_rdram = dev->rdram.dram_size == RDRAM_BASE_SIZE;
 #endif
     const size_t rdram_words = (reduced_rdram ? RDRAM_BASE_SIZE : RDRAM_MAX_SIZE) / sizeof(uint32_t);
-    unsigned version = SAVESTATE_CPU_WRITE_VERSION;
+    unsigned version = dev->aleck64.sdram ? SAVESTATE_ALECK64_SDRAM_VERSION : SAVESTATE_CPU_WRITE_VERSION;
     outbuf[0] = (version >> 24) & 0xff;
     outbuf[1] = (version >> 16) & 0xff;
     outbuf[2] = (version >>  8) & 0xff;
@@ -1584,6 +1611,14 @@ int core_state_save(const struct device* dev, void *data)
         PUTARRAY(write->mask, curr, uint32_t, 2);
     }
     memcpy(save->mempointer, save->data, save->size);
+    if (dev->aleck64.sdram) {
+        curr = (char*)data + save->size;
+        PUTDATA(curr, uint32_t, dev->aleck64.expansion_select);
+        PUTARRAY(dev->aleck64.tiles, curr, uint32_t, ALECK64_OVERLAY_WORDS);
+        PUTARRAY(dev->aleck64.palette, curr, uint32_t, ALECK64_OVERLAY_WORDS);
+        PUTARRAY(dev->aleck64.video_regs, curr, uint32_t, 8);
+        PUTARRAY(dev->aleck64.sdram, curr, uint32_t, ALECK64_SDRAM_SIZE / 4);
+    }
     free(save->data);
     free(save);
 

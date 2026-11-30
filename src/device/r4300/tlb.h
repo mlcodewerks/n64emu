@@ -4,6 +4,7 @@
 #define N64EMU_DEVICE_R4300_TLB_H
 
 #include <stddef.h>
+#include <stdbool.h>
 #include <stdint.h>
 
 struct r4300_core;
@@ -37,6 +38,7 @@ struct tlb_entry
 struct tlb
 {
     struct r4300_fastmem* fastmem;
+    bool aleck64;
     struct tlb_entry entries[32];
     uint32_t LUT_r[0x100000];
     uint32_t LUT_w[0x100000];

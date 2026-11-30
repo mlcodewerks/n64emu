@@ -7,6 +7,7 @@
 #include <stdint.h>
 
 #include "device/cart.h"
+#include "device/aleck64.h"
 #include "device/controllers.h"
 #include "dd_controller.h"
 #include "device/gb.h"
@@ -86,6 +87,7 @@ struct device
     struct gb_cart gb_carts[GAME_CONTROLLERS_COUNT];
 
     struct cart cart;
+    struct aleck64 aleck64;
 
     struct dd_controller dd;
     void (*on_boot)(struct device* dev);
@@ -95,6 +97,7 @@ struct device
 void init_device(struct device* dev,
     /* memory */
     void* base,
+    enum aleck64_game arcade,
     /* r4300 */
     unsigned int emumode,
     int no_compiled_jump,

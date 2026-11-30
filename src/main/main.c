@@ -164,9 +164,9 @@ void main_message(core_log_level level, unsigned int corner, const char *format,
 extern retro_input_poll_t poll_cb;
 void main_check_inputs(void)
 {
-
-        // Input Polling will be forced to early if Threaded GLideN64
-  poll_cb();
+    poll_cb();
+    if (g_dev.aleck64.game != ALECK64_NONE)
+        core_input_poll_aleck64(&g_dev.aleck64);
 }
 
 /*********************************************************************************************************
@@ -691,7 +691,7 @@ struct file_storage eep;
 
 void main_request_accessory(unsigned port)
 {
-    if (g_EmulatorRunning && !Controls[port].RawData) {
+    if (g_EmulatorRunning && ROM_PARAMS.aleck64 == ALECK64_NONE && !Controls[port].RawData) {
         controller_request_pak_switch(&cin_compats[port], main_switch_accessory);
     }
 }
@@ -766,7 +766,9 @@ void main_prerun(void)
     const struct storage_backend_interface* dd_idisk = NULL;
     memset(&dd_disk, 0, sizeof(dd_disk));
 
-    load_dd_rom((uint8_t*)mem_base_u32(g_mem_base, MM_DD_ROM), &dd_rom_size);
+    dd_rom_size = 0;
+    if (ROM_PARAMS.aleck64 == ALECK64_NONE && !ROM_PARAMS.ique_entry)
+        load_dd_rom((uint8_t*)mem_base_u32(g_mem_base, MM_DD_ROM), &dd_rom_size);
     if (dd_rom_size > 0) {
         dd_rtc_iclock = &g_iclock_ctime_plus_delta;
         load_dd_disk(&dd_disk, &dd_idisk);
@@ -781,6 +783,11 @@ void main_prerun(void)
     memset(cin_compats, 0, GAME_CONTROLLERS_COUNT*sizeof(*cin_compats));
 
     for (i = 0; i < GAME_CONTROLLERS_COUNT; ++i) {
+        if (ROM_PARAMS.aleck64 != ALECK64_NONE && i >= 2) {
+            joybus_devices[i] = NULL;
+            ijoybus_devices[i] = NULL;
+            continue;
+        }
 
         //During netplay, we "trick" the input plugin
         //by replacing the regular control_id with the ID that is controlling the player during netplay
@@ -809,7 +816,7 @@ void main_prerun(void)
 
             l_gb_carts_data[i].control_id = (int)i;
 
-            l_paks_idx[i] = l_pak_type_idx[Controls[i].accessory];
+            l_paks_idx[i] = l_pak_type_idx[ROM_PARAMS.aleck64 == ALECK64_NONE ? Controls[i].accessory : ACCESSORY_NONE];
 
             /* init all compatibles paks */
             for(k = 0; k < PAK_MAX_SIZE; ++k) {
@@ -878,21 +885,24 @@ void main_prerun(void)
     }
 
 #ifndef N64EMU_USF
-    if (renderer_settings.disable_expansion_pak)
+    const bool reduced_rdram = ROM_PARAMS.aleck64 == ALECK64_MAGICAL_TETRIS ||
+        (renderer_settings.disable_expansion_pak && ROM_PARAMS.aleck64 == ALECK64_NONE && !ROM_PARAMS.ique_entry);
+    if (reduced_rdram)
         memset(mem_base_u32(g_mem_base, MM_RDRAM_DRAM + RDRAM_BASE_SIZE), 0, RDRAM_MAX_SIZE - RDRAM_BASE_SIZE);
 #endif
     init_device(&g_dev,
                 g_mem_base,
+                ROM_PARAMS.aleck64,
                 r4300_emumode,
                 no_compiled_jump,
                 randomize_interrupt,
-                g_start_address,
+                ROM_PARAMS.ique_entry ? ROM_PARAMS.ique_entry : g_start_address,
                 &g_dev.ai, &g_libretro_audio_backend,
                 si_dma_duration,
 #ifdef N64EMU_USF
                 n64emu_usf_rdram_size(),
 #else
-                renderer_settings.disable_expansion_pak ? RDRAM_BASE_SIZE : RDRAM_MAX_SIZE,
+                reduced_rdram ? RDRAM_BASE_SIZE : RDRAM_MAX_SIZE,
 #endif
                 joybus_devices, ijoybus_devices,
                 vi_clock_from_tv_standard(ROM_PARAMS.systemtype), vi_expected_refresh_rate_from_tv_standard(ROM_PARAMS.systemtype),
@@ -906,6 +916,7 @@ void main_prerun(void)
                 NULL, dd_rtc_iclock,
                 dd_rom_size,
                 &dd_disk, dd_idisk);
+    g_dev.mi.ique = ROM_PARAMS.ique_entry != 0;
 #if defined(HAVE_PARALLEL_RSP) && !defined(N64EMU_USF)
     parallelRSPSetRdramSize((uint32_t)g_dev.rdram.dram_size);
 #endif

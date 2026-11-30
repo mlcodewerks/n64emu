@@ -6,10 +6,12 @@
 #include <stdint.h>
 
 #include "core/types.h"
+#include "device/aleck64.h"
+#include "device/ique.h"
 
 /* ROM Loading and Saving functions */
 
-core_result open_rom(const unsigned char* romimage, unsigned int size);
+core_result open_rom(const unsigned char* romimage, unsigned int size, const char *path);
 core_result close_rom(void);
 
 extern int g_rom_size;
@@ -17,6 +19,9 @@ extern int g_rom_size;
 typedef struct _rom_params
 {
    core_system_type systemtype;
+   enum aleck64_game aleck64;
+   uint32_t ique_entry;
+   struct ique_save_layout ique_saves;
    char headername[21];  /* ROM Name as in the header, removing trailing whitespace */
 } rom_params;
 

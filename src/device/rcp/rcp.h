@@ -98,6 +98,7 @@ enum mi_intr
 struct mi_controller
 {
     uint32_t regs[MI_REGS_COUNT];
+    int ique;
 
     struct r4300_core* r4300;
 };

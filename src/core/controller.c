@@ -4,6 +4,7 @@
 #include "core/input.h"
 
 #include "main/main.h"
+#include "main/rom.h"
 
 #include <stdint.h>
 #include <core/frontend.h>
@@ -55,6 +56,9 @@ static core_result controller_get_input(void* opaque, uint32_t* input_)
     if (!Controls[cin_compat->control_id].Present) {
         return CORE_SYSTEM_ERROR;
     }
+
+    if (ROM_PARAMS.aleck64 == ALECK64_ELEVEN_BEAT)
+        keys.U_DPAD = keys.D_DPAD = keys.L_DPAD = keys.R_DPAD = 1;
 
     /* If the PAK_SWITCH_BUTTON was released, cycle to the next accessory. */
     if (is_button_released(keys.Value, cin_compat->last_input, PAK_SWITCH_BUTTON)) {

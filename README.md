@@ -22,6 +22,7 @@ This includes:
 - Cycle-based timing of all components, including RDP stalls/delays.
 - Cacheless CPU timing in the optional Cycle timing Off profile.
 - Cartridge ROM images up to 252 MiB.
+- Aleck64 arcade cartridges and iQue Player game images.
 - USF playback support.
 
 Many bits of info was gleaned from CEN64 and Ares. \
@@ -85,6 +86,42 @@ Libretro frontends that support memory maps can inspect active RDRAM at
 physical address `0x00000000` and through its `0x80000000` and `0xA0000000`
 aliases. The map exposes aligned 32-bit words in host byte order and reflects
 the loaded content's 4 MiB or 8 MiB memory configuration.
+
+### Aleck64 and iQue Player
+
+For Aleck64, open a complete MAME ZIP or 7z set, or a combined program ROM.
+In a merged archive, use the set's name or select one of its program chips.
+Use Select to insert a coin, L3 for Service, and R3 for Test. Game-specific
+DIP switches for Star Soldier, Vivid Dolls and Hi Pai appear under **Arcade**
+in Core Options. Mahjong bindings use the first two input ports. In libretro
+frontends, A–N, Left Ctrl, Left Alt, Space, Left Shift, and Z can also drive the
+Mahjong panel.
+
+Magical Tetris Challenge uses the E90 overlay for its playfield. The block and
+separator graphics are reconstructed from palette data. Its board EEPROM
+is unimplemented.
+
+For iQue, open a decrypted `.app` or open a game `.cmd` with its `.app` in
+the same directory. The core looks for an `.app` with the same base name or
+the eight-digit content ID from the metadata. It also reads a same-name `.cmd`
+when opening an `.app` directly. [iQue metadata format](https://www.iquebrew.org/index.php?title=CMD)
+
+For encrypted `.app` files, create `n64emu_iquekeys.txt` in the frontend's
+system directory. In standalone, use the `system` folder beside `n64emu.exe`.
+Give each title its own line in the form `CONTENT_ID = TITLE_KEY`, using eight
+hex digits for the ID and 32 for the key. Blank lines and `#` comments are allowed.
+Entries can use `CONTENT_ID.cmd` in place of `CONTENT_ID`. If the metadata ID
+has no entry, the core also tries the ID in an eight-digit `.cmd` filename.
+
+Use `common = COMMON_KEY` in the same file for the 32-digit hex iQue common
+key. The core uses it to unwrap a once-encrypted title key from the `.cmd`
+when no per-title key is available. It also accepts a raw 16-byte
+`ique_common_key.bin` when the `common` entry is absent. A raw 16-byte
+`.key` with the same name as the game or `<content-id>_title_key.bin` takes
+precedence over the list.
+
+The core verifies the decrypted game's SHA-1 against the metadata before
+booting. The direct boot path is experimental.
 
 ### Compatibility hacks
 
