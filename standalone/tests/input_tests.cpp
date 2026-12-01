@@ -380,9 +380,19 @@ int main(int argc, char **argv) {
                     "Device names or multi-player assignments were not persisted");
             Input input;
             input.profile = restored;
-            require(input.source_name({InputKind::Button, "dinput:persistent-guid", 3, 0}) ==
-                        "My custom controller - Button 4",
-                    "Disconnected controller binding is not human readable");
+            require(input.source_name({InputKind::Button, "dinput:persistent-guid", 3, 0}) == "Button 4",
+                    "Disconnected binding must display the button number");
+            auto snapshot = neutral();
+            snapshot.controllers.back().button_names[3] = "Trigger";
+            snapshot.controllers.back().axis_names[2] = "Throttle";
+            input.apply_snapshot(snapshot);
+            require(input.binding_name({{InputKind::Button, "dinput:test-guid", 3, 0},
+                                        {InputKind::Button, "xinput:0", 7, 0},
+                                        {InputKind::Hat, "@dinput", 0, 1}}) == "Trigger / D-pad right / D-pad 1 right",
+                    "Alternate bindings must show only button and D-pad labels");
+            require(input.source_name({InputKind::Axis, "dinput:test-guid", 2, 1}) == "Throttle (positive direction)" &&
+                        input.source_name({InputKind::Axis, "@xinput", 0, -1}) == "Left stick X (negative direction)",
+                    "Axis bindings must show the axis and direction");
             ImGui::CreateContext();
             auto &io = ImGui::GetIO();
             io.IniFilename = nullptr;

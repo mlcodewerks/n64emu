@@ -2,10 +2,10 @@
 #include "imgui.h"
 #include "imgui_impl_dx9.h"
 #include "native.h"
+#include "screenshot.h"
 #include "shader_runtime.h"
 #include <d3d9.h>
 #include <cmath>
-#include <fstream>
 
 struct Video::Impl {
     HWND window = nullptr;
@@ -124,25 +124,17 @@ struct Video::Impl {
         ComPtr<IDirect3DSurface9> back;
         check(device->GetBackBuffer(0, 0, D3DBACKBUFFER_TYPE_MONO, back.GetAddressOf()), "Get D3D9 backbuffer");
         auto copy = readback(back.Get());
-        D3DSURFACE_DESC desc{}; copy->GetDesc(&desc);
+        D3DSURFACE_DESC desc{};
+        check(copy->GetDesc(&desc), "Describe D3D9 screenshot surface");
+        const unsigned stride = desc.Width * 4;
+        std::vector<uint8_t> bytes(size_t(stride) * desc.Height);
         D3DLOCKED_RECT lock{};
         check(copy->LockRect(&lock, nullptr, D3DLOCK_READONLY), "Lock D3D9 screenshot");
-        std::vector<uint8_t> bytes(size_t(desc.Width) * desc.Height * 4);
         for (unsigned y = 0; y < desc.Height; ++y)
-            std::memcpy(bytes.data() + size_t(y) * desc.Width * 4,
-                        static_cast<const uint8_t *>(lock.pBits) + size_t(y) * lock.Pitch, size_t(desc.Width) * 4);
+            std::memcpy(bytes.data() + size_t(y) * stride,
+                        static_cast<const uint8_t *>(lock.pBits) + size_t(y) * lock.Pitch, stride);
         copy->UnlockRect();
-        BITMAPFILEHEADER file{};
-        file.bfType = 0x4d42; file.bfOffBits = sizeof(file) + sizeof(BITMAPINFOHEADER);
-        file.bfSize = DWORD(file.bfOffBits + bytes.size());
-        BITMAPINFOHEADER info{};
-        info.biSize = sizeof(info); info.biWidth = desc.Width; info.biHeight = -LONG(desc.Height);
-        info.biPlanes = 1; info.biBitCount = 32; info.biCompression = BI_RGB;
-        std::ofstream out(path, std::ios::binary);
-        out.write(reinterpret_cast<char *>(&file), sizeof(file));
-        out.write(reinterpret_cast<char *>(&info), sizeof(info));
-        out.write(reinterpret_cast<const char *>(bytes.data()), bytes.size());
-        if (!out) throw std::runtime_error("Screenshot write failed");
+        write_screenshot(path, bytes.data(), desc.Width, desc.Height, stride);
     }
 };
 
@@ -263,6 +255,12 @@ void Video::present() {
     else check(result, "Present D3D9 frame");
 }
 void Video::capture(const fs::path &path) { impl->captures.push_back(path); }
+bool Video::has_frame() const { return !impl->pixels.empty(); }
+void Video::save_screenshot(const fs::path &path) const {
+    if (!has_frame()) throw std::runtime_error("No game frame is available to save");
+    write_screenshot(path, reinterpret_cast<BYTE *>(impl->pixels.data()), impl->frame_w,
+                     impl->frame_h, impl->frame_w * 4);
+}
 void Video::verify_software(const void *, unsigned w, unsigned h, size_t) {
     ComPtr<IDirect3DSurface9> source, target;
     check(impl->texture->GetSurfaceLevel(0, source.GetAddressOf()), "Get N64 frame surface");

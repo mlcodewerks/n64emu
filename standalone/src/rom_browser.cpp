@@ -116,16 +116,20 @@ RomBrowser::scan(const std::filesystem::path &directory,
 std::filesystem::path RomBrowser::target(const std::filesystem::path &directory,
                                          const std::string &name,
                                          const std::string &filters,
-                                         bool save) {
+                                         bool save,
+                                         const std::string &default_extension) {
   if (name.empty())
     throw std::runtime_error("Enter a filename.");
   auto path = std::filesystem::u8path(name);
   if (!path.is_absolute())
     path = directory / path;
   const auto values = extensions(filters);
-  if (save && path.extension().empty() && values.size() == 1 &&
-      !values.count(".*"))
-    path += std::filesystem::u8path(*values.begin());
+  if (save && path.extension().empty()) {
+    if (values.size() == 1 && !values.count(".*"))
+      path += std::filesystem::u8path(*values.begin());
+    else if (values.count(lower(default_extension)))
+      path += std::filesystem::u8path(default_extension);
+  }
   path = std::filesystem::absolute(path).lexically_normal();
   if (std::filesystem::is_directory(path))
     throw std::runtime_error("Choose a file, not a directory.");
@@ -189,11 +193,13 @@ void RomBrowser::OpenDialog(const std::string &new_key,
   opened = true;
   first_frame = true;
   filename[0] = 0;
+  default_extension.clear();
   directory = std::filesystem::current_path();
   if (!config.path.empty())
     change_directory(std::filesystem::u8path(config.path));
   if (!config.filePathName.empty()) {
     auto initial = std::filesystem::u8path(config.filePathName);
+    default_extension = initial.extension().u8string();
     if (initial.has_parent_path())
       change_directory(initial.parent_path());
     std::snprintf(filename, sizeof(filename), "%s",
@@ -212,7 +218,7 @@ void RomBrowser::Close() {
 }
 void RomBrowser::submit() {
   try {
-    auto candidate = target(directory, filename, filters, save);
+    auto candidate = target(directory, filename, filters, save, default_extension);
     result = candidate;
     error.clear();
     if (save && std::filesystem::exists(candidate))

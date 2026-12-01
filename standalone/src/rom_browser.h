@@ -48,10 +48,11 @@ public:
   // invalid targets.
   static std::filesystem::path target(const std::filesystem::path &directory,
                                       const std::string &name,
-                                      const std::string &filters, bool save);
+                                      const std::string &filters, bool save,
+                                      const std::string &default_extension = {});
 
 private:
-  std::string key, title, filters, error;
+  std::string key, title, filters, default_extension, error;
   std::filesystem::path directory, result, selected;
   std::vector<BrowserEntry> records;
   std::future<std::vector<BrowserEntry>> future;

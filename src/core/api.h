@@ -46,6 +46,8 @@ typedef struct n64emu_host {
 bool n64emu_init(const n64emu_host *host);
 void n64emu_deinit(void);
 bool n64emu_load(const char *path, const void *rom, size_t size);
+/* Search this UTF-8 directory for n64emu_iquekeys.txt before the system directory. */
+bool n64emu_load_with_ique_keys(const char *path, const void *rom, size_t size, const char *key_directory);
 void n64emu_unload(void);
 void n64emu_run(void);
 void n64emu_reset(void);

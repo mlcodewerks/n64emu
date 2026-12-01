@@ -33,7 +33,23 @@ int main(int argc, char **argv) {
         Json seed(cJSON_CreateObject(), cJSON_Delete);
         config_write_section(directory, "seed", seed.get());
         config_initialize(directory);
-        require(bool(config_section(directory, "frontend")), "Existing JSON did not gain frontend defaults");
+        const auto frontend = config_section(directory, "frontend");
+        require(bool(frontend), "Existing JSON did not gain frontend defaults");
+        require(!cJSON_GetObjectItemCaseSensitive(frontend.get(), "directory_setup_pending"),
+                "Existing JSON triggered first-run directory setup");
+        const auto initial = directory / L"initial";
+        config_initialize(initial);
+        config_initialize(initial);
+        const auto initial_frontend = config_section(initial, "frontend");
+        require(cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(initial_frontend.get(), "directory_setup_pending")),
+                "Fresh configuration did not retain pending directory setup");
+        const auto legacy_layout = directory / L"legacy-layout";
+        fs::create_directories(legacy_layout);
+        std::ofstream(legacy_layout / L"imgui.ini");
+        config_initialize(legacy_layout);
+        const auto legacy_frontend = config_section(legacy_layout, "frontend");
+        require(!cJSON_GetObjectItemCaseSensitive(legacy_frontend.get(), "directory_setup_pending"),
+                "Existing INI layout triggered first-run directory setup");
         InputProfile migrated;
         require(config_input_load(directory, legacy, migrated, error), error.c_str());
         dsp_settings migrated_dsp;

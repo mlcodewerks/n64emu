@@ -78,6 +78,16 @@ int main(int argc, char **argv) {
     browser.ChooseFile("missing-directory/file.state");
     require(!browser.IsOk(),
             "Save mode accepted a missing destination directory");
+    config.flags = BrowserFlags_ConfirmOverwrite;
+    config.filePathName = "game.png";
+    browser.OpenDialog("image", "Save screenshot", ".png, .jpg, .jpeg", config);
+    browser.ChooseFile("frame");
+    require(browser.IsOk() && std::filesystem::u8path(browser.GetFilePathName()).filename() == "frame.png",
+            "Screenshot picker did not use PNG as the default extension");
+    browser.OpenDialog("image", "Save screenshot", ".png, .jpg, .jpeg", config);
+    browser.ChooseFile("frame.JPEG");
+    require(browser.IsOk() && std::filesystem::u8path(browser.GetFilePathName()).filename() == "frame.JPEG",
+            "Screenshot picker did not accept JPEG");
     browser.Close();
     require(!browser.IsOpened() && !browser.IsOk(),
             "Closing the browser retained a result");

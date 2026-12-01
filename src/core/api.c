@@ -173,9 +173,13 @@ void n64emu_deinit(void)
 }
 bool n64emu_load(const char *path, const void *rom, size_t size)
 {
+    return n64emu_load_with_ique_keys(path, rom, size, NULL);
+}
+bool n64emu_load_with_ique_keys(const char *path, const void *rom, size_t size, const char *key_directory)
+{
     if (!initialized || loaded || (!path && !rom) || size > UINT32_MAX) return false;
     struct retro_game_info game = {path, rom, size, NULL};
-    loaded = core_runtime_load_game(&game);
+    loaded = core_runtime_load_game_with_ique_keys(&game, key_directory);
     return loaded;
 }
 void n64emu_unload(void)

@@ -45,18 +45,15 @@ static const uint8_t DD_Z64_SIGNATURE[4] = { 0x80, 0x27, 0x07, 0x40 };
 static const uint8_t DD_V64_SIGNATURE[4] = { 0x27, 0x80, 0x40, 0x07 };
 static const uint8_t DD_N64_SIGNATURE[4] = { 0x40, 0x07, 0x27, 0x80 };
 
-/* Tests if a file is a valid N64 rom by checking the first 4 bytes. */
-static int is_valid_rom(const unsigned char *buffer)
+/* Tests the first four bytes for a supported ROM byte order. */
+bool rom_has_valid_header(const uint8_t *buffer)
 {
-    if (memcmp(buffer, Z64_SIGNATURE, sizeof(Z64_SIGNATURE)) == 0
+    return memcmp(buffer, Z64_SIGNATURE, sizeof(Z64_SIGNATURE)) == 0
      || memcmp(buffer, V64_SIGNATURE, sizeof(V64_SIGNATURE)) == 0
      || memcmp(buffer, N64_SIGNATURE, sizeof(N64_SIGNATURE)) == 0
      || memcmp(buffer, DD_Z64_SIGNATURE, sizeof(DD_Z64_SIGNATURE)) == 0
      || memcmp(buffer, DD_V64_SIGNATURE, sizeof(DD_V64_SIGNATURE)) == 0
-     || memcmp(buffer, DD_N64_SIGNATURE, sizeof(DD_N64_SIGNATURE)) == 0)
-        return 1;
-    else
-        return 0;
+     || memcmp(buffer, DD_N64_SIGNATURE, sizeof(DD_N64_SIGNATURE)) == 0;
 }
 
 /* Copies the source block of memory to the destination block of memory while
@@ -105,15 +102,15 @@ static core_result load_rom(const uint8_t* romimage, size_t size, enum aleck64_g
     bool ique_prefix = false;
 #ifndef N64EMU_USF
     /* Some decrypted dumps prepend 32 bytes to the normal ROM header. */
-    if (arcade == ALECK64_NONE && romimage && size > 0x1020 && !is_valid_rom(romimage) &&
-        is_valid_rom(romimage + 0x20)) {
+    if (arcade == ALECK64_NONE && romimage && size > 0x1020 && !rom_has_valid_header(romimage) &&
+        rom_has_valid_header(romimage + 0x20)) {
         romimage += 0x20;
         size -= 0x20;
         ique_prefix = true;
     }
 #endif
     if (romimage == NULL || size < 0x1000 || size > CART_ROM_MAX_SIZE || (size & 3) ||
-        (arcade == ALECK64_NONE && !is_valid_rom(romimage)))
+        (arcade == ALECK64_NONE && !rom_has_valid_header(romimage)))
     {
         core_log(CORE_LOG_ERROR, ique_app ? "iQue .app requires a decrypted game image." :
             "open_rom(): not a valid ROM image");
@@ -227,7 +224,7 @@ core_result open_rom(const unsigned char* romimage, unsigned int size, const cha
         enum aleck64_game arcade = ALECK64_NONE;
         bool ique_app = false;
         if (!load_rom_archive(romimage, size, path, &rom, &rom_size, &arcade, &ique_app)) {
-            core_log(CORE_LOG_ERROR, "Archive does not contain a complete Aleck64 set or a supported cartridge image.");
+            core_log(CORE_LOG_ERROR, "Open a ZIP or 7z archive containing one readable cartridge ROM or a complete Aleck64 set.");
             return CORE_INVALID_INPUT;
         }
         const core_result result = load_rom(rom, rom_size, arcade, ique_app);

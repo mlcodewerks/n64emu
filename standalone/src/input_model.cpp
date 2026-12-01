@@ -476,17 +476,13 @@ std::string Input::source_name(const InputSource &source) const {
         return std::string(source.code ? "Mouse horizontal wheel " : "Mouse wheel ") +
                (source.direction < 0 ? "down" : "up");
     InputController controller;
-    controller.id = source.device;
-    if (source.device == "@xinput") {
-        controller.name = "Assigned Xbox controllers";
-        controller.xinput = true;
-    } else if (source.device == "@dinput")
-        controller.name = "Assigned DirectInput controllers";
-    else {
-        controller.name = "Unavailable controller";
+    controller.xinput = source.device == "@xinput";
+    if (!controller.xinput && source.device != "@dinput") {
         for (const auto &known : device_list())
-            if (known.id == source.device)
+            if (known.id == source.device) {
                 controller = known;
+                break;
+            }
     }
     std::string control;
     if (source.kind == InputKind::Button) {
@@ -530,7 +526,7 @@ std::string Input::source_name(const InputSource &source) const {
         if (source.direction)
             control += source.direction < 0 ? " (negative direction)" : " (positive direction)";
     }
-    return controller.name + " - " + control;
+    return control;
 }
 std::string Input::binding_name(const std::vector<InputSource> &sources) const {
     if (sources.empty())

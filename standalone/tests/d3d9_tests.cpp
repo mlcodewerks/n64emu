@@ -15,7 +15,9 @@ static void check_viewport(vp actual, vp expected) {
         throw std::runtime_error("Incorrect aspect ratio or integer viewport");
 }
 int main(int argc, char **argv) {
+    const auto com = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
     try {
+        check(com, "Initialize D3D9 test COM");
         WNDCLASSW wc{};
         wc.lpfnWndProc = window_proc; wc.hInstance = GetModuleHandleW(nullptr); wc.lpszClassName = L"n64emu-d3d9-test";
         if (!RegisterClassW(&wc)) throw std::runtime_error("Register test window");
@@ -79,6 +81,11 @@ int main(int argc, char **argv) {
         }
         ImGui_ImplWin32_Shutdown(); ImGui::DestroyContext();
         DestroyWindow(window); UnregisterClassW(wc.lpszClassName, wc.hInstance);
-        return 0;
-    } catch (const std::exception &e) { std::fprintf(stderr, "FAIL: %s\n", e.what()); return 1; }
+    } catch (const std::exception &e) {
+        std::fprintf(stderr, "FAIL: %s\n", e.what());
+        if (SUCCEEDED(com)) CoUninitialize();
+        return 1;
+    }
+    CoUninitialize();
+    return 0;
 }

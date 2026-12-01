@@ -538,6 +538,14 @@ static void format_saved_memory(void)
 
 bool core_runtime_load_game(const struct retro_game_info *game)
 {
+    return core_runtime_load_game_with_ique_keys(game, NULL);
+}
+
+bool core_runtime_load_game_with_ique_keys(const struct retro_game_info *game, const char *key_directory)
+{
+#ifdef N64EMU_USF
+    (void)key_directory;
+#endif
     if (!game || load_game_successful) return false;
     const void *content_data = game->data;
     size_t content_size = game->size;
@@ -590,7 +598,7 @@ bool core_runtime_load_game(const struct retro_game_info *game)
         }
     }
     if ((open_cmd || rom_has_extension(game->path, ".app")) &&
-        !ique_load_content(game->path, retro_get_system_directory(), &content_data, &content_size,
+        !ique_load_content(game->path, retro_get_system_directory(), key_directory, &content_data, &content_size,
                            &file_data, &ique_saves, &has_cmd))
         goto load_failed;
 #endif

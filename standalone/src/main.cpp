@@ -27,6 +27,7 @@
 #include <type_traits>
 #include <utility>
 #include <shellapi.h>
+#include <shobjidl.h>
 extern IMGUI_IMPL_API LRESULT ImGui_ImplWin32_WndProcHandler(HWND, UINT, WPARAM, LPARAM);
 namespace {
 Input *input = nullptr;
@@ -46,8 +47,30 @@ fs::path read_dropped_file(DropHandle drop) {
     name.resize(length);
     fs::path path(std::move(name));
     if (!fs::is_regular_file(path))
-        throw std::runtime_error("Drop a Nintendo 64 ROM file. Cannot open " + path.u8string());
+        throw std::runtime_error("Drop a Nintendo 64 ROM or archive. Cannot open " + path.u8string());
     return path;
+}
+
+fs::path choose_directory(HWND window, const fs::path &start) {
+    ComPtr<IFileOpenDialog> dialog;
+    check(CoCreateInstance(CLSID_FileOpenDialog, nullptr, CLSCTX_INPROC_SERVER,
+                           IID_PPV_ARGS(dialog.GetAddressOf())), "Create folder picker");
+    FILEOPENDIALOGOPTIONS options{};
+    check(dialog->GetOptions(&options), "Read folder picker options");
+    check(dialog->SetOptions(options | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM | FOS_NOCHANGEDIR),
+          "Configure folder picker");
+    ComPtr<IShellItem> initial;
+    if (SUCCEEDED(SHCreateItemFromParsingName(start.c_str(), nullptr, IID_PPV_ARGS(initial.GetAddressOf()))))
+        dialog->SetFolder(initial.Get());
+    const HRESULT result = dialog->Show(window);
+    if (result == HRESULT_FROM_WIN32(ERROR_CANCELLED)) return {};
+    check(result, "Open folder picker");
+    ComPtr<IShellItem> selected;
+    check(dialog->GetResult(selected.GetAddressOf()), "Get selected folder");
+    wchar_t *path = nullptr;
+    check(selected->GetDisplayName(SIGDN_FILESYSPATH, &path), "Read selected folder path");
+    std::unique_ptr<wchar_t, decltype(&CoTaskMemFree)> name(path, CoTaskMemFree);
+    return fs::path(name.get());
 }
 
 void fit_window_to_monitor(HWND window, const RECT &bounds) {
@@ -115,9 +138,10 @@ struct FilePicker {
     RomBrowser browser;
     std::function<void(const fs::path &)> accept;
     void open(const std::string &title, const std::string &filters, const fs::path &directory, bool save,
-              std::function<void(const fs::path &)> action) {
+              std::function<void(const fs::path &)> action, const fs::path &filename = {}) {
         BrowserConfig config;
         config.path = directory.u8string();
+        config.filePathName = filename.u8string();
         config.flags = save ? BrowserFlags_ConfirmOverwrite : BrowserFlags_None;
         accept = std::move(action);
         browser.OpenDialog("FilePicker", title, filters.c_str(), config);
@@ -193,7 +217,8 @@ int main() {
             else if (arg == L"--help") {
                 append_log(
                     "n64emu [--rom ROM] [--frames N] "
-                    "[--hidden] [--no-audio] [--verify-video] [--capture OUTPUT.bmp] [--capture-interval "
+                    "[--hidden] [--no-audio] [--verify-video] "
+                    "[--capture OUTPUT.png|OUTPUT.jpg|OUTPUT.jpeg|OUTPUT.bmp] [--capture-interval "
                     "N]\n");
                 LocalFree(argv);
                 return 0;
@@ -261,7 +286,6 @@ int main() {
             Input controls;
             controls.init(window);
             input = &controls;
-            DragAcceptFiles(window, TRUE);
             Core core(video, controls, directory);
             core.audio_enabled = !no_audio;
             dsp_settings dsp;
@@ -277,19 +301,24 @@ int main() {
             unsigned slot = 0;
             int ui_scale_choice = 0;
             float applied_ui_scale = 0;
+            bool directory_setup_pending = false;
+            fs::path rom_directory, state_directory, sram_directory;
+            const auto default_save_directory = directory / L"saves" / L"n64emu";
             auto frontend = config_section(directory, "frontend");
             if (frontend) {
                 auto scale = cJSON_GetObjectItemCaseSensitive(frontend.get(), "integer_scale");
                 auto pixels = cJSON_GetObjectItemCaseSensitive(frontend.get(), "square_pixels");
                 auto ui_scale = cJSON_GetObjectItemCaseSensitive(frontend.get(), "ui_scale_percent");
                 auto saved_slot = cJSON_GetObjectItemCaseSensitive(frontend.get(), "state_slot");
+                auto setup = cJSON_GetObjectItemCaseSensitive(frontend.get(), "directory_setup_pending");
                 if (!cJSON_IsObject(frontend.get()) || !cJSON_IsBool(scale) || !cJSON_IsNumber(saved_slot) ||
-                    (pixels && !cJSON_IsBool(pixels)) ||
+                    (pixels && !cJSON_IsBool(pixels)) || (setup && !cJSON_IsBool(setup)) ||
                     saved_slot->valuedouble < 0 || saved_slot->valuedouble > 9 ||
                     saved_slot->valuedouble != std::floor(saved_slot->valuedouble))
                     throw std::runtime_error("Invalid frontend settings in n64emu.json");
                 video.integer_scale = cJSON_IsTrue(scale);
                 video.square_pixels = cJSON_IsTrue(pixels);
+                directory_setup_pending = cJSON_IsTrue(setup);
                 slot = unsigned(saved_slot->valuedouble);
                 if (ui_scale) {
                     const auto *end = std::end(ui_scale_percentages);
@@ -298,20 +327,73 @@ int main() {
                         throw std::runtime_error("Invalid UI scale in n64emu.json");
                     ui_scale_choice = int(choice - std::begin(ui_scale_percentages));
                 }
+                const auto read_directory = [&](const char *key) {
+                    auto value = cJSON_GetObjectItemCaseSensitive(frontend.get(), key);
+                    if (!value) return fs::path{};
+                    if (!cJSON_IsString(value))
+                        throw std::runtime_error(std::string("Invalid directory setting in n64emu.json: ") + key);
+                    return fs::u8path(value->valuestring);
+                };
+                rom_directory = read_directory("rom_directory");
+                state_directory = read_directory("savestate_directory");
+                sram_directory = read_directory("sram_directory");
             }
-            auto save_frontend = [&] {
+            const auto resolve_directory = [&](const fs::path &configured, const fs::path &fallback) {
+                return configured.empty() ? fallback : (directory / configured).lexically_normal();
+            };
+            const auto apply_save_directories = [&] {
+                core.set_save_directories(resolve_directory(state_directory, default_save_directory),
+                                          resolve_directory(sram_directory, default_save_directory));
+            };
+            apply_save_directories();
+            auto save_frontend = [&](bool finish_directory_setup = false) {
                 Json value(cJSON_CreateObject(), cJSON_Delete);
                 cJSON_AddBoolToObject(value.get(), "integer_scale", video.integer_scale);
                 cJSON_AddBoolToObject(value.get(), "square_pixels", video.square_pixels);
                 cJSON_AddNumberToObject(value.get(), "ui_scale_percent", ui_scale_percentages[ui_scale_choice]);
                 cJSON_AddNumberToObject(value.get(), "state_slot", slot);
+                cJSON_AddStringToObject(value.get(), "rom_directory", rom_directory.u8string().c_str());
+                cJSON_AddStringToObject(value.get(), "savestate_directory", state_directory.u8string().c_str());
+                cJSON_AddStringToObject(value.get(), "sram_directory", sram_directory.u8string().c_str());
+                if (directory_setup_pending && !finish_directory_setup)
+                    cJSON_AddTrueToObject(value.get(), "directory_setup_pending");
                 config_write_section(directory, "frontend", value.get());
+                if (finish_directory_setup) directory_setup_pending = false;
             };
             uint64_t iteration = 0;
             Timer timer;
             FramePacing pacing;
             pacing.reset(native_nanoseconds());
             std::function<void()> pending;
+            const auto update_directory = [&](fs::path &setting, fs::path choice) {
+                auto previous = std::exchange(setting, std::move(choice));
+                try { save_frontend(); }
+                catch (...) { setting = std::move(previous); throw; }
+                apply_save_directories();
+            };
+            const auto directory_option = [&](const char *label, fs::path &configured, const fs::path &fallback) {
+                auto start = resolve_directory(configured, fallback);
+                ImGui::PushID(label);
+                ImGui::TextUnformatted(label);
+                ImGui::TextWrapped("%s", start.u8string().c_str());
+                if (ImGui::Button("Browse...")) {
+                    pending = [&, setting = &configured, start = std::move(start)] {
+                        auto selected = choose_directory(window, start);
+                        if (!selected.empty()) update_directory(*setting, std::move(selected));
+                    };
+                }
+                ImGui::SameLine();
+                ImGui::BeginDisabled(configured.empty());
+                if (ImGui::Button("Use default"))
+                    pending = [&, setting = &configured] { update_directory(*setting, {}); };
+                ImGui::EndDisabled();
+                ImGui::PopID();
+            };
+            const auto draw_directories = [&] {
+                directory_option("ROM browser starting directory", rom_directory, directory);
+                directory_option("Savestate directory", state_directory, default_save_directory);
+                directory_option("SRAM directory", sram_directory, default_save_directory);
+            };
             auto select_content = [&](const fs::path &path) {
                 content = path;
                 cheat_label[0] = cheat_code[0] = '\0';
@@ -319,11 +401,22 @@ int main() {
                 pending = [&, path] { core.load(path); };
             };
             auto browse_content = [&] {
+                auto start = content.empty() ? resolve_directory(rom_directory, directory)
+                                             : fs::absolute(content).parent_path();
+                std::error_code error;
+                if (!fs::is_directory(start, error)) start = directory;
                 picker.open("Open ROM", "ROMs{.z64,.n64,.v64,.bin,.u1,.u2,.u3,.u4,.app,.cmd,.zip,.7z}",
-                            content.empty() ? directory : fs::absolute(content).parent_path(), false,
-                            [&](const fs::path &path) { select_content(path); });
+                            start, false, select_content);
             };
+            auto savestate_picker_directory = [&] {
+                auto start = resolve_directory(state_directory, default_save_directory);
+                std::error_code error;
+                return fs::is_directory(start, error) ? start : directory / L"saves";
+            };
+            const bool setup_on_launch = !hidden && content.empty() && directory_setup_pending;
+            DragAcceptFiles(window, !setup_on_launch);
             if (!content.empty()) select_content(content);
+            else if (!hidden && !setup_on_launch) browse_content();
             if (!hidden)
                 ShowWindow(window, SW_SHOWDEFAULT);
             while (running) {
@@ -346,8 +439,10 @@ int main() {
                         if (from_drop) {
                             auto path = read_dropped_file(std::move(dropped));
                             from_drop = !path.empty();
-                            if (from_drop)
+                            if (from_drop) {
+                                picker.browser.Close();
                                 select_content(path);
+                            }
                         }
                         if (auto action = std::exchange(pending, {})) {
                             action();
@@ -358,8 +453,8 @@ int main() {
                         failure = e.what();
                         if (hidden && !from_drop)
                             throw;
-                        logs = logs || from_drop;
-                        core.log(failure + "\n", LogSource::Frontend, from_drop ? RETRO_LOG_ERROR : RETRO_LOG_INFO);
+                        logs = true;
+                        core.log(failure + "\n", LogSource::Frontend, RETRO_LOG_ERROR);
                     }
                 }
                 int width, height;
@@ -399,6 +494,15 @@ int main() {
                             browse_content();
                         if (ImGui::MenuItem("Close ROM", nullptr, false, core.loaded()))
                             pending = [&] { core.unload(); };
+                        if (ImGui::MenuItem("Save screenshot...", nullptr, false, video.has_frame())) {
+                            auto filename = content.stem();
+                            filename += L".png";
+                            picker.open("Save screenshot", ".png, .jpg, .jpeg", fs::absolute(content).parent_path(), true,
+                                        [&](const fs::path &path) {
+                                            video.save_screenshot(path);
+                                            core.log("Screenshot saved: " + path.u8string() + "\n");
+                                        }, filename);
+                        }
                         if (ImGui::MenuItem("Exit"))
                             running = false;
                         ImGui::EndMenu();
@@ -429,12 +533,12 @@ int main() {
                         if (ImGui::MenuItem("Load state"))
                             pending = [&] { core.load_state(slot); };
                         if (ImGui::MenuItem("Save state as..."))
-                            picker.open("Save a savestate", ".state", directory / L"saves", true,
+                            picker.open("Save a savestate", ".state", savestate_picker_directory(), true,
                                         [&](const fs::path &path) {
                                             pending = [&, path] { core.save_state(path); };
                                         });
                         if (ImGui::MenuItem("Load state from..."))
-                            picker.open("Load a savestate", ".*", directory / L"saves", false,
+                            picker.open("Load a savestate", ".*", savestate_picker_directory(), false,
                                         [&](const fs::path &path) {
                                             pending = [&, path] { core.load_state(path); };
                                         });
@@ -468,7 +572,8 @@ int main() {
                     picker.draw();
                 } catch (const std::exception &e) {
                     failure = e.what();
-                    core.log(failure + "\n");
+                    logs = true;
+                    core.log(failure + "\n", LogSource::Frontend, RETRO_LOG_ERROR);
                     if (hidden)
                         throw;
                 }
@@ -546,6 +651,9 @@ int main() {
                         if (ImGui::BeginTabItem("Interface")) {
                             if (ImGui::Combo("UI scale", &ui_scale_choice, ui_scale_labels, int(std::size(ui_scale_labels))))
                                 save_frontend();
+                            ImGui::SeparatorText("Directories");
+                            draw_directories();
+                            ImGui::TextDisabled("SRAM directory changes apply when a ROM is opened.");
                             ImGui::EndTabItem();
                         }
                         if (ImGui::BeginTabItem("Audio")) {
@@ -576,6 +684,28 @@ int main() {
                         ImGui::EndTabBar();
                     }
                     ImGui::End();
+                }
+                if (setup_on_launch && directory_setup_pending) {
+                    const char *title = "Set up directories";
+                    const auto area = ui_work_area();
+                    const float width = std::min(area.GetWidth(), ImGui::GetFontSize() * 34.f);
+                    ImGui::OpenPopup(title);
+                    ImGui::SetNextWindowPos(area.GetCenter(), ImGuiCond_Always, ImVec2(0.5f, 0.5f));
+                    ImGui::SetNextWindowSizeConstraints(ImVec2(width, 0), ImVec2(width, area.GetHeight()));
+                    if (ImGui::BeginPopupModal(title, nullptr,
+                                               ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoSavedSettings)) {
+                        draw_directories();
+                        ImGui::Spacing();
+                        if (ImGui::Button("Continue")) {
+                            pending = [&] {
+                                save_frontend(true);
+                                DragAcceptFiles(window, TRUE);
+                                browse_content();
+                            };
+                            ImGui::CloseCurrentPopup();
+                        }
+                        ImGui::EndPopup();
+                    }
                 }
                 if (!settings || !input_tab)
                     controls.cancel_capture();

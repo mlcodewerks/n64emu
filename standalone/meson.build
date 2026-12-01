@@ -10,7 +10,7 @@ endif
 inc = include_directories('src', 'third_party/imgui', 'third_party/ImGuiColorTextEdit', 'third_party/libretro', 'third_party/librashader', 'third_party/fonts', '../src', 'third_party/cjson')
 core_inc = include_directories('../deps/libretro-common/include')
 deps = [dependency('threads')]
-foreach lib : ['dinput8', 'dxguid', 'xinput1_4', 'ole32', 'uuid', 'user32', 'gdi32', 'shell32', 'dwmapi', 'imm32', 'avrt']
+foreach lib : ['dinput8', 'dxguid', 'xinput1_4', 'ole32', 'uuid', 'user32', 'gdi32', 'shell32', 'dwmapi', 'imm32', 'avrt', 'windowscodecs']
   deps += cpp.find_library(lib)
 endforeach
 if cpp.get_id() == 'gcc'
@@ -20,7 +20,7 @@ subdir('third_party/libretro-dsp')
 deps += dsp_dep
 platform = static_library('platform', ['src/common.cpp', 'src/config_store.cpp', 'third_party/cjson/cJSON.c', 'src/command_line.cpp', 'src/log.cpp', 'src/log_window.cpp', 'src/core_options_window.cpp', 'src/rom_browser.cpp', 'src/ui_fonts.cpp', 'src/video.cpp', 'src/audio.cpp', 'src/input.cpp', 'src/input_bindings.cpp', 'src/input_model.cpp', 'src/input_window.cpp', 
   'src/shader_chain.cpp', 'src/shader_chain_window.cpp', 'src/shader_source_editor.cpp', 'third_party/ImGuiColorTextEdit/TextEditor.cpp',
-  'src/shader_library.cpp', 'src/shader_runtime.cpp', 'src/shader_diagnostics.cpp', 'src/shader_source_io.cpp', 'src/dsp_chain.cpp', 'src/dsp_chain_window.cpp',
+  'src/shader_library.cpp', 'src/shader_runtime.cpp', 'src/shader_diagnostics.cpp', 'src/shader_source_io.cpp', 'src/dsp_chain.cpp', 'src/dsp_chain_window.cpp', 'src/screenshot.cpp',
   'third_party/imgui/imgui.cpp', 'third_party/imgui/imgui_draw.cpp', 'third_party/imgui/imgui_tables.cpp', 'third_party/imgui/imgui_widgets.cpp',
   'third_party/imgui/imgui_impl_win32.cpp', 'third_party/imgui/imgui_impl_dx9.cpp'],
   include_directories: [inc, core_inc], dependencies: deps)
@@ -70,3 +70,6 @@ test('native-static-linkage', python,
 d3d9_tests = executable('d3d9-tests', 'tests/d3d9_tests.cpp', include_directories: inc,
   link_with: platform, dependencies: deps)
 test('d3d9-gpu-reset', d3d9_tests, args: [meson.current_build_dir() / 'd3d9-test.bmp'], timeout: 30)
+screenshot_tests = executable('screenshot-tests', 'tests/screenshot_tests.cpp', include_directories: inc,
+  link_with: platform, dependencies: deps)
+test('wic-screenshot', screenshot_tests, args: [meson.current_build_dir() / 'wic-test'], timeout: 15)

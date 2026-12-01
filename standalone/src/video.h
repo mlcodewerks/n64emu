@@ -16,6 +16,8 @@ class Video {
     void draw(unsigned width, unsigned height, unsigned top = 0);
     void present();
     void capture(const fs::path &path);
+    void save_screenshot(const fs::path &path) const;
+    bool has_frame() const;
     void verify_software(const void *data, unsigned width, unsigned height, size_t pitch);
     bool set_format(retro_pixel_format value);
     unsigned width() const;

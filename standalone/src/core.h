@@ -25,6 +25,7 @@ class Core {
     void unload();
     void run();
     void reset();
+    void set_save_directories(fs::path states, fs::path sram);
     void save_state(unsigned slot);
     void load_state(unsigned slot);
     void save_state(const fs::path &path);
@@ -47,12 +48,13 @@ class Core {
   private:
     Video &video;
     Input &input;
-    fs::path directory, content_path, save_path;
+    fs::path directory, content_path, state_directory, sram_directory, ram_path;
     std::string title, callback_error;
     std::vector<CheatEntry> cheat_entries;
     bool initialized = false, game_loaded = false;
     double sample_rate = 44100;
     void apply_av(const n64emu_av &);
+    fs::path state_slot_path(unsigned slot) const;
     void save_ram();
     void restore_options();
     void save_options();

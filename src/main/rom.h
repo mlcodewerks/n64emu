@@ -13,6 +13,7 @@
 
 core_result open_rom(const unsigned char* romimage, unsigned int size, const char *path);
 core_result close_rom(void);
+bool rom_has_valid_header(const uint8_t *header);
 
 extern int g_rom_size;
 

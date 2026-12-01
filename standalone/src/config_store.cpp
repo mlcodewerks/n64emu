@@ -186,6 +186,8 @@ void config_initialize(const fs::path &directory) {
         auto frontend = own(cJSON_CreateObject());
         cJSON_AddBoolToObject(frontend.get(), "integer_scale", false);
         cJSON_AddNumberToObject(frontend.get(), "state_slot", 0);
+        if (!fs::exists(directory / L"n64emu.json") && !fs::exists(directory / L"imgui.ini"))
+            cJSON_AddTrueToObject(frontend.get(), "directory_setup_pending");
         config_write_section(directory, "frontend", frontend.get());
     }
 }

@@ -53,6 +53,19 @@ and GNU Make. From the repository root, run `standalone\build.bat` to build
 building. If MSYS2 is installed somewhere other than `C:\msys64`, pass
 `-Msys2Root "D:\msys64"` with the installation path.
 
+On a fresh launch without a ROM argument, choose folders in **Set up directories**
+and select **Continue** to open the ROM browser. On later launches, the ROM
+browser opens directly. Use **Settings → Interface → Directories** to change its
+starting folder or the separate savestate and battery save (`.srm`) folders. Both save
+locations default to `saves\n64emu` beside the executable. The SRAM location
+applies when you next open a ROM.
+
+Open a ZIP or 7z archive directly if it contains a single cartridge ROM or a
+complete Aleck64 set. Use **File → Save screenshot...** to save the current game
+frame at the emulator's output resolution. PNG is the default. Use `.jpg` or
+`.jpeg` in the filename to save a JPEG. Command-line `--capture` saves the full
+emulator window as PNG, JPEG, or BMP.
+
 ### Libretro and USF libraries
 
 Linux builds require GNU Make and GCC/G++ 9 or newer. On Debian/Ubuntu, install
@@ -106,8 +119,9 @@ the same directory. The core looks for an `.app` with the same base name or
 the eight-digit content ID from the metadata. It also reads a same-name `.cmd`
 when opening an `.app` directly. [iQue metadata format](https://www.iquebrew.org/index.php?title=CMD)
 
-For encrypted `.app` files, create `n64emu_iquekeys.txt` in the frontend's
-system directory. In standalone, use the `system` folder beside `n64emu.exe`.
+For encrypted `.app` files, put `n64emu_iquekeys.txt` beside `n64emu.exe` in
+standalone. The standalone also searches its `system` folder for missing
+entries. In libretro, put the file in the frontend's system directory.
 Give each title its own line in the form `CONTENT_ID = TITLE_KEY`, using eight
 hex digits for the ID and 32 for the key. Blank lines and `#` comments are allowed.
 Entries can use `CONTENT_ID.cmd` in place of `CONTENT_ID`. If the metadata ID

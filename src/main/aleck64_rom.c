@@ -4,6 +4,7 @@
 #include "lzma-sdk/7z.h"
 #include "lzma-sdk/7zCrc.h"
 #include "miniz/miniz.h"
+#include "rom.h"
 #include <ctype.h>
 #include <encodings/crc32.h>
 #include <encodings/utf.h>
@@ -127,19 +128,12 @@ const char *rom_archive_separator(const char *path)
     return NULL;
 }
 
-static bool is_rom_member(const char *name)
-{
-    static const char *const extensions[] = { ".n64", ".v64", ".z64", ".bin", ".u1", ".u2", ".u3", ".u4", ".app" };
-    for (size_t i = 0; i < sizeof(extensions) / sizeof(extensions[0]); ++i)
-        if (rom_has_extension(name, extensions[i])) return true;
-    return false;
-}
-
 enum archive_format { ARCHIVE_NONE, ARCHIVE_ZIP, ARCHIVE_7Z };
 
 static enum archive_format archive_format(const void *data, size_t size)
 {
-    if (size >= 4 && !memcmp(data, "PK\003\004", 4)) return ARCHIVE_ZIP;
+    if (size >= 4 && (!memcmp(data, "PK\003\004", 4) || !memcmp(data, "PK\005\006", 4)))
+        return ARCHIVE_ZIP;
     if (size >= k7zSignatureSize && !memcmp(data, k7zSignature, k7zSignatureSize)) return ARCHIVE_7Z;
     return ARCHIVE_NONE;
 }
@@ -294,18 +288,44 @@ static bool get_member(struct rom_archive *archive, uint32_t index, struct archi
     return true;
 }
 
-static bool extract_member(struct rom_archive *archive, uint32_t index, uint8_t *data, size_t size)
+static const uint8_t *extract_7z_member(struct rom_archive *archive, uint32_t index, size_t size)
 {
-    if (archive->format == ARCHIVE_ZIP)
-        return mz_zip_reader_extract_to_mem(&archive->zip, index, data, size, 0) != 0;
-
     size_t offset, extracted;
     if (SzArEx_Extract(&archive->seven_zip, &archive->source.stream, index, &archive->block,
                      &archive->buffer, &archive->buffer_size, &offset, &extracted,
                      &archive_allocator, &archive_allocator) != SZ_OK || extracted != size)
-        return false;
-    memcpy(data, archive->buffer + offset, size);
+        return NULL;
+    return archive->buffer + offset;
+}
+
+static bool extract_member(struct rom_archive *archive, uint32_t index, uint8_t *data, size_t size)
+{
+    if (archive->format == ARCHIVE_ZIP)
+        return mz_zip_reader_extract_to_mem(&archive->zip, index, data, size, 0) != 0;
+    const uint8_t *member = extract_7z_member(archive, index, size);
+    if (!member) return false;
+    memcpy(data, member, size);
     return true;
+}
+
+static bool is_cartridge_member(struct rom_archive *archive, uint32_t index, size_t size)
+{
+    if (size < 0x1000 || (size & 3)) return false;
+
+    /* Read past the optional 32-byte iQue prefix as well as the normal header. */
+    uint8_t prefix[0x24];
+    const uint8_t *header = prefix;
+    if (archive->format == ARCHIVE_ZIP) {
+        mz_zip_reader_extract_iter_state *reader = mz_zip_reader_extract_iter_new(&archive->zip, index, 0);
+        if (!reader) return false;
+        const size_t read = mz_zip_reader_extract_iter_read(reader, prefix, sizeof(prefix));
+        mz_zip_reader_extract_iter_free(reader);
+        if (read != sizeof(prefix)) return false;
+    } else {
+        header = extract_7z_member(archive, index, size);
+        if (!header) return false;
+    }
+    return rom_has_valid_header(header) || (size > 0x1020 && rom_has_valid_header(header + 0x20));
 }
 
 static const char *member_basename(const char *name, const char *end)
@@ -342,18 +362,13 @@ bool load_rom_archive(const void *data, size_t size, const char *path, uint8_t *
     for (unsigned i = 0; i < ROM_SET_COUNT; ++i)
         chips[i][0] = chips[i][1] = UINT32_MAX;
 
-    unsigned cartridge_count = 0;
-    uint32_t cartridge = UINT32_MAX, explicit_member = UINT32_MAX;
+    uint32_t explicit_member = UINT32_MAX;
     struct archive_member entry;
     for (uint32_t i = 0; i < count; ++i) {
         if (!get_member(&archive, i, &entry) || entry.size < 0x1000) continue;
         const bool selected = selected_member && strlen(entry.name) == strlen(selected_member) &&
             path_equal(entry.name, selected_member, strlen(entry.name));
         if (selected) explicit_member = i;
-        if (is_rom_member(entry.name)) {
-            if (!cartridge_count) cartridge = i;
-            ++cartridge_count;
-        }
         for (unsigned set = 0; set < ROM_SET_COUNT; ++set) {
             for (unsigned chip = 0; chip < 2; ++chip) {
                 if (matches_chip(&entry, &rom_sets[set], chip) &&
@@ -386,10 +401,21 @@ bool load_rom_archive(const void *data, size_t size, const char *path, uint8_t *
         core_log(CORE_LOG_ERROR, "Aleck64 set %s is missing its second program ROM chip.", set->name);
         goto done;
     }
-    if (explicit_member != UINT32_MAX) cartridge = explicit_member;
-    if (!set && (cartridge == UINT32_MAX ||
-                 (explicit_member == UINT32_MAX && cartridge_count != 1) ||
-                 !get_member(&archive, cartridge, &entry))) goto done;
+    uint32_t cartridge = explicit_member;
+    if (!set) {
+        if (cartridge == UINT32_MAX) {
+            for (uint32_t i = 0; i < count; ++i) {
+                if (!get_member(&archive, i, &entry) || !is_cartridge_member(&archive, i, entry.size))
+                    continue;
+                if (cartridge != UINT32_MAX) {
+                    core_log(CORE_LOG_ERROR, "Archive contains multiple cartridge ROMs.");
+                    goto done;
+                }
+                cartridge = i;
+            }
+        }
+        if (cartridge == UINT32_MAX || !get_member(&archive, cartridge, &entry)) goto done;
+    }
 
     const size_t first_size = set ? set->first_size : entry.size;
     const size_t second_size = set && set->second_crc ? first_size : 0;

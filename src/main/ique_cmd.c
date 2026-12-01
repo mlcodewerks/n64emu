@@ -217,7 +217,17 @@ static enum ique_key_result lookup_key(const char *system_dir, const uint32_t *i
     return result;
 }
 
-static bool load_title_key(const char *path, const char *system_dir, const uint8_t *cmd,
+static enum ique_key_result lookup_listed_key(const char *system_dir, const char *key_directory,
+                                             const uint32_t *id, uint8_t key[AES_BYTES])
+{
+    if (key_directory && *key_directory) {
+        enum ique_key_result result = lookup_key(key_directory, id, key);
+        if (result != IQUE_KEY_MISSING) return result;
+    }
+    return lookup_key(system_dir, id, key);
+}
+
+static bool load_title_key(const char *path, const char *system_dir, const char *key_directory, const uint8_t *cmd,
                            uint8_t title_key[AES_BYTES])
 {
     const size_t stem = strlen(path) - 4;
@@ -231,13 +241,13 @@ static bool load_title_key(const char *path, const char *system_dir, const uint8
     }
 
     uint32_t lookup_id = id;
-    enum ique_key_result listed = lookup_key(system_dir, &lookup_id, title_key);
+    enum ique_key_result listed = lookup_listed_key(system_dir, key_directory, &lookup_id, title_key);
     if (listed == IQUE_KEY_MISSING) {
         const size_t directory = directory_length(path);
         uint8_t filename_id[4];
         if (stem - directory == 8 && read_hex(path + directory, filename_id, sizeof(filename_id))) {
             lookup_id = read_word(filename_id);
-            if (lookup_id != id) listed = lookup_key(system_dir, &lookup_id, title_key);
+            if (lookup_id != id) listed = lookup_listed_key(system_dir, key_directory, &lookup_id, title_key);
         }
     }
     if (listed == IQUE_KEY_FOUND) return true;
@@ -248,7 +258,7 @@ static bool load_title_key(const char *path, const char *system_dir, const uint8
     }
 
     uint8_t common_key[AES_BYTES];
-    listed = lookup_key(system_dir, NULL, common_key);
+    listed = lookup_listed_key(system_dir, key_directory, NULL, common_key);
     bool ok = listed == IQUE_KEY_FOUND;
     if (listed == IQUE_KEY_MISSING)
         ok = read_exact_file(open_related(system_dir, strlen(system_dir), "/ique_common_key.bin"),
@@ -259,12 +269,12 @@ static bool load_title_key(const char *path, const char *system_dir, const uint8
         core_log(CORE_LOG_ERROR, "Invalid or duplicate common key in " IQUE_KEYS_FILENAME ".");
     else
         core_log(CORE_LOG_ERROR, "No key for iQue content %08" PRIX32
-                 ". Add a title key or a common entry to " IQUE_KEYS_FILENAME " in the system directory.", id);
+                 ". Add a title key or a common entry to " IQUE_KEYS_FILENAME ".", id);
     clear_secret(common_key, sizeof(common_key));
     return ok;
 }
 
-bool ique_load_content(const char *path, const char *system_dir, const void **data,
+bool ique_load_content(const char *path, const char *system_dir, const char *key_directory, const void **data,
                        size_t *size, void **owned, struct ique_save_layout *saves, bool *has_cmd)
 {
     const bool open_cmd = rom_has_extension(path, ".cmd");
@@ -321,7 +331,7 @@ bool ique_load_content(const char *path, const char *system_dir, const void **da
     }
     if (!matches_hash(*data, app_size, cmd + CMD_SHA1)) {
         uint8_t key[AES_BYTES];
-        if (*size != padded || !load_title_key(path, system_dir, cmd, key)) {
+        if (*size != padded || !load_title_key(path, system_dir, key_directory, cmd, key)) {
             clear_secret(key, sizeof(key));
             return false;
         }

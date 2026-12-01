@@ -10,7 +10,9 @@
 #include <sstream>
 #include <file/config_file.h>
 
-Core::Core(Video &v, Input &i, const fs::path &dir) : video(v), input(i), directory(dir) {
+Core::Core(Video &v, Input &i, const fs::path &dir)
+    : video(v), input(i), directory(dir), state_directory(dir / L"saves" / L"n64emu"),
+      sram_directory(state_directory) {
     for (auto name : {L"system", L"saves"}) fs::create_directories(dir / name);
     config_initialize(dir);
     input.load_configuration(dir);
@@ -28,9 +30,8 @@ void Core::log(const std::string &text, LogSource source, retro_log_level level)
 void Core::load(const fs::path &content) {
     unload();
     content_path = fs::absolute(content);
-    save_path = directory / L"saves" / L"n64emu";
-    fs::create_directories(save_path);
-    save_path /= content_path.stem();
+    ram_path = sram_directory / content_path.stem();
+    ram_path += L".srm";
     input.begin_core(directory / L"n64emu", content_path);
     static const retro_controller_description pad[] = {{"Nintendo 64 controller", RETRO_DEVICE_JOYPAD}};
     static const retro_controller_info ports[] = {{pad, 1}, {pad, 1}, {pad, 1}, {pad, 1}, {nullptr, 0}};
@@ -75,7 +76,9 @@ void Core::load(const fs::path &content) {
         initialized = true;
         restore_options();
         auto path = content_path.u8string();
-        if (!n64emu_load(path.c_str(), nullptr, 0)) throw std::runtime_error("n64emu rejected the ROM");
+        auto key_directory = directory.u8string();
+        if (!n64emu_load_with_ique_keys(path.c_str(), nullptr, 0, key_directory.c_str()))
+            throw std::runtime_error("n64emu rejected the ROM: " + path);
         game_loaded = true;
         video.set_format(RETRO_PIXEL_FORMAT_XRGB8888);
         n64emu_av av{};
@@ -92,9 +95,8 @@ void Core::load(const fs::path &content) {
         }
         descriptors.push_back({});
         input.set_descriptors(descriptors.data());
-        auto ram = save_path; ram += L".srm";
-        if (fs::exists(ram)) {
-            auto saved = read_file(ram);
+        if (fs::exists(ram_path)) {
+            auto saved = read_file(ram_path);
             size_t size = 0; void *data = n64emu_save_memory(&size);
             if (data && size == saved.size()) std::memcpy(data, saved.data(), size);
             else log("Ignoring battery save with incorrect size\n", LogSource::Frontend, RETRO_LOG_WARN);
@@ -215,14 +217,29 @@ void Core::clear_cheats() {
     n64emu_cheat_reset();
     cheat_entries.clear();
 }
+void Core::set_save_directories(fs::path states, fs::path sram) {
+    state_directory = std::move(states);
+    sram_directory = std::move(sram);
+}
 void Core::save_ram() {
     if (!game_loaded) return;
     size_t size = 0; void *data = n64emu_save_memory(&size);
-    auto path = save_path; path += L".srm";
-    if (data && size) write_file(path, data, size);
+    if (data && size) {
+        fs::create_directories(ram_path.parent_path());
+        write_file(ram_path, data, size);
+    }
 }
-void Core::save_state(unsigned slot) { auto p = save_path; p += L".state" + std::to_wstring(slot); save_state(p); }
-void Core::load_state(unsigned slot) { auto p = save_path; p += L".state" + std::to_wstring(slot); load_state(p); }
+fs::path Core::state_slot_path(unsigned slot) const {
+    auto path = state_directory / content_path.stem();
+    path += L".state" + std::to_wstring(slot);
+    return path;
+}
+void Core::save_state(unsigned slot) {
+    if (!game_loaded) return;
+    fs::create_directories(state_directory);
+    save_state(state_slot_path(slot));
+}
+void Core::load_state(unsigned slot) { if (game_loaded) load_state(state_slot_path(slot)); }
 void Core::save_state(const fs::path &path) {
     if (!game_loaded) return;
     std::vector<uint8_t> state(n64emu_state_size());

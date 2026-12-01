@@ -18,6 +18,7 @@ void  core_runtime_get_system_info(struct retro_system_info *info);
 void  core_runtime_get_system_av_info(struct retro_system_av_info *info);
 unsigned core_runtime_get_region(void);
 bool core_runtime_load_game(const struct retro_game_info *game);
+bool core_runtime_load_game_with_ique_keys(const struct retro_game_info *game, const char *key_directory);
 bool core_runtime_load_game_special(unsigned game_type, const struct retro_game_info *info, size_t num_info);
 void  core_runtime_unload_game(void);
 void  core_runtime_run(void);
