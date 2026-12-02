@@ -543,10 +543,16 @@ bool core_runtime_load_game(const struct retro_game_info *game)
 
 bool core_runtime_load_game_with_ique_keys(const struct retro_game_info *game, const char *key_directory)
 {
+    if (!game || load_game_successful) return false;
 #ifdef N64EMU_USF
     (void)key_directory;
+    struct ique_load_context *ique = NULL;
+#else
+    struct ique_load_context ique_context = {
+        .system_dir = retro_get_system_directory(), .key_directory = key_directory
+    };
+    struct ique_load_context *ique = &ique_context;
 #endif
-    if (!game || load_game_successful) return false;
     const void *content_data = game->data;
     size_t content_size = game->size;
     void *file_data = NULL;
@@ -573,9 +579,7 @@ bool core_runtime_load_game_with_ique_keys(const struct retro_game_info *game, c
     if (game->size > UINT32_MAX) goto load_failed;
     bool load_from_path = !content_data;
 #ifndef N64EMU_USF
-    const bool open_cmd = rom_has_extension(game->path, ".cmd");
-    struct ique_save_layout ique_saves;
-    bool has_cmd = false;
+    const bool open_cmd = rom_has_extension(game->path, ".cmd") && !rom_archive_separator(game->path);
     if (open_cmd) load_from_path = false;
 #endif
     if (load_from_path) {
@@ -597,22 +601,21 @@ bool core_runtime_load_game_with_ique_keys(const struct retro_game_info *game, c
             content_data = file_data;
         }
     }
-    if ((open_cmd || rom_has_extension(game->path, ".app")) &&
-        !ique_load_content(game->path, retro_get_system_directory(), key_directory, &content_data, &content_size,
-                           &file_data, &ique_saves, &has_cmd))
+    if ((open_cmd || rom_has_extension(game->path, ".app")) && !rom_is_archive(content_data, content_size) &&
+        !ique_load_content(game->path, &content_data, &content_size, &file_data, ique))
         goto load_failed;
 #endif
 
     /* Loading is synchronous and open_rom copies into core-owned storage.
      * Borrow frontend data during this call, avoiding an extra full ROM copy. */
-    bool loaded = core_open_content(content_data, (uint32_t)content_size, game->path);
+    bool loaded = core_open_content(content_data, (uint32_t)content_size, game->path, ique);
     free(file_data); file_data = NULL;
     if (!loaded) {
         if (log_cb) log_cb(RETRO_LOG_ERROR, "Failed to load content.\n");
         goto load_failed;
     }
 #ifndef N64EMU_USF
-    if (has_cmd) {
+    if (ique->has_cmd) {
         if (!ROM_PARAMS.ique_entry) {
             core_log(CORE_LOG_ERROR, "iQue .cmd does not describe an iQue game image.");
             goto load_failed;
@@ -620,13 +623,13 @@ bool core_runtime_load_game_with_ique_keys(const struct retro_game_info *game, c
         const uint32_t boot_limit = ROM_PARAMS.ique_entry +
             (g_rom_size - 0x1000 < 0x100000 ? g_rom_size - 0x1000 : 0x100000);
         for (unsigned i = 0; i < IQUE_SAVE_COUNT; ++i) {
-            const struct ique_save_region *region = &ique_saves.regions[i];
+            const struct ique_save_region *region = &ique->saves.regions[i];
             if (region->size && region->address < boot_limit) {
                 core_log(CORE_LOG_ERROR, "iQue .cmd save region overlaps the game boot segment.");
                 goto load_failed;
             }
         }
-        ROM_PARAMS.ique_saves = ique_saves;
+        ROM_PARAMS.ique_saves = ique->saves;
     }
 #endif
     if (log_cb)

@@ -215,7 +215,8 @@ static core_result load_rom(const uint8_t* romimage, size_t size, enum aleck64_g
     return CORE_OK;
 }
 
-core_result open_rom(const unsigned char* romimage, unsigned int size, const char *path)
+core_result open_rom(const unsigned char* romimage, unsigned int size, const char *path,
+                     struct ique_load_context *ique)
 {
 #ifndef N64EMU_USF
     if (romimage && rom_is_archive(romimage, size)) {
@@ -223,8 +224,8 @@ core_result open_rom(const unsigned char* romimage, unsigned int size, const cha
         size_t rom_size = 0;
         enum aleck64_game arcade = ALECK64_NONE;
         bool ique_app = false;
-        if (!load_rom_archive(romimage, size, path, &rom, &rom_size, &arcade, &ique_app)) {
-            core_log(CORE_LOG_ERROR, "Open a ZIP or 7z archive containing one readable cartridge ROM or a complete Aleck64 set.");
+        if (!load_rom_archive(romimage, size, path, &rom, &rom_size, &arcade, &ique_app, ique)) {
+            core_log(CORE_LOG_ERROR, "Open a ZIP or 7z archive containing one cartridge ROM, one iQue .cmd and its payload, or a complete Aleck64 set.");
             return CORE_INVALID_INPUT;
         }
         const core_result result = load_rom(rom, rom_size, arcade, ique_app);
@@ -235,6 +236,7 @@ core_result open_rom(const unsigned char* romimage, unsigned int size, const cha
         rom_has_extension(path, ".app") || rom_has_extension(path, ".cmd"));
 #else
     (void)path;
+    (void)ique;
     return load_rom(romimage, size, ALECK64_NONE, false);
 #endif
 }

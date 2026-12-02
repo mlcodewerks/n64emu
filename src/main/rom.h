@@ -11,7 +11,9 @@
 
 /* ROM Loading and Saving functions */
 
-core_result open_rom(const unsigned char* romimage, unsigned int size, const char *path);
+struct ique_load_context;
+core_result open_rom(const unsigned char* romimage, unsigned int size, const char *path,
+                     struct ique_load_context *ique);
 core_result close_rom(void);
 bool rom_has_valid_header(const uint8_t *header);
 

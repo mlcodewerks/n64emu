@@ -1,6 +1,7 @@
 #include "aleck64_rom.h"
 #include "core/log.h"
 #include "device/memory.h"
+#include "ique_cmd.h"
 #include "lzma-sdk/7z.h"
 #include "lzma-sdk/7zCrc.h"
 #include "miniz/miniz.h"
@@ -8,6 +9,8 @@
 #include <ctype.h>
 #include <encodings/crc32.h>
 #include <encodings/utf.h>
+#include <inttypes.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -223,6 +226,9 @@ struct archive_member {
     bool has_crc;
 };
 
+/* An iQue image can include the 32-byte prefix in addition to the ROM. */
+enum { ARCHIVE_MEMBER_MAX_SIZE = CART_ROM_MAX_SIZE + 0x20 };
+
 static uint32_t open_archive(struct rom_archive *archive, const void *data, size_t size)
 {
     archive->format = archive_format(data, size);
@@ -258,7 +264,7 @@ static bool get_member(struct rom_archive *archive, uint32_t index, struct archi
     if (archive->format == ARCHIVE_ZIP) {
         mz_zip_archive_file_stat entry;
         if (!mz_zip_reader_file_stat(&archive->zip, index, &entry) ||
-            entry.m_is_directory || !entry.m_is_supported || entry.m_uncomp_size > CART_ROM_MAX_SIZE)
+            entry.m_is_directory || !entry.m_is_supported || entry.m_uncomp_size > ARCHIVE_MEMBER_MAX_SIZE)
             return false;
         memcpy(out->name, entry.m_filename, sizeof(out->name));
         out->name[sizeof(out->name) - 1] = 0;
@@ -270,7 +276,7 @@ static bool get_member(struct rom_archive *archive, uint32_t index, struct archi
 
     const CSzArEx *db = &archive->seven_zip;
     const uint64_t size = SzArEx_GetFileSize(db, index);
-    if (SzArEx_IsDir(db, index) || size > CART_ROM_MAX_SIZE) return false;
+    if (SzArEx_IsDir(db, index) || size > ARCHIVE_MEMBER_MAX_SIZE) return false;
     out->size = (size_t)size;
     out->has_crc = SzBitWithVals_Check(&db->CRCs, index);
     out->crc = out->has_crc ? db->CRCs.Vals[index] : 0;
@@ -325,7 +331,8 @@ static bool is_cartridge_member(struct rom_archive *archive, uint32_t index, siz
         header = extract_7z_member(archive, index, size);
         if (!header) return false;
     }
-    return rom_has_valid_header(header) || (size > 0x1020 && rom_has_valid_header(header + 0x20));
+    if (rom_has_valid_header(header)) return size <= CART_ROM_MAX_SIZE;
+    return size > 0x1020 && rom_has_valid_header(header + 0x20);
 }
 
 static const char *member_basename(const char *name, const char *end)
@@ -345,8 +352,86 @@ static bool matches_chip(const struct archive_member *entry, const struct aleck6
     return strlen(base) == strlen(set->chips[chip]) && path_equal(base, set->chips[chip], strlen(base));
 }
 
+static unsigned ique_app_name_rank(const char *cmd_name, const char *app_name, uint32_t id)
+{
+    const char *cmd_base = member_basename(cmd_name, cmd_name + strlen(cmd_name));
+    const char *app_base = member_basename(app_name, app_name + strlen(app_name));
+    const size_t directory = (size_t)(cmd_base - cmd_name);
+    if ((size_t)(app_base - app_name) != directory || !path_equal(cmd_name, app_name, directory)) return 0;
+
+    const bool has_extension = rom_has_extension(app_base, ".app");
+    const size_t app_stem = strlen(app_base) - (has_extension ? 4 : 0);
+    const size_t cmd_stem = strlen(cmd_base) - 4;
+    if (app_stem == cmd_stem && path_equal(cmd_base, app_base, app_stem)) return has_extension ? 5 : 3;
+
+    char hex_id[9], decimal_id[11];
+    snprintf(hex_id, sizeof(hex_id), "%08" PRIx32, id);
+    if (app_stem == 8 && path_equal(app_base, hex_id, 8)) return has_extension ? 4 : 2;
+    snprintf(decimal_id, sizeof(decimal_id), "%" PRIu32, id);
+    return !has_extension && !strcmp(app_base, decimal_id) ? 1 : 0;
+}
+
+enum archived_ique_result { ARCHIVED_IQUE_UNMATCHED, ARCHIVED_IQUE_LOADED, ARCHIVED_IQUE_FAILED };
+
+static enum archived_ique_result load_ique_pair(struct rom_archive *archive, uint32_t count,
+    uint32_t cmd_index, uint32_t selected_index, const char *path, uint8_t **rom,
+    size_t *rom_size, struct ique_load_context *ique)
+{
+    struct archive_member cmd_entry;
+    struct ique_cmd cmd;
+    if (!get_member(archive, cmd_index, &cmd_entry) || cmd_entry.size != sizeof(cmd.bytes) ||
+        !extract_member(archive, cmd_index, cmd.bytes, sizeof(cmd.bytes)) || !ique_parse_cmd(&cmd)) {
+        if (selected_index != cmd_index) return ARCHIVED_IQUE_UNMATCHED;
+        core_log(CORE_LOG_ERROR, "Archive contains an invalid iQue game .cmd.");
+        return ARCHIVED_IQUE_FAILED;
+    }
+
+    uint32_t app_index = UINT32_MAX;
+    size_t app_size = 0;
+    unsigned best_rank = 0;
+    bool ambiguous = false;
+    const bool selected_app = selected_index != UINT32_MAX && selected_index != cmd_index;
+    const uint32_t first = selected_app ? selected_index : 0;
+    const uint32_t end = selected_app ? selected_index + 1 : count;
+    for (uint32_t i = first; i < end; ++i) {
+        struct archive_member entry;
+        if (i == cmd_index || !get_member(archive, i, &entry)) continue;
+        const unsigned rank = ique_app_name_rank(cmd_entry.name, entry.name, cmd.id);
+        if (rank > best_rank) {
+            best_rank = rank;
+            app_index = i;
+            app_size = entry.size;
+            ambiguous = false;
+        } else if (rank && rank == best_rank) {
+            ambiguous = true;
+        }
+    }
+    if (app_index == UINT32_MAX) {
+        if (selected_index != cmd_index) return ARCHIVED_IQUE_UNMATCHED;
+        core_log(CORE_LOG_ERROR, "No matching iQue game payload found in the archive.");
+        return ARCHIVED_IQUE_FAILED;
+    }
+    if (ambiguous || !ique_app_size_matches(&cmd, app_size)) {
+        core_log(CORE_LOG_ERROR, "The iQue .cmd needs one matching payload of the specified size.");
+        return ARCHIVED_IQUE_FAILED;
+    }
+
+    void *owned = malloc(app_size);
+    const void *data = owned;
+    const char *cmd_base = member_basename(cmd_entry.name, cmd_entry.name + strlen(cmd_entry.name));
+    if (!owned || !extract_member(archive, app_index, owned, app_size) ||
+        !ique_decode_app(&cmd, path, cmd_base, &data, &app_size, &owned, ique)) {
+        free(owned);
+        return ARCHIVED_IQUE_FAILED;
+    }
+    *rom = owned;
+    *rom_size = app_size;
+    return ARCHIVED_IQUE_LOADED;
+}
+
 bool load_rom_archive(const void *data, size_t size, const char *path, uint8_t **rom,
-                      size_t *rom_size, enum aleck64_game *game, bool *ique_app)
+                      size_t *rom_size, enum aleck64_game *game, bool *ique_app,
+                      struct ique_load_context *ique)
 {
     struct rom_archive archive = {0};
     const uint32_t count = open_archive(&archive, data, size);
@@ -363,12 +448,24 @@ bool load_rom_archive(const void *data, size_t size, const char *path, uint8_t *
         chips[i][0] = chips[i][1] = UINT32_MAX;
 
     uint32_t explicit_member = UINT32_MAX;
+    uint32_t cmd_member = UINT32_MAX, same_stem_cmd = UINT32_MAX;
+    unsigned cmd_count = 0;
+    const bool explicit_cmd = rom_has_extension(selected_member, ".cmd");
+    const bool explicit_app = rom_has_extension(selected_member, ".app");
+    const size_t selected_stem = explicit_app ? strlen(selected_member) - 4 : 0;
     struct archive_member entry;
     for (uint32_t i = 0; i < count; ++i) {
-        if (!get_member(&archive, i, &entry) || entry.size < 0x1000) continue;
+        if (!get_member(&archive, i, &entry)) continue;
         const bool selected = selected_member && strlen(entry.name) == strlen(selected_member) &&
             path_equal(entry.name, selected_member, strlen(entry.name));
-        if (selected) explicit_member = i;
+        if (selected && (explicit_cmd || entry.size >= 0x1000)) explicit_member = i;
+        if (rom_has_extension(entry.name, ".cmd") && entry.size == IQUE_CMD_SIZE) {
+            cmd_member = i;
+            ++cmd_count;
+            if (explicit_app && strlen(entry.name) == selected_stem + 4 &&
+                path_equal(entry.name, selected_member, selected_stem))
+                same_stem_cmd = i;
+        }
         for (unsigned set = 0; set < ROM_SET_COUNT; ++set) {
             for (unsigned chip = 0; chip < 2; ++chip) {
                 if (matches_chip(&entry, &rom_sets[set], chip) &&
@@ -376,6 +473,11 @@ bool load_rom_archive(const void *data, size_t size, const char *path, uint8_t *
                     chips[set][chip] = i;
             }
         }
+    }
+
+    if (explicit_cmd && explicit_member == UINT32_MAX) {
+        core_log(CORE_LOG_ERROR, "The selected iQue .cmd was not found in the archive.");
+        goto done;
     }
 
     unsigned matched = ROM_SET_COUNT, named = ROM_SET_COUNT, selected = ROM_SET_COUNT, set_count = 0;
@@ -397,6 +499,17 @@ bool load_rom_archive(const void *data, size_t size, const char *path, uint8_t *
     }
 
     const struct aleck64_rom_set *set = matched == ROM_SET_COUNT ? NULL : &rom_sets[matched];
+    const uint32_t cmd_index = explicit_cmd ? explicit_member :
+        same_stem_cmd != UINT32_MAX ? same_stem_cmd : cmd_count == 1 ? cmd_member : UINT32_MAX;
+    if (ique && cmd_index != UINT32_MAX && (!set || explicit_cmd || explicit_app)) {
+        const enum archived_ique_result result = load_ique_pair(&archive, count, cmd_index, explicit_member,
+                                                               path, rom, rom_size, ique);
+        if (result != ARCHIVED_IQUE_UNMATCHED) {
+            *game = ALECK64_NONE;
+            *ique_app = true;
+            goto done;
+        }
+    }
     if (set && set->second_crc && chips[matched][1] == UINT32_MAX) {
         core_log(CORE_LOG_ERROR, "Aleck64 set %s is missing its second program ROM chip.", set->name);
         goto done;

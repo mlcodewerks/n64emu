@@ -16,7 +16,6 @@
 #define IQUE_KEYS_FILENAME "n64emu_iquekeys.txt"
 
 enum {
-    CMD_SIZE = 0x29ac,
     CMD_APP_SIZE = 0x280c,
     CMD_FLAGS = 0x2810,
     CMD_KEY_IV = 0x2814,
@@ -91,10 +90,10 @@ static bool decrypt(const uint8_t key[AES_BYTES], const uint8_t iv[AES_BYTES],
     return true;
 }
 
-static size_t directory_length(const char *path)
+static size_t directory_length(const char *path, size_t end)
 {
     size_t length = 0;
-    for (size_t i = 0; path[i]; ++i)
+    for (size_t i = 0; i < end; ++i)
         if (path[i] == '/' || path[i] == '\\') length = i + 1;
     return length;
 }
@@ -112,10 +111,9 @@ static core_file *open_related(const char *path, size_t prefix, const char *suff
     return file;
 }
 
-static core_file *open_content_id(const char *path, uint32_t id, const char *suffix)
+static core_file *open_content_id(const char *path, size_t directory, uint32_t id, const char *suffix)
 {
     char name[32];
-    const size_t directory = directory_length(path);
     snprintf(name, sizeof(name), "%08" PRIX32 "%s", id, suffix);
     core_file *file = open_related(path, directory, name);
     if (!file) {
@@ -227,13 +225,21 @@ static enum ique_key_result lookup_listed_key(const char *system_dir, const char
     return lookup_key(system_dir, id, key);
 }
 
-static bool load_title_key(const char *path, const char *system_dir, const char *key_directory, const uint8_t *cmd,
+static bool load_title_key(const char *path, const char *cmd_name, const struct ique_load_context *ique,
+                           const struct ique_cmd *cmd,
                            uint8_t title_key[AES_BYTES])
 {
-    const size_t stem = strlen(path) - 4;
-    const uint32_t id = read_word(cmd + CMD_ID);
-    core_file *file = open_related(path, stem, ".key");
-    if (!file) file = open_content_id(path, id, "_title_key.bin");
+    const uint32_t id = cmd->id;
+    core_file *file = NULL;
+    if (path && *path) {
+        const char *separator = rom_archive_separator(path);
+        const size_t end = separator ? (size_t)(separator - path) : strlen(path);
+        const size_t directory = directory_length(path, end);
+        size_t stem = end;
+        while (stem > directory && path[stem - 1] != '.') --stem;
+        if (stem > directory) file = open_related(path, stem - 1, ".key");
+        if (!file) file = open_content_id(path, directory, id, "_title_key.bin");
+    }
     if (file) {
         if (read_exact_file(file, title_key, AES_BYTES)) return true;
         core_log(CORE_LOG_ERROR, "iQue title key file must contain exactly 16 bytes.");
@@ -241,13 +247,13 @@ static bool load_title_key(const char *path, const char *system_dir, const char 
     }
 
     uint32_t lookup_id = id;
-    enum ique_key_result listed = lookup_listed_key(system_dir, key_directory, &lookup_id, title_key);
-    if (listed == IQUE_KEY_MISSING) {
-        const size_t directory = directory_length(path);
+    enum ique_key_result listed = lookup_listed_key(ique->system_dir, ique->key_directory, &lookup_id, title_key);
+    if (listed == IQUE_KEY_MISSING && cmd_name) {
         uint8_t filename_id[4];
-        if (stem - directory == 8 && read_hex(path + directory, filename_id, sizeof(filename_id))) {
+        if (strlen(cmd_name) == 12 && read_hex(cmd_name, filename_id, sizeof(filename_id))) {
             lookup_id = read_word(filename_id);
-            if (lookup_id != id) listed = lookup_listed_key(system_dir, key_directory, &lookup_id, title_key);
+            if (lookup_id != id)
+                listed = lookup_listed_key(ique->system_dir, ique->key_directory, &lookup_id, title_key);
         }
     }
     if (listed == IQUE_KEY_FOUND) return true;
@@ -258,13 +264,13 @@ static bool load_title_key(const char *path, const char *system_dir, const char 
     }
 
     uint8_t common_key[AES_BYTES];
-    listed = lookup_listed_key(system_dir, key_directory, NULL, common_key);
+    listed = lookup_listed_key(ique->system_dir, ique->key_directory, NULL, common_key);
     bool ok = listed == IQUE_KEY_FOUND;
     if (listed == IQUE_KEY_MISSING)
-        ok = read_exact_file(open_related(system_dir, strlen(system_dir), "/ique_common_key.bin"),
+        ok = read_exact_file(open_related(ique->system_dir, strlen(ique->system_dir), "/ique_common_key.bin"),
                              common_key, AES_BYTES);
     if (ok)
-        ok = decrypt(common_key, cmd + CMD_KEY_IV, cmd + CMD_ENCRYPTED_KEY, title_key, AES_BYTES);
+        ok = decrypt(common_key, cmd->bytes + CMD_KEY_IV, cmd->bytes + CMD_ENCRYPTED_KEY, title_key, AES_BYTES);
     else if (listed == IQUE_KEY_INVALID)
         core_log(CORE_LOG_ERROR, "Invalid or duplicate common key in " IQUE_KEYS_FILENAME ".");
     else
@@ -274,46 +280,109 @@ static bool load_title_key(const char *path, const char *system_dir, const char 
     return ok;
 }
 
-bool ique_load_content(const char *path, const char *system_dir, const char *key_directory, const void **data,
-                       size_t *size, void **owned, struct ique_save_layout *saves, bool *has_cmd)
+bool ique_parse_cmd(struct ique_cmd *cmd)
+{
+    if (read_word(cmd->bytes + CMD_FLAGS) & 1) return false;
+    cmd->id = read_word(cmd->bytes + CMD_ID);
+    cmd->app_size = read_word(cmd->bytes + CMD_APP_SIZE);
+    return cmd->app_size > 0x1000 && !(cmd->app_size & 3) && cmd->app_size <= CART_ROM_MAX_SIZE + 0x20 &&
+        read_saves(cmd->bytes, &cmd->saves);
+}
+
+static size_t padded_app_size(const struct ique_cmd *cmd)
+{
+    return (cmd->app_size + AES_BYTES - 1) & ~(size_t)(AES_BYTES - 1);
+}
+
+bool ique_app_size_matches(const struct ique_cmd *cmd, size_t size)
+{
+    return size == cmd->app_size || size == padded_app_size(cmd);
+}
+
+bool ique_decode_app(const struct ique_cmd *cmd, const char *path, const char *cmd_name,
+                    const void **data, size_t *size, void **owned, struct ique_load_context *ique)
+{
+    if (!*data || !ique_app_size_matches(cmd, *size)) {
+        core_log(CORE_LOG_ERROR, "iQue .app size does not match the .cmd.");
+        return false;
+    }
+    if (!matches_hash(*data, cmd->app_size, cmd->bytes + CMD_SHA1)) {
+        if (*size != padded_app_size(cmd)) {
+            core_log(CORE_LOG_ERROR, "Encrypted iQue .app must contain complete AES blocks.");
+            return false;
+        }
+        uint8_t key[AES_BYTES];
+        if (!load_title_key(path, cmd_name, ique, cmd, key)) {
+            clear_secret(key, sizeof(key));
+            return false;
+        }
+        void *plaintext = *owned ? *owned : malloc(*size);
+        const bool ok = plaintext && decrypt(key, cmd->bytes + CMD_APP_IV, *data, plaintext, *size);
+        clear_secret(key, sizeof(key));
+        *owned = plaintext;
+        *data = plaintext;
+        if (!ok || !matches_hash(plaintext, cmd->app_size, cmd->bytes + CMD_SHA1)) {
+            core_log(CORE_LOG_ERROR, "iQue .app decryption failed SHA-1 verification. Check the app, .cmd and key.");
+            return false;
+        }
+    }
+    *size = cmd->app_size;
+    ique->saves = cmd->saves;
+    ique->has_cmd = true;
+    return true;
+}
+
+static core_file *open_app(const char *path, size_t stem, size_t directory, uint32_t id)
+{
+    core_file *file = open_related(path, stem, ".app");
+    if (!file) file = open_related(path, stem, ".APP");
+    if (!file) file = open_content_id(path, directory, id, ".app");
+    if (!file) file = open_content_id(path, directory, id, ".APP");
+    if (!file && stem > directory) file = open_related(path, stem, "");
+    if (!file) file = open_content_id(path, directory, id, "");
+    if (!file) {
+        char name[16];
+        snprintf(name, sizeof(name), "%" PRIu32, id);
+        file = open_related(path, directory, name);
+    }
+    return file;
+}
+
+bool ique_load_content(const char *path, const void **data, size_t *size, void **owned,
+                       struct ique_load_context *ique)
 {
     const bool open_cmd = rom_has_extension(path, ".cmd");
     if (!open_cmd && !rom_has_extension(path, ".app")) return true;
 
-    uint8_t cmd[CMD_SIZE];
+    struct ique_cmd cmd;
     const size_t stem = strlen(path) - 4;
+    const size_t directory = directory_length(path, stem);
     bool read_cmd;
     if (open_cmd && *data) {
-        read_cmd = *size == sizeof(cmd);
-        if (read_cmd) memcpy(cmd, *data, sizeof(cmd));
+        read_cmd = *size == sizeof(cmd.bytes);
+        if (read_cmd) memcpy(cmd.bytes, *data, sizeof(cmd.bytes));
     } else {
         core_file *file = open_cmd ? core_file_open(path, "rb") : open_related(path, stem, ".cmd");
         if (!open_cmd && !file) file = open_related(path, stem, ".CMD");
         if (!open_cmd && !file) return true;
-        read_cmd = read_exact_file(file, cmd, sizeof(cmd));
+        read_cmd = read_exact_file(file, cmd.bytes, sizeof(cmd.bytes));
     }
-    if (!read_cmd || (read_word(cmd + CMD_FLAGS) & 1)) {
+    if (!read_cmd) {
         core_log(CORE_LOG_ERROR, "Invalid iQue game .cmd. Expected a 0x29ac-byte game metadata file.");
         return false;
     }
-    const size_t app_size = read_word(cmd + CMD_APP_SIZE);
-    if (app_size <= 0x1000 || (app_size & 3) || app_size > CART_ROM_MAX_SIZE + 0x20 ||
-        !read_saves(cmd, saves)) {
-        core_log(CORE_LOG_ERROR, "iQue .cmd contains an invalid game size or save layout.");
+    if (!ique_parse_cmd(&cmd)) {
+        core_log(CORE_LOG_ERROR, "iQue .cmd contains an invalid game description, size or save layout.");
         return false;
     }
-    const size_t padded = (app_size + AES_BYTES - 1) & ~(size_t)(AES_BYTES - 1);
     if (open_cmd) {
-        core_file *file = open_related(path, stem, ".app");
-        if (!file) file = open_related(path, stem, ".APP");
-        if (!file) file = open_content_id(path, read_word(cmd + CMD_ID), ".app");
-        if (!file) file = open_content_id(path, read_word(cmd + CMD_ID), ".APP");
+        core_file *file = open_app(path, stem, directory, cmd.id);
         if (!file) {
-            core_log(CORE_LOG_ERROR, "No matching iQue .app found beside the .cmd.");
+            core_log(CORE_LOG_ERROR, "No matching iQue game payload found beside the .cmd.");
             return false;
         }
         const int64_t length = core_file_size(file);
-        if (length != (int64_t)app_size && length != (int64_t)padded) {
+        if (length < 0 || (uint64_t)length > SIZE_MAX || !ique_app_size_matches(&cmd, (size_t)length)) {
             core_file_close(file);
             core_log(CORE_LOG_ERROR, "iQue .app size does not match the .cmd.");
             return false;
@@ -325,27 +394,5 @@ bool ique_load_content(const char *path, const char *system_dir, const char *key
         *data = *owned;
         *size = (size_t)length;
     }
-    if (!*data || (*size != app_size && *size != padded)) {
-        core_log(CORE_LOG_ERROR, "iQue .app size does not match the .cmd.");
-        return false;
-    }
-    if (!matches_hash(*data, app_size, cmd + CMD_SHA1)) {
-        uint8_t key[AES_BYTES];
-        if (*size != padded || !load_title_key(path, system_dir, key_directory, cmd, key)) {
-            clear_secret(key, sizeof(key));
-            return false;
-        }
-        void *plaintext = *owned ? *owned : malloc(padded);
-        bool ok = plaintext && decrypt(key, cmd + CMD_APP_IV, *data, plaintext, padded);
-        clear_secret(key, sizeof(key));
-        *owned = plaintext;
-        *data = plaintext;
-        if (!ok || !matches_hash(plaintext, app_size, cmd + CMD_SHA1)) {
-            core_log(CORE_LOG_ERROR, "iQue .app decryption failed SHA-1 verification. Check the app, .cmd and key.");
-            return false;
-        }
-    }
-    *size = app_size;
-    *has_cmd = true;
-    return true;
+    return ique_decode_app(&cmd, path, path + directory, data, size, owned, ique);
 }

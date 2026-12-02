@@ -60,10 +60,11 @@ starting folder or the separate savestate and battery save (`.srm`) folders. Bot
 locations default to `saves\n64emu` beside the executable. The SRAM location
 applies when you next open a ROM.
 
-Open a ZIP or 7z archive directly if it contains a single cartridge ROM or a
-complete Aleck64 set. Use **File → Save screenshot...** to save the current game
-frame at the emulator's output resolution. PNG is the default. Use `.jpg` or
-`.jpeg` in the filename to save a JPEG. Command-line `--capture` saves the full
+Open a ZIP or 7z archive directly if it contains a single cartridge ROM,
+an iQue `.cmd` and its matching payload, or a complete Aleck64 set. Use
+**File → Save screenshot...** to save the current game frame at the emulator's
+output resolution. PNG is the default. Use `.jpg` or `.jpeg` in the filename
+to save a JPEG. Command-line `--capture` saves the full
 emulator window as PNG, JPEG, or BMP.
 
 ### Libretro and USF libraries
@@ -116,8 +117,11 @@ is unimplemented.
 
 For iQue, open a decrypted `.app` or open a game `.cmd` with its `.app` in
 the same directory. The core looks for an `.app` with the same base name or
-the eight-digit content ID from the metadata. It also reads a same-name `.cmd`
-when opening an `.app` directly. [iQue metadata format](https://www.iquebrew.org/index.php?title=CMD)
+the eight-digit hexadecimal content ID from the metadata. It also recognizes
+extensionless CDN downloads named by the content ID in hexadecimal or decimal.
+You can open a ZIP or 7z containing one `.cmd` and its matching payload in the
+same archive directory. When opening a loose `.app` directly, the core reads
+a same-name `.cmd` if present. [iQue metadata format](https://www.iquebrew.org/index.php?title=CMD)
 
 For encrypted `.app` files, put `n64emu_iquekeys.txt` beside `n64emu.exe` in
 standalone. The standalone also searches its `system` folder for missing
@@ -132,7 +136,8 @@ key. The core uses it to unwrap a once-encrypted title key from the `.cmd`
 when no per-title key is available. It also accepts a raw 16-byte
 `ique_common_key.bin` when the `common` entry is absent. A raw 16-byte
 `.key` with the same name as the game or `<content-id>_title_key.bin` takes
-precedence over the list.
+precedence over the list. For archives, put the binary key next to the archive
+and give the `.key` file the archive's base name.
 
 The core verifies the decrypted game's SHA-1 against the metadata before
 booting. The direct boot path is experimental.
