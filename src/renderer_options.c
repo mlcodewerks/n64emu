@@ -91,7 +91,8 @@ void renderer_register_options(retro_environment_t environment)
                 "Changes take effect when content is restarted." :
                 "Changes take effect while content is running.";
             if (!strcmp(d->key, "n64emu_cycle_timing")) {
-                d->info = "On models CPU caches and pipeline interlocks. Off uses a fixed CPU RAM timing estimate and may skip disabled floating-point inexact-status reporting. Both retain arithmetic results, enabled exceptions and RCP timing. Restart content after changing this option.";
+                d->desc = "Disable Cycle Timing";
+                d->info = "Disabled models CPU caches and pipeline interlocks. Enabled uses a fixed CPU RAM timing estimate and may skip disabled floating-point inexact-status reporting. Both retain arithmetic results, enabled exceptions and RCP timing. Restart content after changing this option.";
                 d->category_key = "hacks";
             }
             if (!strcmp(d->key, "n64emu_cpu_overclock")) {
@@ -127,6 +128,8 @@ void renderer_register_options(retro_environment_t environment)
                     d->values[j - 1].label = !strcmp(p, "memory") ? "Memory Pak" :
                         !strcmp(p, "rumble") ? "Rumble Pak" :
                         !strcmp(p, "transfer") ? "Transfer Pak" : "None";
+                else if (!strcmp(d->key, "n64emu_cycle_timing"))
+                    d->values[j - 1].label = !strcmp(p, "on") ? "Disabled" : "Enabled";
                 p = next;
             } while (p && j < RETRO_NUM_CORE_OPTION_VALUES_MAX - 1);
             d->default_value = d->values[0].value;

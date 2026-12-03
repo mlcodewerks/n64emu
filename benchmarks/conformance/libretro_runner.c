@@ -9,12 +9,14 @@
 #include <string.h>
 #if defined(_WIN32)
 #include <windows.h>
+#elif !defined(CONFORMANCE_STATIC_CORE)
+#include <dlfcn.h>
 #endif
 
 #define CORE_FUNCTIONS(X) X(init) X(deinit) X(set_environment) X(set_video_refresh) \
  X(set_audio_sample) X(set_audio_sample_batch) X(set_input_poll) X(set_input_state) \
  X(load_game) X(unload_game) X(run) X(reset) X(get_memory_data) X(get_memory_size) \
- X(serialize_size) X(serialize) X(unserialize)
+ X(serialize_size) X(serialize) X(unserialize) X(set_controller_port_device) X(get_system_av_info)
 struct core_api {
 #define DECLARE(name) __typeof__(retro_##name) *name;
  CORE_FUNCTIONS(DECLARE)
@@ -34,7 +36,14 @@ static unsigned char scanout[SCAN_WIDTH * SCAN_HEIGHT];
 static FILE *scan_file, *audio_file, *timing_file;
 static uint64_t audio_frames;
 static bool capture_failed;
+static bool capture_scan;
+static double vi_rate;
 static void (*av_timing)(struct core_av_timing_snapshot *);
+static struct input_interval {
+ unsigned first, end, buttons;
+ int x, y;
+} *inputs;
+static size_t input_count, input_index;
 
 static void logger(enum retro_log_level level, const char *fmt, ...) {
  char text[4096]; va_list ap; va_start(ap, fmt); vsnprintf(text, sizeof(text), fmt, ap); va_end(ap);
@@ -50,6 +59,9 @@ static bool environment(unsigned command, void *data) {
   struct retro_variable *v=data;const char *key=v->key;
   if(!strcmp(key,"n64emu_cycle_timing"))v->value=timing_mode;
   else if(!strcmp(key,"n64emu_cpu_overclock"))v->value=cpu_clock;
+  else if(capture_scan && !strcmp(key,"wtfn64_renderer"))v->value="softrdp";
+  else if(capture_scan && !strcmp(key,"n64emu_rdp_scale"))v->value="1x";
+  else if(capture_scan && !strcmp(key,"wtfn64_angrylion_upscale"))v->value="1";
   else {v->value=NULL;return false;}return true;
  }
  case RETRO_ENVIRONMENT_GET_VARIABLE_UPDATE: *(bool*)data=false;return true;
@@ -67,7 +79,14 @@ static bool environment(unsigned command, void *data) {
  case RETRO_ENVIRONMENT_SET_INPUT_DESCRIPTORS:
  case RETRO_ENVIRONMENT_SET_CONTROLLER_INFO:
  case RETRO_ENVIRONMENT_SET_GEOMETRY:
- case RETRO_ENVIRONMENT_SET_SYSTEM_AV_INFO:
+ case RETRO_ENVIRONMENT_SET_SYSTEM_AV_INFO: {
+  if (capture_scan) {
+   const struct retro_system_av_info *av = data;
+   vi_rate = av->timing.fps;
+   fprintf(stderr, "AV_RATE %u %.9f %.9f\n", frames, vi_rate, av->timing.sample_rate);
+  }
+  return true;
+ }
  case RETRO_ENVIRONMENT_SET_SUPPORT_NO_GAME: return true;
  case RETRO_ENVIRONMENT_SHUTDOWN: done=1;return true;
  default: return false;
@@ -130,7 +149,51 @@ static void audio(int16_t left,int16_t right)
  audio_batch(sample, 1);
 }
 static void poll(void){}
-static int16_t input(unsigned port,unsigned device,unsigned index,unsigned id){(void)port;(void)device;(void)index;(void)id;return 0;}
+static int16_t input(unsigned port,unsigned device,unsigned index,unsigned id)
+{
+ if (port) return 0;
+ while (input_index < input_count && frames >= inputs[input_index].end) ++input_index;
+ if (input_index == input_count || frames < inputs[input_index].first) return 0;
+ const struct input_interval *current = &inputs[input_index];
+ if (device == RETRO_DEVICE_JOYPAD) {
+  if (id == RETRO_DEVICE_ID_JOYPAD_MASK) return (int16_t)current->buttons;
+  if (id < 16) return (current->buttons >> id) & 1;
+ }
+ if (device == RETRO_DEVICE_ANALOG && index == RETRO_DEVICE_INDEX_ANALOG_LEFT) {
+  if (id == RETRO_DEVICE_ID_ANALOG_X) return current->x;
+  if (id == RETRO_DEVICE_ID_ANALOG_Y) return current->y;
+ }
+ return 0;
+}
+
+static bool read_inputs(const char *path)
+{
+ FILE *file = fopen(path, "r");
+ if (!file) return false;
+ size_t capacity = 0;
+ char line[160];
+ while (fgets(line, sizeof(line), file)) {
+  struct input_interval next;
+  char extra;
+  if (sscanf(line, "%u,%u,%u,%d,%d %c", &next.first, &next.end, &next.buttons,
+      &next.x, &next.y, &extra) != 5 || next.first >= next.end ||
+      (input_count && next.first < inputs[input_count - 1].end) ||
+      next.buttons > UINT16_MAX || next.x < INT16_MIN || next.x > INT16_MAX ||
+      next.y < INT16_MIN || next.y > INT16_MAX) {
+   fclose(file);
+   return false;
+  }
+  if (input_count == capacity) {
+   capacity = capacity ? capacity * 2 : 32;
+   struct input_interval *grown = realloc(inputs, capacity * sizeof(*inputs));
+   if (!grown) { fclose(file); return false; }
+   inputs = grown;
+  }
+  inputs[input_count++] = next;
+ }
+ const bool ok = !ferror(file);
+ return fclose(file) == 0 && ok;
+}
 int main(int argc,char **argv) {
  stop_marker=getenv("N64EMU_CONFORMANCE_STOP_MARKER");
  const char *marker_count=getenv("N64EMU_CONFORMANCE_STOP_COUNT");
@@ -146,27 +209,49 @@ int main(int argc,char **argv) {
   if(strcmp(cpu_clock,"1x") && strcmp(cpu_clock,"2x") && strcmp(cpu_clock,"4x"))return 2;
  }
  const bool capture_av = argc > first && !strcmp(argv[first], "--capture-av");
- if (capture_av) ++first;
+ capture_scan = capture_av || (argc > first && !strcmp(argv[first], "--capture-video"));
+ if (capture_scan) ++first;
+ const bool single_controller = argc > first && !strcmp(argv[first], "--single-controller");
+ if (single_controller) ++first;
+ if (argc > first && !strcmp(argv[first], "--input")) {
+  ++first;
+  if (argc <= first || !read_inputs(argv[first++])) {
+   fputs("Expected sorted, non-overlapping input rows: start,end,mask,x,y\n", stderr);
+   free(inputs);
+   return 2;
+  }
+ }
 #ifdef CONFORMANCE_STATIC_CORE
 #define LOAD(name) core.name=retro_##name;
  CORE_FUNCTIONS(LOAD)
 #undef LOAD
 #else
  if(argc<first+3)return 2;
+#if defined(_WIN32)
  HMODULE module=LoadLibraryA(argv[first++]);if(!module){fprintf(stderr,"LoadLibrary failed: %lu\n",GetLastError());return 2;}
-#define LOAD(name) core.name=(__typeof__(core.name))GetProcAddress(module,"retro_" #name);if(!core.name)return 2;
+#define SYMBOL(name) GetProcAddress(module, name)
+#else
+ void *module=dlopen(argv[first++], RTLD_NOW | RTLD_LOCAL);
+ if(!module){fprintf(stderr,"dlopen failed: %s\n",dlerror());return 2;}
+#define SYMBOL(name) dlsym(module, name)
+#endif
+#define LOAD(name) core.name=(__typeof__(core.name))SYMBOL("retro_" #name);if(!core.name)return 2;
  CORE_FUNCTIONS(LOAD)
 #undef LOAD
  if (capture_av)
-  av_timing = (void (*)(struct core_av_timing_snapshot *))GetProcAddress(module, "retro_debug_av_timing");
+  av_timing = (void (*)(struct core_av_timing_snapshot *))SYMBOL("retro_debug_av_timing");
+#undef SYMBOL
 #endif
- if(argc<first+2){fputs("runner [--timing-off] [--clock=1x|2x|4x] [--capture-av] [CORE.dll] ROM FRAMES [capture.ppm]\n",stderr);return 2;}
+ if(argc<first+2){fputs("runner [--timing-off] [--clock=1x|2x|4x] [--capture-av|--capture-video] [--single-controller] [--input CSV] [CORE] ROM FRAMES [capture.ppm]\n",stderr);return 2;}
+ if (capture_scan) {
+  scan_file = fopen("scan.gray", "wb");
+  if (!scan_file) return 2;
+ }
  if (capture_av) {
   if (!av_timing) {
    fputs("A/V capture requires a HEADLESS_BENCHMARK=1 core DLL\n", stderr);
    return 2;
   }
-  scan_file = fopen("scan.gray", "wb");
   audio_file = fopen("audio.pcm", "wb");
   timing_file = fopen("timing.csv", "w");
   if (!scan_file || !audio_file || !timing_file) return 2;
@@ -176,24 +261,36 @@ int main(int argc,char **argv) {
  FILE *file=fopen(path,"rb");if(!file){perror(path);return 2;}fseek(file,0,SEEK_END);long length=ftell(file);rewind(file);
  void *rom=malloc(length);if(!rom || fread(rom,1,length,file)!=(size_t)length)return 2;fclose(file);
  core.set_environment(environment);core.set_video_refresh(video);core.set_audio_sample(audio);core.set_audio_sample_batch(audio_batch);core.set_input_poll(poll);core.set_input_state(input);core.init();
+ if (single_controller) {
+  for (unsigned port = 1; port < 4; ++port)
+   core.set_controller_port_device(port, RETRO_DEVICE_NONE);
+ }
  struct retro_game_info game={path,rom,(size_t)length,NULL};if(!core.load_game(&game)){fputs("load_game failed\n",stderr);return 2;}
+ if (capture_scan) {
+  if (vi_rate <= 0) {
+   struct retro_system_av_info av;
+   core.get_system_av_info(&av);
+   fprintf(stderr, "AV_RATE 0 %.9f %.9f\n", av.timing.fps, av.timing.sample_rate);
+  }
+ }
  const char *checkpoint=getenv("N64EMU_CONFORMANCE_ROUNDTRIP_FRAME");
  unsigned checkpoint_frame=checkpoint?strtoul(checkpoint,NULL,10):0;
  const char *reset=getenv("N64EMU_CONFORMANCE_RESET_FRAME");
  unsigned reset_frame=reset?strtoul(reset,NULL,10):0;
  while(frames<limit && !done){
   core.run();++frames;
+  if (scan_file && fwrite(scanout, 1, sizeof(scanout), scan_file) != sizeof(scanout))
+   capture_failed = true;
   if (capture_av) {
    struct core_av_timing_snapshot timing;
    av_timing(&timing);
-   if (fwrite(scanout, 1, sizeof(scanout), scan_file) != sizeof(scanout) ||
-       fprintf(timing_file,"%u,%" PRIu64 ",%" PRId64 ",%" PRId64 ",%" PRId64 ",%" PRId64 ",%" PRId64 ",%" PRId64 ",%u,%u,%u,%u,%u\n",
+   if (fprintf(timing_file,"%u,%" PRIu64 ",%" PRId64 ",%" PRId64 ",%" PRId64 ",%" PRId64 ",%" PRId64 ",%" PRId64 ",%u,%u,%u,%u,%u\n",
                frames,audio_frames,timing.clock,timing.vi_boundary,timing.rdp_deadline,timing.dp_irq,
                timing.rsp_dma,timing.ai_completion,timing.vi_origin,timing.ai_divider,timing.ai_status,
                timing.ai_remaining,timing.ai_queued) < 0)
     capture_failed = true;
-   if (capture_failed) break;
   }
+  if (capture_failed) break;
   if(frames==reset_frame){
    core.reset();fprintf(stderr,"CONFORMANCE soft reset frame=%u\n",frames);
   }
@@ -209,13 +306,16 @@ int main(int argc,char **argv) {
  if(argc>first && capture){file=fopen(argv[first],"wb");if(file){fprintf(file,"P6\n%u %u\n255\n",capture_width,capture_height);fwrite(capture,3,(size_t)capture_width*capture_height,file);fclose(file);}}
  printf("CONFORMANCE frames=%u done=%d video=%ux%u\n",frames,done,capture_width,capture_height);fflush(stdout);
  core.unload_game();core.deinit();free(capture);free(rom);
+ free(inputs);
+ if (scan_file) capture_failed |= fclose(scan_file) != 0;
  if (capture_av) {
-  capture_failed |= fclose(scan_file) != 0;
   capture_failed |= fclose(audio_file) != 0;
   capture_failed |= fclose(timing_file) != 0;
  }
 #if defined(_WIN32) && !defined(CONFORMANCE_STATIC_CORE)
  FreeLibrary(module);
+#elif !defined(CONFORMANCE_STATIC_CORE)
+ dlclose(module);
 #endif
  return capture_failed ? 3 : 0;
 }

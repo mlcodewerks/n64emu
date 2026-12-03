@@ -148,15 +148,16 @@ booting. The direct boot path is experimental.
 Open **Settings → Core → Hacks** in standalone or **Core Options → Hacks**
 in RetroArch. These settings take effect when content restarts.
 
-**Cycle timing** (`n64emu_cycle_timing`) defaults to On, which models CPU
-caches and pipeline interlocks. Off uses a fixed CPU RAM timing estimate.
-Both modes retain RCP timing.
+**Disable Cycle Timing** defaults to Disabled, which models CPU caches and
+pipeline interlocks. Enabled uses a fixed CPU RAM timing estimate. Both modes
+retain RCP timing. Saved `n64emu_cycle_timing` values are `on` for Disabled and
+`off` for Enabled.
 
 **RDP resolution scale** supports 1x, 2x, or 4x. Restart the game to apply it.
 
 **CPU clock multiplier** (`n64emu_cpu_overclock`) supports `1x`,
 `2x`, and `4x`. `1x` is the stock clock. All multipliers support the native
-CPU JIT in either Cycle Timing mode. At `2x` and `4x`, the 64-bit JITs use
+CPU JIT with or without cycle timing. At `2x` and `4x`, the 64-bit JITs use
 shared CPU timing for their generated integer code and precise handlers for
 other instructions. Peripheral clock rates and modeled bus service times
 keep their stock scale. Game behavior and host performance can change.

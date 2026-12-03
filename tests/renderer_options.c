@@ -42,6 +42,8 @@ static bool environment(unsigned command, void *data)
             assert(strcmp(d->key, "wtfn64_timing")); ++registered;
             if (!strcmp(d->key, "n64emu_cycle_timing")) {
                 assert(!strcmp(d->default_value, "on")); ++timing_registered;
+                assert(!strcmp(d->desc, "Disable Cycle Timing"));
+                assert(!strcmp(d->values[0].label, "Disabled") && !strcmp(d->values[1].label, "Enabled"));
                 assert(d->values[2].value==NULL);
             }
             if (!strcmp(d->key, "n64emu_cpu_overclock"))
@@ -67,6 +69,8 @@ static bool environment(unsigned command, void *data)
             assert(strcmp(d->key, "wtfn64_timing"));
             if (!strcmp(d->key, "n64emu_cycle_timing")) {
                 assert(!strcmp(d->default_value, "on")); ++timing_registered;
+                assert(!strcmp(d->desc, "Disable Cycle Timing"));
+                assert(!strcmp(d->values[0].label, "Disabled") && !strcmp(d->values[1].label, "Enabled"));
                 assert(d->values[2].value==NULL);
                 assert(d->category_key && !strcmp(d->category_key, "hacks"));
             } else if (!strcmp(d->key, "n64emu_cpu_overclock")) {
