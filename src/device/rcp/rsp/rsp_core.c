@@ -22,6 +22,16 @@
 #include "core/log.h"
 #include "rsp_ucode_capture.h"
 
+static void schedule_sp_dma(struct rsp_core* sp, int64_t start, unsigned overhang, uint32_t cycles)
+{
+    cp0_update_count(sp->mi->r4300);
+    struct cp0* cp0 = &sp->mi->r4300->cp0;
+    sp->dma_end_clock = start + rsp_count_ticks(cycles, overhang);
+    sp->dma_end_overhang = rsp_count_overhang(cycles, overhang);
+    add_interrupt_event_count(cp0, RSP_DMA_EVT, cp0->regs[CP0_COUNT_REG] +
+        (uint32_t)(sp->dma_end_clock - cp0->count_clock));
+}
+
 static void do_sp_dma(struct rsp_core* sp, const struct sp_dma* dma, int64_t start, unsigned overhang)
 {
     unsigned int l = dma->length;
@@ -38,9 +48,7 @@ static void do_sp_dma(struct rsp_core* sp, const struct sp_dma* dma, int64_t sta
 
     const int to_rdram = dma->dir == SP_DMA_READ;
     for (unsigned j = 0; j < count; ++j) {
-        if (to_rdram)
-            rsp_dma_write_memory(sp, dramaddr, length);
-        else
+        if (!to_rdram)
             rsp_dma_read_memory(sp, dramaddr, length);
 
         unsigned ram = dramaddr & 0xffffff, offset = memaddr & 0xfff;
@@ -62,6 +70,8 @@ static void do_sp_dma(struct rsp_core* sp, const struct sp_dma* dma, int64_t sta
                 spmem[((memaddr + i) ^ S8) & 0xfff] = address < ram_size ? dram[address] : 0;
             }
         }
+        if (to_rdram)
+            rsp_dma_write_memory(sp, dramaddr, length);
         memaddr += length;
         dramaddr += length + (j + 1 < count ? skip : 0);
     }
@@ -75,14 +85,7 @@ static void do_sp_dma(struct rsp_core* sp, const struct sp_dma* dma, int64_t sta
             (const unsigned char *)sp->mem, dma->memaddr, dma->dramaddr,
             dma->length, sp->regs2[SP_PC_REG]);
 
-    /* schedule end of dma event */
-    cp0_update_count(sp->mi->r4300);
-    struct cp0* cp0 = &sp->mi->r4300->cp0;
-    const uint32_t cycles = rsp_dma_transfer_cycles(length, count);
-    sp->dma_end_clock = start + rsp_count_ticks(cycles, overhang);
-    sp->dma_end_overhang = rsp_count_overhang(cycles, overhang);
-    add_interrupt_event_count(cp0, RSP_DMA_EVT, cp0->regs[CP0_COUNT_REG] +
-        (uint32_t)(sp->dma_end_clock - cp0->count_clock));
+    schedule_sp_dma(sp, start, overhang, rsp_dma_transfer_cycles(length, count));
 }
 
 static void fifo_push(struct rsp_core* sp, uint32_t dir)
@@ -136,6 +139,53 @@ static void fifo_pop(struct rsp_core* sp)
         sp->regs[SP_STATUS_REG] &= ~SP_STATUS_DMA_BUSY;
         sp->dma_end_overhang = 0;
     }
+}
+
+int rsp_sync_native_dma(void* opaque, unsigned cycles)
+{
+    struct rsp_core* sp = (struct rsp_core*)opaque;
+    struct cp0* cp0 = &sp->mi->r4300->cp0;
+    const int64_t now = sp->slice_start_clock + rsp_count_ticks(cycles, sp->slice_overhang);
+    const unsigned phase = rsp_count_overhang(cycles, sp->slice_overhang);
+    int imem_changed = 0;
+    /* The CPU owns the same event. A native slice may reach the deadline
+     * before the host returns to the CPU scheduler. */
+    while (sp->regs[SP_DMA_BUSY_REG] &&
+           (sp->dma_end_clock < now || (sp->dma_end_clock == now && sp->dma_end_overhang >= phase)) &&
+           get_event(&cp0->q, RSP_DMA_EVT)) {
+        if (sp->regs[SP_DMA_FULL_REG] && sp->fifo[1].dir == SP_DMA_WRITE && (sp->fifo[1].memaddr & 0x1000))
+            imem_changed = 1;
+        remove_event(&cp0->q, RSP_DMA_EVT);
+        fifo_pop(sp);
+    }
+    return imem_changed;
+}
+
+int rsp_queue_native_dma(void* opaque, unsigned reg, uint32_t value)
+{
+    struct rsp_core* sp = (struct rsp_core*)opaque;
+    if (sp->regs[SP_DMA_FULL_REG])
+        return 1;
+
+    const uint32_t direction = reg == SP_WR_LEN_REG ? SP_DMA_READ : SP_DMA_WRITE;
+    if (sp->regs[SP_DMA_BUSY_REG]) {
+        sp->regs[reg] = value;
+        fifo_push(sp, direction);
+        return 1;
+    }
+
+    sp->fifo[0] = (struct sp_dma){direction, value, sp->regs[SP_MEM_ADDR_REG], sp->regs[SP_DRAM_ADDR_REG]};
+    return 0;
+}
+
+void rsp_track_native_dma(void* opaque, unsigned first_cycle, unsigned last_cycle)
+{
+    struct rsp_core* sp = (struct rsp_core*)opaque;
+    sp->regs[SP_DMA_BUSY_REG] = 1;
+    sp->regs[SP_STATUS_REG] |= SP_STATUS_DMA_BUSY;
+    const int64_t start = sp->slice_start_clock + rsp_count_ticks(first_cycle, sp->slice_overhang);
+    const unsigned phase = rsp_count_overhang(first_cycle, sp->slice_overhang);
+    schedule_sp_dma(sp, start, phase, last_cycle - first_cycle);
 }
 
 static void update_sp_status(struct rsp_core* sp, uint32_t w)
@@ -278,6 +328,10 @@ void write_rsp_regs(void* opaque, uint32_t address, uint32_t value, uint32_t mas
     case SP_DMA_FULL_REG:
     case SP_DMA_BUSY_REG:
         return;
+    case SP_RD_LEN_REG:
+    case SP_WR_LEN_REG:
+        if (sp->regs[SP_DMA_FULL_REG]) return;
+        break;
     }
 
     masked_write(&sp->regs[reg], value, mask);

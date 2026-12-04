@@ -1839,7 +1839,7 @@ uint64_t r4300_jit_direct_links(struct r4300_core* r)
 }
 #endif
 
-void run_r4300(struct r4300_core* r4300)
+void run_r4300(struct r4300_core* r4300, const struct pi_controller* pi)
 {
 #ifdef OSAL_SSE
     // Save FTZ/DAZ mode.
@@ -1870,6 +1870,23 @@ void run_r4300(struct r4300_core* r4300)
 #endif
         r4300->startup &= ~R4300_STARTUP_INIT;
     }
+
+#ifndef N64EMU_USF
+    const struct vi_controller *vi = r4300->vi;
+    if (!r4300->cache_timing && r4300->fast_memory_timing != R4300_RAM_DEFAULT && vi && vi->dp) {
+        const unsigned status = vi->regs[VI_STATUS_REG];
+        const bool interlaced_scanout = (status & 0x40u) && (status & 3u) >= 2 && vi->regs[VI_H_START_REG];
+        const unsigned profile = r4300_off_ram_profile(r4300->cp0.count_clock,
+            vi->dp->timing.deadline, pi->short_dma_clock, vi->field_ticks, interlaced_scanout);
+        if (r4300->fast_memory_timing != profile) {
+            r4300->fast_memory_timing = profile;
+            /* Native blocks and their event bounds embed the RAM allowance. */
+            r4300_jit_invalidate(r4300, 0, 0);
+        }
+    }
+#else
+    (void)pi;
+#endif
 
 #ifdef HAVE_N64EMUJIT
     r4300->execute_one=r4300_jit_execute_one;

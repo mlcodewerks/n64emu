@@ -43,6 +43,10 @@ struct ai_controller
     int64_t dma_start_clock;
     int64_t idle_clock;
     uint32_t idle_phase;
+#ifndef N64EMU_USF
+    uint32_t samples[1024];
+    unsigned sample_count;
+#endif
 
     struct mi_controller* mi;
     struct ri_controller* ri;
@@ -70,8 +74,10 @@ void read_ai_regs(void* opaque, uint32_t address, uint32_t* value);
 void write_ai_regs(void* opaque, uint32_t address, uint32_t value, uint32_t mask);
 
 void ai_end_of_dma_event(void* opaque);
+void ai_fetch_event(void* opaque);
 void ai_flush_samples(struct ai_controller* ai);
 void ai_rebase_timing(struct ai_controller* ai);
+void ai_restore_fetch(struct ai_controller* ai);
 
 struct r4300_core;
 
@@ -158,14 +164,20 @@ enum
 struct pi_dma_handler
 {
     unsigned int (*dma_read)(void* opaque, const uint8_t* dram, uint32_t dram_addr, uint32_t cart_addr, uint32_t length);
-    unsigned int (*dma_write)(void* opaque, uint8_t* dram, uint32_t dram_addr, uint32_t cart_addr, uint32_t length);
+    unsigned int (*dma_write)(void* opaque, uint8_t* dram, uint32_t dram_addr, uint32_t cart_addr,
+                              uint32_t length, uint32_t source_offset);
 };
 
 typedef void (*pi_dma_handler_getter)(struct cart* cart, struct dd_controller* dd, uint32_t address, void** opaque, const struct pi_dma_handler** handler);
 
+enum pi_dma_dir { PI_NO_DMA, PI_DMA_TO_CART, PI_DMA_TO_RDRAM };
+
 struct pi_controller
 {
     uint32_t regs[PI_REGS_COUNT];
+    int64_t short_dma_clock;
+    uint8_t pending_dma;
+    uint8_t write_length_lane;
 
     pi_dma_handler_getter get_pi_dma_handler;
 
@@ -279,12 +291,14 @@ struct si_controller
 {
     uint32_t regs[SI_REGS_COUNT];
     unsigned char dma_dir;
+    uint32_t dma_dram_addr;
 
     unsigned int dma_duration;
 
     struct mi_controller* mi;
     struct pif* pif;
     struct ri_controller* ri;
+    struct rdp_core* dp;
 };
 
 static osal_inline uint32_t si_reg(uint32_t address)
@@ -297,7 +311,8 @@ void init_si(struct si_controller* si,
              unsigned int dma_duration,
              struct mi_controller* mi,
              struct pif* pif,
-             struct ri_controller* ri);
+             struct ri_controller* ri,
+             struct rdp_core* dp);
 
 void poweron_si(struct si_controller* si);
 

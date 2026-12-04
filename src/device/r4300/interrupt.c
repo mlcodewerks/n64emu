@@ -287,8 +287,8 @@ int save_eventqueue_infos(const struct cp0* cp0, char *buf)
 
     for (e = cp0->q.first; e != NULL; e = e->next)
     {
-        /* Reconstructed from the CPU's exact-clock deadlines on load. */
-        if (e->data.type == CPU_WRITE_EVT) continue;
+        /* The CPU and AI reconstruct these events from their clocks on load. */
+        if (e->data.type == CPU_WRITE_EVT || e->data.type == AI_FETCH_EVT) continue;
         memcpy(buf + len    , &e->data.type , 4);
         memcpy(buf + len + 4, &e->data.count, 4);
         len += 8;
@@ -437,6 +437,14 @@ void nmi_int_handler(void* opaque)
 
     // clear the audio status register so that subsequent write_ai() calls will work properly
     dev->ai.regs[AI_STATUS_REG] = 0;
+#ifndef N64EMU_USF
+    dev->ai.sample_count = 0;
+#endif
+    /* The reset cleared the events that retire these descriptors. */
+    dev->sp.regs[SP_STATUS_REG] &= ~(SP_STATUS_DMA_BUSY | SP_STATUS_DMA_FULL);
+    dev->sp.regs[SP_DMA_BUSY_REG] = dev->sp.regs[SP_DMA_FULL_REG] = 0;
+    dev->si.regs[SI_STATUS_REG] &= ~(SI_STATUS_DMA_BUSY | SI_STATUS_IO_BUSY);
+    dev->si.dma_dir = SI_NO_DMA;
     // set ErrorEPC with the last instruction address
     cp0_regs[CP0_ERROREPC_REG] = *r4300_pc(r4300);
     r4300->cp0.regs_hi[CP0_ERROREPC_REG] = (int32_t)*r4300_pc(r4300) < 0 ? UINT32_MAX : 0;
@@ -564,6 +572,11 @@ void gen_interrupt(struct r4300_core* r4300)
         case RSP_DMA_EVT:
             remove_interrupt_event(&r4300->cp0);
             call_interrupt_handler(&r4300->cp0, 11);
+            break;
+
+        case AI_FETCH_EVT:
+            remove_interrupt_event(&r4300->cp0);
+            call_interrupt_handler(&r4300->cp0, 12);
             break;
 
         case CPU_WRITE_EVT:

@@ -1,6 +1,8 @@
 #include "support.h"
 #include "device/disk.h"
 #include "device/dd_controller.h"
+#include "device/device.h"
+#include "osal/preproc.h"
 int main(void)
 {
     unit_headless();struct dd_sys_data sys={0};struct test_storage s={(uint8_t*)&sys,sizeof(sys),0,0,0};
@@ -24,5 +26,17 @@ int main(void)
     for(unsigned i=0;i<sizeof(dd.ds_buf);++i)assert(!dd.ds_buf[i]);
     for(unsigned i=0;i<sizeof(dd.ms_ram);++i)assert(!dd.ms_ram[i]);
     for(unsigned i=0;i<2;++i){uint32_t v;read_dd_rom(&dd,0x06000000+i*4,&v);assert(v==rom[i]);}
+    uint32_t buffer[4] = {0};
+    dd_dom_dma_write(&dd, (uint8_t*)buffer, 0, MM_DD_ROM + 4, 12, 0);
+    assert(buffer[0] == rom[1] && buffer[1] == 0 && buffer[2] == 0);
+    buffer[0] = 0x01020304;
+    const uint32_t address = MM_DD_REGS - 2;
+    dd_dom_dma_read(&dd, (const uint8_t*)buffer, 0, address, 8);
+    assert(dd.ds_buf[(sizeof(dd.ds_buf) - 2) ^ S8] == 1);
+    assert(dd.ds_buf[(sizeof(dd.ds_buf) - 1) ^ S8] == 2 && dd.ms_ram[0] == 0);
+    dd_dom_dma_write(&dd, (uint8_t*)buffer, 0, MM_DD_DS_BUFFER, 8, sizeof(dd.ds_buf) - 2);
+    assert(buffer[0] == 0x01020000 && buffer[1] == 0);
+    dd_dom_dma_write(NULL, (uint8_t*)buffer, 0, MM_DD_ROM, 8, 0);
+    assert(buffer[0] == 0 && buffer[1] == 0);
     printf("64DD disks: %u logical/physical round trips and seven geometry size totals passed.\n",cases);return 0;
 }

@@ -295,6 +295,7 @@ int main() {
             FilePicker picker;
             dsp_chain_window dsp_window;
             bool running = true, settings = false, logs = false, fast_forward = false;
+            float peak_frontend_frame_ms = 0;
             bool cheats_open = false;
             char cheat_label[128] = {}, cheat_code[16384] = {};
             std::string cheat_error;
@@ -476,6 +477,8 @@ int main() {
                                                LONG(input_view.x + input_view.width),
                                                LONG(input_view.y + input_view.height)});
                 const auto &io = ImGui::GetIO();
+                if (io.Framerate > 0)
+                    peak_frontend_frame_ms = std::max(peak_frontend_frame_ms, 1000.f / io.Framerate);
                 controls.poll(io.WantCaptureKeyboard, io.WantCaptureMouse);
                 try {
                     core.run();
@@ -711,7 +714,7 @@ int main() {
                     controls.cancel_capture();
                 dsp_window.draw_picker(settings && audio_tab);
                 draw_shader_chain_dialogs(settings && video_tab);
-                draw_log_window(logs);
+                draw_log_window(logs, core, peak_frontend_frame_ms);
                 ImGui::Render();
                 if (ImGui::GetIO().WantSaveIniSettings)
                     save_layout();

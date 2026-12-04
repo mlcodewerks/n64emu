@@ -129,6 +129,24 @@ static unsigned int get_dma_duration(const struct ai_controller* ai, unsigned in
                           / bytes_per_sample);
 }
 
+static void ai_schedule_fetch(struct ai_controller* ai)
+{
+#ifndef N64EMU_USF
+    if (!ai_dma_enabled(ai) || ai->last_read <= 4)
+        return;
+    const struct ai_dma* dma = &ai->fifo[0];
+    const uint32_t total = dma->length / 4;
+    const uint32_t next = (dma->length - ai->last_read) / 4 + 1;
+    const int64_t elapsed = ((uint64_t)next * dma->duration + total - 1) / total;
+    const int64_t fetch = ai->dma_start_clock + elapsed;
+    struct cp0* cp0 = &ai->mi->r4300->cp0;
+    add_interrupt_event_count(cp0, AI_FETCH_EVT, cp0->regs[CP0_COUNT_REG] +
+        (uint32_t)(ai_count_deadline(ai, fetch) - cp0->count_clock));
+#else
+    (void)ai;
+#endif
+}
+
 static void ai_schedule_dma_end(struct ai_controller* ai)
 {
     if (!ai_dma_enabled(ai)) return;
@@ -136,6 +154,7 @@ static void ai_schedule_dma_end(struct ai_controller* ai)
     int64_t end = ai->dma_start_clock + ai->fifo[0].duration;
     add_interrupt_event_count(cp0, AI_INT, cp0->regs[CP0_COUNT_REG] +
         (uint32_t)(ai_count_deadline(ai, end) - cp0->count_clock));
+    ai_schedule_fetch(ai);
 }
 
 static void do_dma(struct ai_controller* ai, struct ai_dma* dma, int64_t start)
@@ -262,9 +281,24 @@ void poweron_ai(struct ai_controller* ai)
     memset(ai->fifo, 0, AI_DMA_FIFO_SIZE*sizeof(struct ai_dma));
     ai->samples_format_changed = 1;
     ai->last_read = 0;
+#ifndef N64EMU_USF
+    ai->sample_count = 0;
+#endif
     ai->delayed_carry = 0;
     ai->dma_start_clock = ai->idle_clock = ai_clock(ai);
     ai->idle_phase = 0;
+}
+
+static void ai_drain_samples(struct ai_controller* ai)
+{
+#ifndef N64EMU_USF
+    if (ai->sample_count) {
+        ai->iaout->push_samples(ai->aout, ai->samples, ai->sample_count * sizeof(ai->samples[0]));
+        ai->sample_count = 0;
+    }
+#else
+    (void)ai;
+#endif
 }
 
 static void ai_push_span(struct ai_controller* ai, unsigned int diff,
@@ -282,8 +316,25 @@ static void ai_push_span(struct ai_controller* ai, unsigned int diff,
     if (length < 4)
         return;
 
-    ai->iaout->push_samples(ai->aout,
-        (unsigned char*)ai->ri->rdram->dram + start + diff, length);
+    const unsigned char* source = (const unsigned char*)ai->ri->rdram->dram + start + diff;
+#ifndef N64EMU_USF
+    const unsigned capacity = sizeof(ai->samples) / sizeof(ai->samples[0]);
+    while (length >= sizeof(ai->samples[0])) {
+        const unsigned free_samples = capacity - ai->sample_count;
+        unsigned count = length / sizeof(ai->samples[0]);
+        if (count > free_samples)
+            count = free_samples;
+        const unsigned bytes = count * sizeof(ai->samples[0]);
+        memcpy(ai->samples + ai->sample_count, source, bytes);
+        source += bytes;
+        length -= bytes;
+        ai->sample_count += count;
+        if (ai->sample_count == capacity)
+            ai_drain_samples(ai);
+    }
+#else
+    ai->iaout->push_samples(ai->aout, source, length);
+#endif
 }
 
 static unsigned int ai_hand_over_played(struct ai_controller* ai, uint32_t remaining)
@@ -308,6 +359,31 @@ void ai_flush_samples(struct ai_controller* ai)
         ai_hand_over_played(ai, get_remaining_dma_length(ai));
     else
         ai_emit_idle(ai, ai_clock(ai));
+    ai_drain_samples(ai);
+}
+
+void ai_fetch_event(void* opaque)
+{
+#ifndef N64EMU_USF
+    struct ai_controller* ai = (struct ai_controller*)opaque;
+    if ((ai->regs[AI_STATUS_REG] & AI_STATUS_BUSY) && ai_dma_enabled(ai)) {
+        ai_hand_over_played(ai, get_remaining_dma_length(ai));
+        ai_schedule_fetch(ai);
+    }
+#else
+    (void)opaque;
+#endif
+}
+
+void ai_restore_fetch(struct ai_controller* ai)
+{
+#ifndef N64EMU_USF
+    ai->sample_count = 0;
+    if (ai->regs[AI_STATUS_REG] & AI_STATUS_BUSY)
+        ai_schedule_fetch(ai);
+#else
+    (void)ai;
+#endif
 }
 
 void ai_rebase_timing(struct ai_controller* ai)
@@ -353,6 +429,7 @@ static void ai_write_control(struct ai_controller* ai, uint32_t value)
         ai->idle_phase = partial > 0 && ai->regs[AI_DACRATE_REG] ?
             (uint64_t)partial % (ai->regs[AI_DACRATE_REG] + 1u) : 0;
         remove_event(&ai->mi->r4300->cp0.q, AI_INT);
+        remove_event(&ai->mi->r4300->cp0.q, AI_FETCH_EVT);
     } else {
         uint32_t partial = ai->regs[AI_DACRATE_REG] ? ai->idle_phase : ai->idle_phase / 44100;
         ai->dma_start_clock = now - get_dma_duration(ai, played) - partial;
@@ -377,6 +454,7 @@ void read_ai_regs(void* opaque, uint32_t address, uint32_t* value)
         /* The write-only slots mirror the active descriptor's length. */
         *value = get_remaining_dma_length(ai);
         ai_hand_over_played(ai, *value);
+        ai_drain_samples(ai);
     }
 }
 
@@ -424,6 +502,7 @@ void write_ai_regs(void* opaque, uint32_t address, uint32_t value, uint32_t mask
                 ai->dma_start_clock = ai_clock(ai) - get_dma_duration(ai, played);
                 dma->duration = get_dma_duration(ai, dma->length);
                 remove_event(&ai->mi->r4300->cp0.q, AI_INT);
+                remove_event(&ai->mi->r4300->cp0.q, AI_FETCH_EVT);
                 ai_schedule_dma_end(ai);
                 ai_set_format(ai);
             }
@@ -439,6 +518,9 @@ void write_ai_regs(void* opaque, uint32_t address, uint32_t value, uint32_t mask
 void ai_end_of_dma_event(void* opaque)
 {
     struct ai_controller* ai = (struct ai_controller*)opaque;
+#ifndef N64EMU_USF
+    remove_event(&ai->mi->r4300->cp0.q, AI_FETCH_EVT);
+#endif
 
     if (ai->last_read != 0)
     {
@@ -447,6 +529,7 @@ void ai_end_of_dma_event(void* opaque)
         ai->last_read = 0;
     }
 
+    ai_drain_samples(ai);
     fifo_pop(ai);
 #ifdef N64EMU_USF
     raise_rcp_interrupt(ai->mi, MI_INTR_AI);
@@ -599,10 +682,31 @@ int validate_pi_request(struct pi_controller* pi)
     return 1;
 }
 
+#ifndef N64EMU_USF
+static uint64_t pi_dma_dram_clocks(uint32_t dram_addr, uint64_t bytes)
+{
+    /* The first buffer starts at the destination's 8-byte lane. A 2 KiB
+     * RDRAM row boundary also ends a buffer, independently of the PI page. */
+    uint64_t first_row = 2048 - (dram_addr & 2047);
+    if (first_row > bytes)
+        first_row = bytes;
+    uint64_t remaining = bytes - first_row;
+    uint64_t buffers = (first_row + (dram_addr & 7) + 127) / 128 +
+                       (remaining + 127) / 128;
+    uint64_t row_changes = (remaining + 2047) / 2048;
+
+    /* PI clocks for setup, the tail write, buffer handoffs, and row changes.
+     * Calibrated against the published N64 PI DMA timing vectors. */
+    return 24 + (bytes + 15) / 16 + (buffers - 1) * 21 + row_changes * 11;
+}
+#endif
+
 static unsigned int pi_dma_duration(const struct pi_controller* pi, uint32_t address,
-                                    uint32_t length, int cart_to_dram)
+                                    uint32_t dram_addr, uint32_t length, int cart_to_dram)
 {
 #ifdef N64EMU_USF
+    (void)pi;
+    (void)dram_addr;
     /* Trimmed USFs retain the paths visited with the ripper's PI scheduler. */
     if (!n64emu_usf_compare_enabled() || !n64emu_usf_fifo_enabled())
         return 0;
@@ -616,88 +720,47 @@ static unsigned int pi_dma_duration(const struct pi_controller* pi, uint32_t add
     uint64_t page_size = UINT64_C(1) << ((pi->regs[base+2] & 15) + 2);
     uint64_t first = address & ~UINT32_C(1), bytes = (length + 1u) & ~1u;
     uint64_t last = first + bytes - 2, pages = last/page_size - first/page_size + 1;
-    uint64_t buffers = 0, partial = 0;
-    if (pages == 1) {
-        if (bytes == 128) buffers = 1;
-        else partial = bytes;
-    } else {
-        if (!(first & (page_size-1))) ++buffers;
-        else partial += page_size - (first & (page_size-1));
-        if (!((last+2) & (page_size-1))) ++buffers;
-        else partial += (last & (page_size-1)) + 2;
-        if (pages > 2) buffers += (pages-2)*page_size/128;
-    }
     uint64_t clocks = (15 + (pi->regs[base] & 255))*pages +
-        ((pi->regs[base+1] & 255) + (pi->regs[base+3] & 3) + 2)*bytes/2 +
-        buffers*28 + partial;
+        ((pi->regs[base+1] & 255) + (pi->regs[base+3] & 3) + 2)*bytes/2;
+
+    clocks += pi_dma_dram_clocks(dram_addr, bytes);
     return (unsigned int)((clocks*3 + 3)/4);
 #endif
 }
 
-static void dma_pi_read(struct pi_controller* pi)
+static void dma_pi_read(struct pi_controller* pi, void* opaque, const struct pi_dma_handler* handler,
+                        uint32_t dram_addr, uint32_t cart_addr, uint32_t length)
 {
-    if (!validate_pi_request(pi))
-        return;
-
-    uint32_t cart_addr = pi->regs[PI_CART_ADDR_REG] & ~UINT32_C(1);
-    uint32_t dram_addr = pi->regs[PI_DRAM_ADDR_REG] & 0xfffffe;
-    uint32_t length = (pi->regs[PI_RD_LEN_REG] & UINT32_C(0x00ffffff)) + 1;
     const uint8_t* dram = (uint8_t*)pi->ri->rdram->dram;
-
-    const struct pi_dma_handler* handler = NULL;
-    void* opaque = NULL;
-
-    pi->get_pi_dma_handler(pi->cart, pi->dd, cart_addr, &opaque, &handler);
-
-    if (handler == NULL) {
-        core_log(CORE_LOG_WARNING, "Unknown PI DMA read: 0x%" PRIX32 " -> 0x%" PRIX32 " (0x%" PRIX32 ")", dram_addr, cart_addr, length);
-        return;
-    }
-
-    pre_framebuffer_read(&pi->dp->fb, dram_addr);
-
     length = (length + 1) & ~1u;
-    unsigned int cycles = pi_dma_duration(pi, cart_addr, length, 0);
     uint32_t available = dram_addr < pi->ri->rdram->dram_size
         ? (uint32_t)pi->ri->rdram->dram_size - dram_addr : 0;
     if (available > length) available = length;
-    if (available) handler->dma_read(opaque, dram, dram_addr, cart_addr, available);
-
-    pi->regs[PI_STATUS_REG] |= PI_STATUS_DMA_BUSY;
-    pi->regs[PI_DRAM_ADDR_REG] = (dram_addr + length + 7) & 0xfffff8;
-    pi->regs[PI_CART_ADDR_REG] = cart_addr + length;
-    cp0_update_count(pi->mi->r4300);
-    add_interrupt_event(&pi->mi->r4300->cp0, PI_INT, cycles);
-}
-
-static void dma_pi_write(struct pi_controller* pi)
-{
-    if (!validate_pi_request(pi))
-        return;
-
-    uint32_t cart_addr = pi->regs[PI_CART_ADDR_REG] & ~UINT32_C(1);
-    uint32_t dram_addr = pi->regs[PI_DRAM_ADDR_REG] & 0xfffffe;
-    uint32_t length = (pi->regs[PI_WR_LEN_REG] & UINT32_C(0x00ffffff)) + 1;
-    uint32_t bus_length = (length + 1) & ~1u;
-    unsigned int cycles = pi_dma_duration(pi, cart_addr, length, 1);
-    uint8_t* dram = (uint8_t*)pi->ri->rdram->dram;
-
-    const struct pi_dma_handler* handler = NULL;
-    void* opaque = NULL;
-
-    pi->get_pi_dma_handler(pi->cart, pi->dd, cart_addr, &opaque, &handler);
-
-    if (handler == NULL) {
-        core_log(CORE_LOG_WARNING, "Unknown PI DMA write: 0x%" PRIX32 " -> 0x%" PRIX32 " (0x%" PRIX32 ")", cart_addr, dram_addr, length);
-        return;
+    if (available) {
+        pre_framebuffer_read_range(&pi->dp->fb, dram_addr, available);
+        handler->dma_read(opaque, dram, dram_addr, cart_addr, available);
     }
 
+    pi->regs[PI_DRAM_ADDR_REG] = (dram_addr + length + 7) & 0xfffff8;
+    pi->regs[PI_CART_ADDR_REG] = cart_addr + length;
+}
+
+static void dma_pi_write(struct pi_controller* pi, void* opaque, const struct pi_dma_handler* handler,
+                         uint32_t dram_addr, uint32_t cart_addr, uint32_t length)
+{
+    uint32_t bus_length = (length + 1) & ~1u;
+    uint8_t* dram = (uint8_t*)pi->ri->rdram->dram;
     unsigned misalign = dram_addr & 7;
     unsigned first_span = 2048 - (dram_addr & 2047);
-    if (first_span > 128 - misalign) first_span = 128 - misalign;
-    unsigned round_threshold = first_span < 8 ? first_span : first_span - 2;
-    if (length >= round_threshold) length = (length + 1) & ~1u;
-    if (length < first_span) length = length > misalign ? length - misalign : 0;
+    const int row_first = first_span < 128 - misalign;
+    if (!row_first) first_span = 128 - misalign;
+    pi->write_length_lane = length <= 8 && (!row_first || length <= first_span) ? misalign : 0;
+    /* A partial first row keeps its byte count. A full first buffer consumes
+     * the last halfword, including its padded byte. */
+    if (length >= (row_first ? first_span + 1 : first_span - 1))
+        length = bus_length;
+    if (length < first_span || (row_first && length == first_span))
+        length = length > misalign ? length - misalign : 0;
     unsigned second_hole = first_span + 128 - misalign;
     int short_first = first_span < 8;
     if (short_first && length > second_hole) length += misalign;
@@ -706,7 +769,7 @@ static void dma_pi_write(struct pi_controller* pi)
     if (available > length) available = length;
     if (available) {
         invalidate_r4300_cached_code(pi->mi->r4300, dram_addr, available);
-        if (!misalign) handler->dma_write(opaque, dram, dram_addr, cart_addr, available);
+        if (!misalign) handler->dma_write(opaque, dram, dram_addr, cart_addr, available, 0);
         else {
             /* PI's first 128-byte buffer loses the initial destination lanes.
              * At a short RDRAM-page boundary, the following buffer inherits
@@ -721,7 +784,10 @@ static void dma_pi_write(struct pi_controller* pi)
                 unsigned source = short_first && i >= second_hole ? i - misalign : i;
                 unsigned block = source & ~127u;
                 if (buffered != block) {
-                    handler->dma_write(opaque, buffer, 0, cart_addr + block, sizeof(buffer));
+                    const uint32_t remaining = bus_length - block;
+                    const uint32_t chunk = remaining < sizeof(buffer) ? remaining : sizeof(buffer);
+                    memset(buffer, 0, sizeof(buffer));
+                    handler->dma_write(opaque, buffer, 0, cart_addr, chunk, block);
                     buffered = block;
                 }
                 dram[(dram_addr + i) ^ S8] = buffer[(source & 127) ^ S8];
@@ -733,13 +799,39 @@ static void dma_pi_write(struct pi_controller* pi)
         post_framebuffer_write(&pi->dp->fb, dram_addr, available);
     }
 
-    /* Mark DMA as busy */
-    pi->regs[PI_STATUS_REG] |= PI_STATUS_DMA_BUSY;
     pi->regs[PI_DRAM_ADDR_REG] = (dram_addr + length + 7) & 0xfffff8;
     pi->regs[PI_CART_ADDR_REG] = cart_addr + bus_length;
+}
 
-   
+static void start_pi_dma(struct pi_controller* pi, enum pi_dma_dir direction)
+{
+    const uint32_t cart_addr = pi->regs[PI_CART_ADDR_REG] & ~UINT32_C(1);
+    const uint32_t dram_addr = pi->regs[PI_DRAM_ADDR_REG] & 0xfffffe;
+    const int to_rdram = direction == PI_DMA_TO_RDRAM;
+    const uint32_t length = (pi->regs[to_rdram ? PI_WR_LEN_REG : PI_RD_LEN_REG] & 0xffffff) + 1;
+    const struct pi_dma_handler* handler = NULL;
+    void* opaque = NULL;
+    pi->get_pi_dma_handler(pi->cart, pi->dd, cart_addr, &opaque, &handler);
+    if (!handler) {
+        core_log(CORE_LOG_WARNING, "Unknown PI DMA endpoint: 0x%" PRIX32, cart_addr);
+        return;
+    }
+    const unsigned cycles = pi_dma_duration(pi, cart_addr, dram_addr, length, to_rdram);
+    pi->pending_dma = direction;
+    pi->regs[PI_STATUS_REG] |= PI_STATUS_DMA_BUSY;
     cp0_update_count(pi->mi->r4300);
+    pi->short_dma_clock = 0;
+#ifdef N64EMU_USF
+    /* Rips can consume a submitted buffer before their synthetic PI IRQ. */
+    if (to_rdram) dma_pi_write(pi, opaque, handler, dram_addr, cart_addr, length);
+    else dma_pi_read(pi, opaque, handler, dram_addr, cart_addr, length);
+    pi->pending_dma = PI_NO_DMA;
+#else
+    if (to_rdram && length <= 256 && dram_addr < pi->ri->rdram->dram_size &&
+        length > (dram_addr & 7) &&
+        cart_addr >= MM_CART_ROM && cart_addr - MM_CART_ROM < CART_ROM_MAX_SIZE)
+        pi->short_dma_clock = pi->mi->r4300->cp0.count_clock;
+#endif
     add_interrupt_event(&pi->mi->r4300->cp0, PI_INT, cycles);
 }
 
@@ -763,6 +855,9 @@ void init_pi(struct pi_controller* pi,
 void poweron_pi(struct pi_controller* pi)
 {
     memset(pi->regs, 0, PI_REGS_COUNT*sizeof(uint32_t));
+    pi->short_dma_clock = 0;
+    pi->pending_dma = PI_NO_DMA;
+    pi->write_length_lane = 0;
 }
 
 void read_pi_regs(void* opaque, uint32_t address, uint32_t* value)
@@ -772,7 +867,9 @@ void read_pi_regs(void* opaque, uint32_t address, uint32_t* value)
 
     *value = reg < PI_REGS_COUNT ? pi->regs[reg] : 0;
 
-    if (reg == PI_WR_LEN_REG || reg == PI_RD_LEN_REG)
+    if (reg == PI_WR_LEN_REG)
+        *value = 0x7f - pi->write_length_lane;
+    else if (reg == PI_RD_LEN_REG)
         *value = 0x7F;
     else if (reg == PI_CART_ADDR_REG)
         *value &= 0xFFFFFFFE;
@@ -799,12 +896,12 @@ void write_pi_regs(void* opaque, uint32_t address, uint32_t value, uint32_t mask
 
     case PI_RD_LEN_REG:
         masked_write(&pi->regs[PI_RD_LEN_REG], value, mask);
-        dma_pi_read(pi);
+        start_pi_dma(pi, PI_DMA_TO_CART);
         return;
 
     case PI_WR_LEN_REG:
         masked_write(&pi->regs[PI_WR_LEN_REG], value, mask);
-        dma_pi_write(pi);
+        start_pi_dma(pi, PI_DMA_TO_RDRAM);
         return;
 
     case PI_STATUS_REG:
@@ -815,13 +912,15 @@ void write_pi_regs(void* opaque, uint32_t address, uint32_t value, uint32_t mask
         }
         if (value & mask & PI_STATUS_RESET) {
             struct cp0* cp0 = &pi->mi->r4300->cp0;
-            if (pi->regs[PI_STATUS_REG] & PI_STATUS_DMA_BUSY) {
+            pi->short_dma_clock = 0;
+            pi->pending_dma = PI_NO_DMA;
+            if (pi->regs[PI_STATUS_REG] & (PI_STATUS_DMA_BUSY | PI_STATUS_IO_BUSY)) {
                 cp0_update_count(pi->mi->r4300);
                 if (cp0->q.first && cp0->q.first->data.type == PI_INT)
                     remove_interrupt_event(cp0);
                 else remove_event(&cp0->q, PI_INT);
             }
-            pi->regs[PI_STATUS_REG] &= ~(PI_STATUS_DMA_BUSY | PI_STATUS_ERROR);
+            pi->regs[PI_STATUS_REG] &= ~(PI_STATUS_DMA_BUSY | PI_STATUS_IO_BUSY | PI_STATUS_ERROR);
         }
         return;
 
@@ -856,15 +955,25 @@ void pi_end_of_dma_event(void* opaque)
         pi->regs[PI_STATUS_REG] &= ~PI_STATUS_IO_BUSY;
         return; /* CPU bus writes do not generate a DMA interrupt. */
     }
+    /* Native states from before deferred DMA already contain the payload and
+     * advanced addresses. Their pending interrupt only needs to clear BUSY. */
+    uint32_t cart_addr = pi->regs[PI_CART_ADDR_REG] & ~UINT32_C(1);
+    if (pi->pending_dma != PI_NO_DMA) {
+        const struct pi_dma_handler* handler = NULL;
+        void* endpoint = NULL;
+        const uint32_t dram_addr = pi->regs[PI_DRAM_ADDR_REG] & 0xfffffe;
+        pi->get_pi_dma_handler(pi->cart, pi->dd, cart_addr, &endpoint, &handler);
+        if (handler && pi->pending_dma == PI_DMA_TO_RDRAM)
+            dma_pi_write(pi, endpoint, handler, dram_addr, cart_addr, (pi->regs[PI_WR_LEN_REG] & 0xffffff) + 1);
+        else if (handler)
+            dma_pi_read(pi, endpoint, handler, dram_addr, cart_addr, (pi->regs[PI_RD_LEN_REG] & 0xffffff) + 1);
+    }
+    pi->pending_dma = PI_NO_DMA;
     pi->regs[PI_STATUS_REG] &= ~(PI_STATUS_DMA_BUSY | PI_STATUS_IO_BUSY);
     pi->regs[PI_STATUS_REG] |= PI_STATUS_INTERRUPT;
 
-    if (pi->dd != NULL) {
-        if (((pi->regs[PI_CART_ADDR_REG] >= MM_DD_C2S_BUFFER) && (pi->regs[PI_CART_ADDR_REG] < MM_DD_DS_BUFFER)) ||
-            ((pi->regs[PI_CART_ADDR_REG] >= MM_DD_DS_BUFFER) && (pi->regs[PI_CART_ADDR_REG] < MM_DD_REGS))) {
-            dd_update_bm(pi->dd);
-        }
-    }
+    if (pi->dd && cart_addr >= MM_DD_C2S_BUFFER && cart_addr < MM_DD_REGS)
+        dd_update_bm(pi->dd);
 
     raise_rcp_interrupt(pi->mi, MI_INTR_PI);
 }
@@ -923,21 +1032,32 @@ static int validate_dma(struct si_controller* si, uint32_t reg)
 
 static void copy_pif_rdram(struct si_controller* si)
 {
-    size_t i;
-    uint32_t dram_addr = si->regs[SI_DRAM_ADDR_REG] & UINT32_C(0xfffff8);
-
     uint32_t* pif_ram = (uint32_t*)si->pif->ram;
     struct rdram* ram = si->ri->rdram;
+    const int to_rdram = si->dma_dir == SI_DMA_READ;
+    uint32_t address = si->dma_dram_addr;
+    for (uint32_t offset = 0; offset < PIF_RAM_SIZE; address = 0) {
+        uint32_t span = PIF_RAM_SIZE - offset;
+        if (span > 0x1000000 - address)
+            span = 0x1000000 - address;
+        uint32_t valid = address < ram->dram_size ? (uint32_t)ram->dram_size - address : 0;
+        if (valid > span)
+            valid = span;
 
-    if (si->dma_dir == SI_DMA_READ)
-        invalidate_r4300_cached_code(si->mi->r4300, dram_addr, PIF_RAM_SIZE);
-
-    for (i = 0; i < PIF_RAM_SIZE / 4; ++i) {
-        uint32_t address = (dram_addr + (uint32_t)i*4) & 0xffffff;
-        if (si->dma_dir == SI_DMA_WRITE)
-            pif_ram[i] = address < ram->dram_size ? fromhl(ram->dram[address/4]) : 0;
-        else if (address < ram->dram_size)
-            ram->dram[address/4] = tohl(pif_ram[i]);
+        if (to_rdram) {
+            if (valid) {
+                invalidate_r4300_cached_code(si->mi->r4300, address, valid);
+                for (uint32_t i = 0; i < valid; i += 4)
+                    ram->dram[(address + i) / 4] = tohl(pif_ram[(offset + i) / 4]);
+                post_framebuffer_write(&si->dp->fb, address, valid);
+            }
+        } else {
+            if (valid)
+                pre_framebuffer_read_range(&si->dp->fb, address, valid);
+            for (uint32_t i = 0; i < span; i += 4)
+                pif_ram[(offset + i) / 4] = i < valid ? fromhl(ram->dram[(address + i) / 4]) : 0;
+        }
+        offset += span;
     }
 }
 
@@ -974,6 +1094,7 @@ static void dma_si_write(struct si_controller* si)
         return;
 
     si->dma_dir = SI_DMA_WRITE;
+    si->dma_dram_addr = si->regs[SI_DRAM_ADDR_REG] & 0xfffff8;
 
     cp0_update_count(si->mi->r4300);
     si->regs[SI_STATUS_REG] |= SI_STATUS_DMA_BUSY;
@@ -986,6 +1107,7 @@ static void dma_si_read(struct si_controller* si)
         return;
 
     si->dma_dir = SI_DMA_READ;
+    si->dma_dram_addr = si->regs[SI_DRAM_ADDR_REG] & 0xfffff8;
 
     cp0_update_count(si->mi->r4300);
     si->regs[SI_STATUS_REG] |= SI_STATUS_DMA_BUSY;
@@ -996,18 +1118,21 @@ void init_si(struct si_controller* si,
              unsigned int dma_duration,
              struct mi_controller* mi,
              struct pif* pif,
-             struct ri_controller* ri)
+             struct ri_controller* ri,
+             struct rdp_core* dp)
 {
     si->dma_duration = dma_duration;
     si->mi = mi;
     si->pif = pif;
     si->ri = ri;
+    si->dp = dp;
 }
 
 void poweron_si(struct si_controller* si)
 {
     memset(si->regs, 0, SI_REGS_COUNT*sizeof(uint32_t));
     si->dma_dir = SI_NO_DMA;
+    si->dma_dram_addr = 0;
 }
 
 

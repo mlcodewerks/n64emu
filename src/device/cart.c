@@ -203,19 +203,20 @@ unsigned int cart_dom2_dma_read(void* opaque, const uint8_t* dram, uint32_t dram
     return cycles;
 }
 
-unsigned int cart_dom2_dma_write(void* opaque, uint8_t* dram, uint32_t dram_addr, uint32_t cart_addr, uint32_t length)
+unsigned int cart_dom2_dma_write(void* opaque, uint8_t* dram, uint32_t dram_addr, uint32_t cart_addr,
+                                 uint32_t length, uint32_t source_offset)
 {
     struct cart* cart = (struct cart*)opaque;
     unsigned int cycles;
 
     if (cart->use_flashram != 1)
     {
-        cycles = sram_dma_write(&cart->sram, dram, dram_addr, cart_addr, length);
+        cycles = sram_dma_write(&cart->sram, dram, dram_addr, cart_addr, length, source_offset);
         cart->use_flashram = -1;
     }
     else
     {
-        cycles = flashram_dma_write(&cart->flashram, dram, dram_addr, cart_addr, length);
+        cycles = flashram_dma_write(&cart->flashram, dram, dram_addr, cart_addr, length, source_offset);
     }
 
     return cycles;
@@ -227,10 +228,11 @@ unsigned int cart_dom3_dma_read(void* opaque, const uint8_t* dram, uint32_t dram
     return cart_rom_dma_read(&cart->cart_rom, dram, dram_addr, cart_addr, length);
 }
 
-unsigned int cart_dom3_dma_write(void* opaque, uint8_t* dram, uint32_t dram_addr, uint32_t cart_addr, uint32_t length)
+unsigned int cart_dom3_dma_write(void* opaque, uint8_t* dram, uint32_t dram_addr, uint32_t cart_addr,
+                                 uint32_t length, uint32_t source_offset)
 {
     struct cart* cart = (struct cart*)opaque;
-    return cart_rom_dma_write(&cart->cart_rom, dram, dram_addr, cart_addr, length);
+    return cart_rom_dma_write(&cart->cart_rom, dram, dram_addr, cart_addr, length, source_offset);
 }
 
 static uint8_t byte2bcd(int n)
@@ -431,13 +433,14 @@ unsigned int cart_rom_dma_read(void* opaque, const uint8_t* dram, uint32_t dram_
     return /* length / 8 */0x1000;
 }
 
-unsigned int cart_rom_dma_write(void* opaque, uint8_t* dram, uint32_t dram_addr, uint32_t cart_addr, uint32_t length)
+unsigned int cart_rom_dma_write(void* opaque, uint8_t* dram, uint32_t dram_addr, uint32_t cart_addr,
+                                uint32_t length, uint32_t source_offset)
 {
     size_t i;
     struct cart_rom* cart_rom = (struct cart_rom*)opaque;
     const uint8_t* mem = cart_rom->rom;
 
-    cart_addr = cart_rom_offset(cart_rom, cart_addr);
+    cart_addr = cart_rom_offset(cart_rom, cart_addr) + source_offset;
 
     if (cart_addr + length < cart_rom->rom_size)
     {
@@ -657,41 +660,40 @@ void write_flashram(void* opaque, uint32_t address, uint32_t value, uint32_t mas
     }
 }
 
-unsigned int flashram_dma_write(void* opaque, uint8_t* dram, uint32_t dram_addr, uint32_t cart_addr, uint32_t length)
+unsigned int flashram_dma_write(void* opaque, uint8_t* dram, uint32_t dram_addr, uint32_t cart_addr,
+                                uint32_t length, uint32_t source_offset)
 {
-    size_t i;
     struct flashram* flashram = (struct flashram*)opaque;
-    const uint8_t* mem = flashram->istorage->data(flashram->storage);
+    const uint8_t* mem = NULL;
+    size_t size = 0;
+    uint32_t address = 0;
 
-    if ((cart_addr & 0x1ffff) == 0x00000 && length == 8 && flashram->mode == FLASHRAM_MODE_READ_SILICON_ID) {
-        /* read Silicon ID using DMA */
-        ((uint32_t*)dram)[dram_addr/4+0] = flashram->silicon_id[0];
-        ((uint32_t*)dram)[dram_addr/4+1] = flashram->silicon_id[1];
-    }
-    else if ((cart_addr & 0x1ffff) < 0x10000 && flashram->mode == FLASHRAM_MODE_READ_ARRAY) {
-
+    if ((cart_addr & 0x1ffff) == 0 && flashram->mode == FLASHRAM_MODE_READ_SILICON_ID) {
+        mem = (const uint8_t*)flashram->silicon_id;
+        size = sizeof(flashram->silicon_id);
+    } else if ((cart_addr & 0x1ffff) < 0x10000 && flashram->mode == FLASHRAM_MODE_READ_ARRAY) {
+        mem = flashram->istorage->data(flashram->storage);
+        size = FLASHRAM_SIZE;
         /* adjust flashram address before starting DMA. */
+        address = cart_addr & 0xffff;
         if (flashram->silicon_id[1] == MX29L1100_ID
             || flashram->silicon_id[1] == MX29L0000_ID
-            || flashram->silicon_id[1] == MX29L0001_ID) {
-            /* "old" flash needs special address adjusting */
-            cart_addr = (cart_addr & 0xffff) * 2;
-        }
-        else {
-            /* "new" flash doesn't require special address adjusting at DMA start. */
-            cart_addr &= 0xffff;
-        }
-
-        /* do actual DMA */
-        for(i = 0; i < length; ++i) {
-            dram[(dram_addr+i)^S8] = mem[(cart_addr+i)^S8];
-        }
-    }
-    else {
-        /* other accesses are not implemented */
+            || flashram->silicon_id[1] == MX29L0001_ID)
+            address *= 2;
+    } else {
         core_log(CORE_LOG_WARNING, "unknown Flashram DMA Write (mode=%x) @%08x <- %08x length=%08x",
-            flashram->mode, dram_addr, cart_addr, length);
+                 flashram->mode, dram_addr, cart_addr, length);
+        return 0x1000;
     }
+
+    address += source_offset;
+    const size_t remaining = address < size ? size - address : 0;
+    const size_t available = length < remaining ? length : remaining;
+    size_t i = 0;
+    for (; i < available; ++i)
+        dram[(dram_addr + i) ^ S8] = mem[(address + i) ^ S8];
+    for (; i < length; ++i)
+        dram[(dram_addr + i) ^ S8] = 0;
 
     return /* length / 8 */0x1000;
 }
@@ -773,7 +775,7 @@ void write_is_viewer(void* opaque, uint32_t address, uint32_t value, uint32_t ma
     }
 }
 
-#define SRAM_ADDR_MASK UINT32_C(0x0000ffff)
+#define SRAM_ADDR_MASK (SRAM_SIZE - 1u)
 
 void format_sram(uint8_t* mem)
 {
@@ -796,24 +798,31 @@ unsigned int sram_dma_read(void* opaque, const uint8_t* dram, uint32_t dram_addr
     cart_addr &= SRAM_ADDR_MASK;
 
     for (i = 0; i < length; ++i) {
-        mem[(cart_addr+i)^S8] = dram[(dram_addr+i)^S8];
+        mem[((cart_addr + i) & SRAM_ADDR_MASK) ^ S8] = dram[(dram_addr+i)^S8];
     }
 
-    sram->istorage->save(sram->storage, cart_addr, length);
+    if (length >= SRAM_SIZE)
+        sram->istorage->save(sram->storage, 0, SRAM_SIZE);
+    else {
+        const uint32_t first = length < SRAM_SIZE - cart_addr ? length : SRAM_SIZE - cart_addr;
+        if (first) sram->istorage->save(sram->storage, cart_addr, first);
+        if (length > first) sram->istorage->save(sram->storage, 0, length - first);
+    }
 
     return /* length / 8 */0x1000;
 }
 
-unsigned int sram_dma_write(void* opaque, uint8_t* dram, uint32_t dram_addr, uint32_t cart_addr, uint32_t length)
+unsigned int sram_dma_write(void* opaque, uint8_t* dram, uint32_t dram_addr, uint32_t cart_addr,
+                            uint32_t length, uint32_t source_offset)
 {
     size_t i;
     struct sram* sram = (struct sram*)opaque;
     const uint8_t* mem = sram->istorage->data(sram->storage);
 
-    cart_addr &= SRAM_ADDR_MASK;
+    cart_addr = (cart_addr + source_offset) & SRAM_ADDR_MASK;
 
     for (i = 0; i < length; ++i) {
-        dram[(dram_addr+i)^S8] = mem[(cart_addr+i)^S8];
+        dram[(dram_addr+i)^S8] = mem[((cart_addr + i) & SRAM_ADDR_MASK) ^ S8];
     }
 
     return /* length / 8 */0x1000;

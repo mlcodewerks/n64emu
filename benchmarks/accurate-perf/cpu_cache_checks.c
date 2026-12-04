@@ -15,6 +15,9 @@
 #ifndef CPU_CACHE_CHECKS_COMPAT_CLOCK
 #define CPU_CACHE_CHECKS_COMPAT_CLOCK CPU_CACHE_CHECKS_OFF_PROFILE
 #endif
+#ifndef CPU_CACHE_CHECKS_RAM_PROFILE
+#define CPU_CACHE_CHECKS_RAM_PROFILE (CPU_CACHE_CHECKS_OFF_PROFILE == 2 ? R4300_RAM_COMPATIBLE : R4300_RAM_DEFAULT)
+#endif
 static void verify(int ok, const char *what, unsigned seed, unsigned mode) {
   if (!ok) {
     fprintf(stderr, "accurate JIT mismatch %s seed=%u mode=%u\n", what, seed,
@@ -77,7 +80,7 @@ static void initial(unsigned seed, unsigned mode) {
   memcpy(code, ops, sizeof(ops));
   cpu.cache_timing = !CPU_CACHE_CHECKS_OFF_PROFILE;
   cpu.compat_issue_clock = !!CPU_CACHE_CHECKS_COMPAT_CLOCK;
-  cpu.fast_memory_timing = CPU_CACHE_CHECKS_OFF_PROFILE == 2;
+  cpu.fast_memory_timing = CPU_CACHE_CHECKS_RAM_PROFILE;
   cpu.cp0.regs[CP0_CONFIG_REG] = 3;
   cpu.cp0.regs[CP0_STATUS_REG] = 0;
   cpu.cp0.count_clock = 1000;
@@ -130,7 +133,7 @@ int CPU_CACHE_CHECKS_MAIN(void) {
     c.physical_page = 0;
     c.cache_timing = !CPU_CACHE_CHECKS_OFF_PROFILE;
     c.compat_issue_clock = !!CPU_CACHE_CHECKS_COMPAT_CLOCK;
-    c.fast_memory_timing = CPU_CACHE_CHECKS_OFF_PROFILE == 2;
+    c.fast_memory_timing = CPU_CACHE_CHECKS_RAM_PROFILE;
     c.commits = &cpu.retired_ops;
     n64emujit_entry fn =
         n64emujit_compile_optimized(jit, NULL, ops, 8, precise_exit, &c);
@@ -231,7 +234,7 @@ static unsigned memory_checks(struct n64emujit *jit) {
         c.virtual_pc = 0x80000000;
         c.cache_timing = !CPU_CACHE_CHECKS_OFF_PROFILE;
     c.compat_issue_clock = !!CPU_CACHE_CHECKS_COMPAT_CLOCK;
-    c.fast_memory_timing = CPU_CACHE_CHECKS_OFF_PROFILE == 2;
+    c.fast_memory_timing = CPU_CACHE_CHECKS_RAM_PROFILE;
         c.commits = &cpu.retired_ops;
         c.fastmem = fast ? &fastmem : NULL;
         n64emujit_entry fn = n64emujit_compile_optimized(jit, NULL, memory_ops,
@@ -272,7 +275,7 @@ static void memory_benchmark(struct n64emujit *jit) {
   c.virtual_pc = 0x80000000;
   c.cache_timing = !CPU_CACHE_CHECKS_OFF_PROFILE;
     c.compat_issue_clock = !!CPU_CACHE_CHECKS_COMPAT_CLOCK;
-    c.fast_memory_timing = CPU_CACHE_CHECKS_OFF_PROFILE == 2;
+    c.fast_memory_timing = CPU_CACHE_CHECKS_RAM_PROFILE;
   c.commits = &cpu.retired_ops;
   c.fastmem = strstr(getenv("N64EMU_CPU_BENCH"), "fastmem") ? &fastmem : NULL;
   n64emujit_entry fn =
@@ -324,7 +327,7 @@ static unsigned branch_checks(struct n64emujit *jit) {
       c.virtual_pc = 0x80000000;
       c.cache_timing = !CPU_CACHE_CHECKS_OFF_PROFILE;
     c.compat_issue_clock = !!CPU_CACHE_CHECKS_COMPAT_CLOCK;
-    c.fast_memory_timing = CPU_CACHE_CHECKS_OFF_PROFILE == 2;
+    c.fast_memory_timing = CPU_CACHE_CHECKS_RAM_PROFILE;
       c.commits = &cpu.retired_ops;
       c.has_delay = 1;
       c.delay_op = 0x24630001;
@@ -380,7 +383,7 @@ static unsigned ownership_checks(struct n64emujit *jit) {
     c.virtual_pc = 0x80000000;
     c.cache_timing = !CPU_CACHE_CHECKS_OFF_PROFILE;
     c.compat_issue_clock = !!CPU_CACHE_CHECKS_COMPAT_CLOCK;
-    c.fast_memory_timing = CPU_CACHE_CHECKS_OFF_PROFILE == 2;
+    c.fast_memory_timing = CPU_CACHE_CHECKS_RAM_PROFILE;
     c.commits = &cpu.retired_ops;
     c.fastmem = store ? NULL : &fastmem;
     n64emujit_entry fn = n64emujit_compile_optimized(

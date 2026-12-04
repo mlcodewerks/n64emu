@@ -40,9 +40,13 @@ enum { DD_DISK_ID_OFFSET = 0x43670 };
 enum { CPU_CACHED_BOOT_STATE_OFFSET = 4080, CPU_OVERCLOCK_STATE_OFFSET = 4084,
        RCP_PHASE_STATE_OFFSET = 4092 };
 enum { AI_FIFO_STATE_OFFSET = 3968, AI_FIFO_STATE_TAG = 0x4149464f };
+enum { PI_SHORT_DMA_STATE_OFFSET = 3984, PI_SHORT_DMA_STATE_TAG = 0x5049444d };
+enum { DMA_STATE_OFFSET = 3996, DMA_STATE_TAG = 0xa0000000u, DMA_STATE_MASK = 0xe0000000u };
 
-_Static_assert(AI_FIFO_STATE_OFFSET + 3 * sizeof(uint32_t) <= RDP_TIMING_STATE_OFFSET,
-    "AI FIFO state overlaps RDP timing state");
+_Static_assert(AI_FIFO_STATE_OFFSET + 3 * sizeof(uint32_t) <= PI_SHORT_DMA_STATE_OFFSET,
+    "AI FIFO state overlaps PI short DMA state");
+_Static_assert(PI_SHORT_DMA_STATE_OFFSET + sizeof(int64_t) + sizeof(uint32_t) <= DMA_STATE_OFFSET &&
+    DMA_STATE_OFFSET + sizeof(uint32_t) <= RDP_TIMING_STATE_OFFSET, "DMA state layout overlaps");
 
 _Static_assert(16384 + 4 + PARALLEL_RSP_STATE_WORDS * 4 + 24 <= RDP_RASTER_STATE_OFFSET,
     "RDP raster state overlaps native RSP state");
@@ -947,12 +951,28 @@ int core_state_load(struct device* dev, const void *data)
         dev->ai.fifo[0].address = GETDATA(curr, uint32_t);
         dev->ai.fifo[1].address = GETDATA(curr, uint32_t);
     }
+    curr = data_0001_0200 + PI_SHORT_DMA_STATE_OFFSET;
+    const int64_t short_dma_clock = GETDATA(curr, int64_t);
+    dev->pi.short_dma_clock = GETDATA(curr, uint32_t) == PI_SHORT_DMA_STATE_TAG ? short_dma_clock : 0;
+    curr = data_0001_0200 + DMA_STATE_OFFSET;
+    const uint32_t dma_state = GETDATA(curr, uint32_t);
+    dev->si.dma_dram_addr = dev->si.regs[SI_DRAM_ADDR_REG] & 0xfffff8;
+    dev->pi.pending_dma = PI_NO_DMA;
+    dev->pi.write_length_lane = 0;
+    if ((dma_state & DMA_STATE_MASK) == DMA_STATE_TAG) {
+        dev->si.dma_dram_addr = dma_state & 0xfffff8;
+        const unsigned direction = (dma_state >> 24) & 3;
+        if (direction <= PI_DMA_TO_RDRAM)
+            dev->pi.pending_dma = direction;
+        dev->pi.write_length_lane = (dma_state >> 26) & 7;
+    }
     if (version >= 0x00011400) {
         curr = data_0001_0200 + 3908;
         dev->ai.dma_start_clock = GETDATA(curr, int64_t);
         dev->ai.idle_clock = GETDATA(curr, int64_t);
         dev->ai.idle_phase = GETDATA(curr, uint64_t);
     }
+    ai_restore_fetch(&dev->ai);
     rsp_rebase_dma(&dev->sp);
     curr = data_0001_0200 + RCP_PHASE_STATE_OFFSET;
     /* Previous writers left this word zero. The two clocks use quarter ticks. */
@@ -1100,6 +1120,7 @@ int core_state_save(const struct device* dev, void *data)
      * tracking, so pending pixels would otherwise be replaced by stale RAM. */
     pre_framebuffer_read_range(&((struct device*)dev)->dp.fb, 0,
                               (uint32_t)dev->rdram.dram_size);
+    ai_flush_samples(&((struct device*)dev)->ai);
 
     save = malloc(sizeof(*save));
     if (!save) {
@@ -1520,6 +1541,12 @@ int core_state_save(const struct device* dev, void *data)
     PUTDATA(curr, uint32_t, AI_FIFO_STATE_TAG);
     PUTDATA(curr, uint32_t, dev->ai.fifo[0].address);
     PUTDATA(curr, uint32_t, dev->ai.fifo[1].address);
+    curr = save->data + 16788288 + sizeof(queue) + 4 + PI_SHORT_DMA_STATE_OFFSET;
+    PUTDATA(curr, int64_t, dev->pi.short_dma_clock);
+    PUTDATA(curr, uint32_t, PI_SHORT_DMA_STATE_TAG);
+    curr = save->data + 16788288 + sizeof(queue) + 4 + DMA_STATE_OFFSET;
+    PUTDATA(curr, uint32_t, DMA_STATE_TAG | dev->si.dma_dram_addr |
+        ((uint32_t)dev->pi.pending_dma << 24) | ((uint32_t)dev->pi.write_length_lane << 26));
 
     /* Reserved bytes before the cache extension; older states clear history. */
     curr = save->data + 16788288 + sizeof(queue) + 4 + 4032;

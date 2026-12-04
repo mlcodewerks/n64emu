@@ -530,77 +530,49 @@ void write_dd_rom(void* opaque, uint32_t address, uint32_t value, uint32_t mask)
 unsigned int dd_dom_dma_read(void* opaque, const uint8_t* dram, uint32_t dram_addr, uint32_t cart_addr, uint32_t length)
 {
     struct dd_controller* dd = (struct dd_controller*)opaque;
-    uint8_t* mem;
-    size_t i;
-
-    //core_log(CORE_LOG_VERBOSE, "DD DMA read dram=%08x  cart=%08x length=%08x",
-    //        dram_addr, cart_addr, length);
-
-    if (cart_addr == MM_DD_DS_BUFFER) {
-        cart_addr = (cart_addr - MM_DD_DS_BUFFER) & 0x3fffff;
-        mem = dd->ds_buf;
-    }
-    else if (cart_addr == MM_DD_MS_RAM) {
-        /* MS is not emulated, we silence warnings for now */
-        return (length * 63) / 25;
-    }
-    else {
-        core_log(CORE_LOG_ERROR, "Unknown DD dma read dram=%08x  cart=%08x length=%08x",
-            dram_addr, cart_addr, length);
-
-        return (length * 63) / 25;
-    }
-
-    for (i = 0; i < length; ++i) {
-        mem[(cart_addr + i) ^ S8] = dram[(dram_addr + i) ^ S8];
+    if (dd && dd->rom_size && cart_addr >= MM_DD_DS_BUFFER && cart_addr < MM_DD_REGS) {
+        const uint32_t offset = cart_addr - MM_DD_DS_BUFFER;
+        const size_t remaining = sizeof(dd->ds_buf) - offset;
+        const size_t bytes = length < remaining ? length : remaining;
+        for (size_t i = 0; i < bytes; ++i)
+            dd->ds_buf[(offset + i) ^ S8] = dram[(dram_addr + i) ^ S8];
     }
 
     return (length * 63) / 25;
 }
 
-unsigned int dd_dom_dma_write(void* opaque, uint8_t* dram, uint32_t dram_addr, uint32_t cart_addr, uint32_t length)
+unsigned int dd_dom_dma_write(void* opaque, uint8_t* dram, uint32_t dram_addr, uint32_t cart_addr,
+                               uint32_t length, uint32_t source_offset)
 {
     struct dd_controller* dd = (struct dd_controller*)opaque;
-    unsigned int cycles;
-    const uint8_t* mem;
-    size_t i;
-
-    //core_log(CORE_LOG_VERBOSE, "DD DMA write dram=%08x  cart=%08x length=%08x",
-    //        dram_addr, cart_addr, length);
-
-    if (cart_addr < MM_DD_ROM) {
-        if (cart_addr == MM_DD_C2S_BUFFER) {
-            /* C2 sector buffer */
-            cart_addr = (cart_addr - MM_DD_C2S_BUFFER);
-            mem = (const uint8_t*)&dd->c2s_buf;
+    const uint8_t* mem = NULL;
+    size_t size = 0;
+    uint32_t offset = 0;
+    if (dd && dd->rom_size) {
+        if (cart_addr >= MM_DD_C2S_BUFFER && cart_addr < MM_DD_DS_BUFFER) {
+            mem = dd->c2s_buf;
+            size = sizeof(dd->c2s_buf);
+            offset = cart_addr - MM_DD_C2S_BUFFER;
+        } else if (cart_addr >= MM_DD_DS_BUFFER && cart_addr < MM_DD_REGS) {
+            mem = dd->ds_buf;
+            size = sizeof(dd->ds_buf);
+            offset = cart_addr - MM_DD_DS_BUFFER;
+        } else if (cart_addr >= MM_DD_ROM && dd->rom) {
+            mem = (const uint8_t*)dd->rom;
+            size = dd->rom_size & ~(size_t)3;
+            offset = cart_addr - MM_DD_ROM;
         }
-        else if (cart_addr == MM_DD_DS_BUFFER) {
-            /* Data sector buffer */
-            cart_addr = (cart_addr - MM_DD_DS_BUFFER);
-            mem = (const uint8_t*)&dd->ds_buf;
-        }
-        else {
-            core_log(CORE_LOG_ERROR, "Unknown DD dma write dram=%08x  cart=%08x length=%08x",
-                dram_addr, cart_addr, length);
-
-            return (length * 63) / 25;
-        }
-
-        cycles = (length * 63) / 25;
-    }
-    else {
-        /* DD ROM */
-        cart_addr = (cart_addr - MM_DD_ROM);
-        mem = (const uint8_t*)dd->rom;
-
-        cycles = (length * 63) / 25;
     }
 
-    for (i = 0; i < length; ++i) {
-        dram[(dram_addr + i) ^ S8] = mem[(cart_addr + i) ^ S8];
-    }
-
-    return cycles;
+    offset += source_offset;
+    const size_t remaining = offset < size ? size - offset : 0;
+    const size_t bytes = length < remaining ? length : remaining;
+    size_t i = 0;
+    for (; i < bytes; ++i)
+        dram[(dram_addr + i) ^ S8] = mem[(offset + i) ^ S8];
+    for (; i < length; ++i)
+        dram[(dram_addr + i) ^ S8] = 0;
+    return (length * 63) / 25;
 }
 
 void dd_on_pi_cart_addr_write(struct dd_controller* dd, uint32_t address)

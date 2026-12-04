@@ -47,6 +47,9 @@ int n64emu_usf_load_pj64(const uint8_t *data, size_t size) {
     r->lo = (int64_t)dword(&p);
     words(g_dev.rdram.regs[0], &p, 10);
     words(g_dev.sp.regs, &p, 8);
+    /* The rip contains memory, but the import only reconstructs the VI event. */
+    g_dev.sp.regs[SP_STATUS_REG] &= ~(SP_STATUS_DMA_BUSY | SP_STATUS_DMA_FULL);
+    g_dev.sp.regs[SP_DMA_BUSY_REG] = g_dev.sp.regs[SP_DMA_FULL_REG] = 0;
     words(g_dev.sp.regs2, &p, 2);
     words(g_dev.dp.dpc_regs, &p, 8);
     p += 8;
@@ -55,8 +58,15 @@ int n64emu_usf_load_pj64(const uint8_t *data, size_t size) {
     words(g_dev.ai.regs, &p, 6);
     g_dev.ai.regs[AI_DACRATE_REG] &= 0x3fff;
     words(g_dev.pi.regs, &p, 13);
+    g_dev.pi.regs[PI_STATUS_REG] &= ~(PI_STATUS_DMA_BUSY | PI_STATUS_IO_BUSY);
+    g_dev.pi.pending_dma = PI_NO_DMA;
+    g_dev.pi.write_length_lane = 0;
+    g_dev.pi.short_dma_clock = 0;
     words(g_dev.ri.regs, &p, 8);
     words(g_dev.si.regs, &p, 4);
+    g_dev.si.regs[SI_STATUS_REG] &= ~(SI_STATUS_DMA_BUSY | SI_STATUS_IO_BUSY);
+    g_dev.si.dma_dir = SI_NO_DMA;
+    g_dev.si.dma_dram_addr = g_dev.si.regs[SI_DRAM_ADDR_REG] & 0xfffff8;
     poweron_tlb(&r->cp0.tlb);
     for (unsigned i = 0; i < 32; ++i) {
         (void)word(&p);

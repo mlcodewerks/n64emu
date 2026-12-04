@@ -1,6 +1,7 @@
 #pragma once
 #include "audio.h"
 #include "common.h"
+#include "frame_times.h"
 #include "input.h"
 #include "log.h"
 #include "video.h"
@@ -38,9 +39,11 @@ class Core {
     void set_option(Option &, const std::string &);
     bool loaded() const { return game_loaded; }
     const std::string &name() const { return title; }
+    double sample_rate_hz() const { return sample_rate; }
     double fps = 60;
     bool paused = false, audio_enabled = true;
     Audio audio;
+    FrameTimes frame_times;
     std::vector<Option> options;
     std::vector<OptionCategory> option_categories;
     void log(const std::string &, LogSource = LogSource::Frontend, retro_log_level = RETRO_LOG_INFO);

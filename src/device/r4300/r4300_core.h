@@ -60,6 +60,7 @@ struct precomp_instr
 
 struct memory;
 struct mi_controller;
+struct pi_controller;
 struct vi_controller;
 struct rdram;
 
@@ -171,7 +172,7 @@ struct r4300_core
     bool mmio_changed_gpr;
     uint64_t icache_fill_end;
     uint32_t icache_fill_index; /* Cache index plus one; zero means no fill. */
-    unsigned fast_memory_timing; /* Content-load option, like cache_timing. */
+    unsigned fast_memory_timing; /* R4300_RAM_* sampled at the start of a CPU slice. */
     struct vi_controller* vi;
 };
 
@@ -212,7 +213,7 @@ unsigned int* r4300_llbit(struct r4300_core* r4300);
 uint32_t* r4300_pc(struct r4300_core* r4300);
 struct precomp_instr** r4300_pc_struct(struct r4300_core* r4300);
 int* r4300_stop(struct r4300_core* r4300);
-void run_r4300(struct r4300_core* r4300);
+void run_r4300(struct r4300_core* r4300, const struct pi_controller* pi);
 unsigned int get_r4300_emumode(struct r4300_core* r4300);
 
 /* Returns a pointer to a block of contiguous memory

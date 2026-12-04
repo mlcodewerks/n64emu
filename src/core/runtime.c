@@ -635,7 +635,7 @@ bool core_runtime_load_game_with_ique_keys(const struct retro_game_info *game, c
     if (log_cb)
         log_cb(RETRO_LOG_INFO, "Timing: %s.\n", renderer_settings.per_cycle_timing ?
                 "Accurate" : renderer_settings.relaxed_fp_status ?
-                "Off (fixed CPU RAM timing, relaxed FP inexact status)" : "Off (fixed CPU RAM timing)");
+                "Off (cacheless CPU RAM timing, relaxed FP inexact status)" : "Off (cacheless CPU RAM timing)");
     format_saved_memory();
     deinit_audio_libretro();
     init_audio_libretro(audio_buffer_size);

@@ -1,7 +1,9 @@
 #include "audio_playback.h"
 #include "dsp_chain.h"
 #include "frame_pacing.h"
+#include "frame_times.h"
 #include <array>
+#include <cmath>
 #include <cstdio>
 #include <stdexcept>
 
@@ -89,7 +91,31 @@ int main() {
         for (unsigned i = 0; i < 600; ++i)
             deadline = pacing.advance(deadline, 59.826097857);
         require(deadline == uint64_t(600e9 / 59.826097857), "fractional pacing preserves the advertised field rate");
-        std::puts("PASS audio queue and frame pacing");
+
+        FrameTimes times;
+        require(times.size() == 0 && times.capacity() == 200, "initial frame-time window");
+        for (unsigned i = 1; i <= 205; ++i)
+            times.record(i * 1000000ULL);
+        const auto timing = times.summarize();
+        require(times.size() == 200 && times.data()[times.plot_offset()] == 6,
+                "the plot starts at the oldest retained frame after wrapping");
+        require(timing.latest == 205 && timing.minimum == 1 && timing.maximum == 205 && timing.mean == 105.5f,
+                "latest, ROM extrema, and rolling mean use the correct frames");
+        require(std::abs(timing.p1 - 7.99f) < 0.001f && std::abs(timing.p99 - 203.01f) < 0.001f,
+                "rolling percentiles interpolate between sorted samples");
+        times.set_window(1);
+        require(times.size() == 0 && times.capacity() == 600, "changing the window clears rolling samples");
+        times.record(2000000);
+        require(times.summarize().minimum == 1 && times.summarize().maximum == 205,
+                "changing the window retains ROM extrema");
+        times.set_window(2);
+        times.clear();
+        times.record(3000000);
+        const auto fresh = times.summarize();
+        require(times.capacity() == 1200 && times.size() == 1 && times.plot_offset() == 0 &&
+                fresh.minimum == 3 && fresh.maximum == 3 && fresh.p1 == 3 && fresh.p99 == 3,
+                "clearing for a new ROM keeps the window and resets all statistics");
+        std::puts("PASS audio queue, frame pacing, and frame-time statistics");
         return 0;
     } catch (const std::exception &error) {
         std::fprintf(stderr, "FAIL: %s\n", error.what());

@@ -105,7 +105,8 @@ void init_device(struct device* dev,
         { &dev->pif,       hw2_int_handler             }, /* HW2 */
         { dev,             nmi_int_handler             }, /* NMI */
         { dev,             reset_hard_handler          }, /* reset_hard */
-        { &dev->sp,        rsp_end_of_dma_event        }
+        { &dev->sp,        rsp_end_of_dma_event        },
+        { &dev->ai,        ai_fetch_event             }
     };
 
 #define R(x) read_ ## x
@@ -177,10 +178,10 @@ void init_device(struct device* dev,
     init_mi(&dev->mi, &dev->r4300);
     init_pi(&dev->pi,
             get_pi_dma_handler,
-            &dev->cart, &dev->dd,
+            &dev->cart, dd_rom_size ? &dev->dd : NULL,
             &dev->mi, &dev->ri, &dev->dp);
     init_ri(&dev->ri, &dev->rdram);
-    init_si(&dev->si, si_dma_duration, &dev->mi, &dev->pif, &dev->ri);
+    init_si(&dev->si, si_dma_duration, &dev->mi, &dev->pif, &dev->ri, &dev->dp);
     init_vi(&dev->vi, vi_clock, expected_refresh_rate, &dev->mi, &dev->dp);
     dev->dp.vi_regs = dev->vi.regs;
 

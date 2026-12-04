@@ -1,5 +1,6 @@
 #include "config_store.h"
 #include "core.h"
+#include "native.h"
 #include "shader_chain.h"
 #include <charconv>
 #include <cstdlib>
@@ -116,6 +117,7 @@ void Core::unload() {
     video.stop_core();
     if (initialized) n64emu_deinit();
     initialized = game_loaded = false;
+    frame_times.clear();
     cheat_entries.clear();
     input.end_core();
     callback_error.clear(); title.clear();
@@ -132,8 +134,11 @@ void Core::run() {
     if (audio.running()) audio.begin_frame();
     for (unsigned port = 0; port < 4; ++port)
         n64emu_set_controller(port, input.profile.players[port].controller != RETRO_DEVICE_NONE);
+    const auto start = native_nanoseconds();
     n64emu_run();
+    const auto elapsed = native_nanoseconds() - start;
     if (!callback_error.empty()) throw std::runtime_error(callback_error);
+    frame_times.record(elapsed);
     if (++frames % 600 == 0) save_ram();
 }
 void Core::reset() { if (game_loaded) { n64emu_reset(); audio.clear(); audio.dsp.reset(float(sample_rate)); } }

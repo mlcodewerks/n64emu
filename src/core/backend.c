@@ -70,5 +70,6 @@ void core_bind_backends(void)
     native_rsp_init(rsp_info);
     parallelRSPSetDpcCallbacks(&g_dev.dp, read_rsp_dpc_regs, write_rsp_dpc_regs);
     parallelRSPSetDmaCallbacks(&g_dev.sp, rsp_dma_read_memory, rsp_dma_write_memory);
+    parallelRSPSetDmaScheduler(&g_dev.sp, rsp_sync_native_dma, rsp_queue_native_dma, rsp_track_native_dma);
     core_input_init();
 }

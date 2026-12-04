@@ -1,6 +1,8 @@
 #ifndef N64EMU_R4300_MEMORY_TIMING_H
 #define N64EMU_R4300_MEMORY_TIMING_H
 
+#include <stdint.h>
+
 /* compat_issue_clock values; relaxed status retains Compatible's clocks. */
 enum { R4300_ISSUE_ACCURATE = 0, R4300_ISSUE_COMPATIBLE = 1, R4300_ISSUE_RELAXED_FP_STATUS = 2 };
 
@@ -47,8 +49,13 @@ enum {
     R4300_VI_BANK_CYCLES = 4
 };
 
-/* Off uses a fixed RAM service estimate without cache tags or interlocks.
- * USF rips require their legacy instruction clock, with no added RAM cost. */
+enum {
+    R4300_RAM_DEFAULT,
+    R4300_RAM_COMPATIBLE,
+    R4300_RAM_IDLE
+};
+
+/* USF rips require their legacy instruction clock, with no added RAM cost. */
 #ifdef N64EMU_USF
 enum { R4300_OFF_RAM_CYCLES = 0 };
 #else
@@ -61,14 +68,31 @@ static inline unsigned r4300_profile_cache_enabled(unsigned accurate)
     return accurate != 0;
 }
 
-static inline unsigned r4300_off_ram_cycles(unsigned faster)
+static inline unsigned r4300_off_ram_cycles(unsigned profile)
 {
 #ifdef N64EMU_USF
-    (void)faster;
+    (void)profile;
     return 0;
 #else
-    return faster ? 3 : R4300_OFF_RAM_CYCLES;
+    if (profile == R4300_RAM_IDLE) return 0;
+    return profile == R4300_RAM_COMPATIBLE ? 3 : R4300_OFF_RAM_CYCLES;
 #endif
+}
+
+static inline unsigned r4300_off_ram_profile(int64_t now, int64_t rdp_deadline,
+    int64_t short_pi_dma, unsigned field_ticks, unsigned interlaced)
+{
+    /* Keep the usual RAM allowance across gaps in low-rate rendering. The
+     * replay calibration allows a shorter quiet interval for active interlaced
+     * scanout, which fetches alternating rows in successive fields. */
+    unsigned quiet_fields = interlaced ? 5 : 40;
+    /* Short PI bursts also compete for RAM during software video playback.
+     * Retain the allowance for two fields after a short cartridge DMA. */
+    if (short_pi_dma > 0 && now >= short_pi_dma && now - short_pi_dma <= (int64_t)2 * field_ticks)
+        return R4300_RAM_COMPATIBLE;
+    return field_ticks && rdp_deadline > 0 && now >= rdp_deadline &&
+        now - rdp_deadline >= (int64_t)quiet_fields * field_ticks ?
+        R4300_RAM_IDLE : R4300_RAM_COMPATIBLE;
 }
 
 static inline unsigned r4300_fpu_compatibility_latency(unsigned cache_timing, unsigned compatibility)

@@ -30,6 +30,10 @@ extern "C"
 	static void (*dma_read)(void*, uint32_t, uint32_t);
 	static void (*dma_write)(void*, uint32_t, uint32_t);
 	static uint32_t dma_rdram_size = RDRAM_MAX_SIZE;
+	static void* dma_scheduler;
+	static int (*dma_sync)(void*, unsigned);
+	static int (*dma_queue)(void*, unsigned, uint32_t);
+	static void (*dma_track)(void*, unsigned, unsigned);
 
 	void parallelRSPSetRdramSize(uint32_t size)
 	{
@@ -41,6 +45,26 @@ extern "C"
 	    void (*write)(void*, uint32_t, uint32_t))
 	{
 		dma_opaque = opaque; dma_read = read; dma_write = write;
+	}
+
+	void parallelRSPSetDmaScheduler(void* opaque,
+	    int (*sync)(void*, unsigned), int (*queue)(void*, unsigned, uint32_t),
+	    void (*track)(void*, unsigned, unsigned))
+	{
+		dma_scheduler = opaque;
+		dma_sync = sync;
+		dma_queue = queue;
+		dma_track = track;
+	}
+
+	static bool sync_dma(RSP::CPUState* rsp, unsigned reg)
+	{
+		if (reg > CP0_REGISTER_DMA_BUSY || !dma_sync ||
+		    !*rsp->cp0.cr[CP0_REGISTER_DMA_BUSY] ||
+		    !dma_sync(dma_scheduler, rsp->cycles))
+			return false;
+		rsp->dirty_blocks = ~0u;
+		return true;
 	}
 
 	static void notify_dma(void (*callback)(void*, uint32_t, uint32_t), uint32_t address, uint32_t size)
@@ -74,6 +98,7 @@ extern "C"
 	int RSP_MFC0(RSP::CPUState *rsp, unsigned rt, unsigned rd)
 	{
 		rd &= 15;
+		const bool imem_changed = sync_dma(rsp, rd);
 		uint32_t res = *rsp->cp0.cr[rd];
 		if (rd >= CP0_REGISTER_CMD_START && dpc_read)
 			dpc_read(dpc_opaque, (rd - CP0_REGISTER_CMD_START) * 4, &res);
@@ -121,7 +146,7 @@ extern "C"
 		//if (rd == 4) // SP_STATUS_REG
 		//   fprintf(stderr, "READING STATUS REG!\n");
 
-		return MODE_CONTINUE;
+		return imem_changed ? MODE_CHECK_FLAGS : MODE_CONTINUE;
 	}
 
 	static inline int rsp_status_write(RSP::CPUState *rsp, uint32_t rt)
@@ -339,7 +364,6 @@ extern "C"
 		unsigned i = 0;
 		do
 		{
-            notify_dma(dma_write, dest, length);
 			const uint32_t ram = dest & 0xffffff;
 			const uint32_t offset = source & 0xfff;
 			if (length <= 0x1000 - offset && ram < ram_size && length <= ram_size - ram)
@@ -363,6 +387,7 @@ extern "C"
 				} while (j < length);
 			}
 
+			notify_dma(dma_write, dest, length);
 			source = (source & 0x1000) | ((source + length) & 0xFFF);
 			dest += length + (i < count ? skip : 0);
 		} while (++i <= count);
@@ -381,6 +406,7 @@ extern "C"
 	{
 		uint32_t val = rsp->sr[rt];
 		rd &= 15;
+		const bool imem_changed = sync_dma(rsp, rd);
 		if (rd >= CP0_REGISTER_CMD_START && dpc_write)
 		{
 			dpc_write(dpc_opaque, (rd - CP0_REGISTER_CMD_START) * 4, val, ~0u);
@@ -398,19 +424,29 @@ extern "C"
 			break;
 
 		case CP0_REGISTER_DMA_READ_LENGTH:
-			*rsp->cp0.cr[CP0_REGISTER_DMA_READ_LENGTH] = val;
 #ifdef PARALLEL_INTEGRATION
-			return rsp_dma_read(rsp);
+		case CP0_REGISTER_DMA_WRITE_LENGTH:
+		{
+			if (dma_queue && dma_queue(dma_scheduler, rd, val))
+				return imem_changed ? MODE_CHECK_FLAGS : MODE_CONTINUE;
+			*rsp->cp0.cr[rd] = val;
+			const unsigned start = rsp->cycles;
+			int mode = imem_changed ? MODE_CHECK_FLAGS : MODE_CONTINUE;
+			if (rd == CP0_REGISTER_DMA_READ_LENGTH)
+				mode = rsp_dma_read(rsp);
+			else
+				rsp_dma_write(rsp);
+			if (dma_track)
+				dma_track(dma_scheduler, start, rsp->cycles);
+			return mode;
+		}
 #else
+			*rsp->cp0.cr[CP0_REGISTER_DMA_READ_LENGTH] = val;
 			return MODE_DMA_READ;
-#endif
-
 		case CP0_REGISTER_DMA_WRITE_LENGTH:
 			*rsp->cp0.cr[CP0_REGISTER_DMA_WRITE_LENGTH] = val;
-#ifdef PARALLEL_INTEGRATION
-			rsp_dma_write(rsp);
-#endif
 			break;
+#endif
 
 		case CP0_REGISTER_SP_STATUS:
 			return rsp_status_write(rsp, val);
@@ -468,6 +504,6 @@ extern "C"
 			break;
 		}
 
-		return MODE_CONTINUE;
+		return imem_changed ? MODE_CHECK_FLAGS : MODE_CONTINUE;
 	}
 }

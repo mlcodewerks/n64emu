@@ -20,8 +20,10 @@ COUNT_HZ = 46875000
 SAMPLE_RATE = 44100
 FEATURES = 24 * 18
 SCAN_BYTES = 96 * 72
-AUDIO_ANCHORS = (18, 26, 30, 42, 50, 62, 78, 90, 110, 122, 130, 158, 182)
 VIDEO_ANCHORS = (18, 36, 42, 46, 50, 58, 62, 70, 78, 90, 98, 114, 130, 142, 146, 154, 158, 162, 174, 182)
+# Repeated musical phrases can rule out otherwise strong matches. Sample
+# additional positions across the song using the existing video anchors.
+AUDIO_ANCHORS = tuple(sorted({26, 30, 110, 122, *VIDEO_ANCHORS}))
 
 
 def build_tools(cc, output):

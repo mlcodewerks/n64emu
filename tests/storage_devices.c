@@ -30,14 +30,14 @@ static void check_large_cart(void)
     assert(value == 0x55667788);
     read_cart_rom(&cart, 0x14000008, &value);
     assert(value == 0);
-    cart_rom_dma_write(&cart, (uint8_t*)dma, 0, 0x13fffffc, sizeof(dma));
+    cart_rom_dma_write(&cart, (uint8_t*)dma, 0, 0x13fffffc, sizeof(dma), 0);
     assert(dma[0] == 0x11223344 && dma[1] == 0x55667788);
     assert(dma[2] == 0x99aabbcc && dma[3] == 0);
 
     init_cart_rom(&cart, (uint8_t*)rom, CART_ROM_LEGACY_SIZE, NULL, &pi);
     read_cart_rom(&cart, 0x14000000, &value);
     assert(value == 0x8090a0b0);
-    cart_rom_dma_write(&cart, (uint8_t*)dma, 0, 0x14000000, 4);
+    cart_rom_dma_write(&cart, (uint8_t*)dma, 0, 0x14000000, 4, 0);
     assert(dma[0] == 0x8090a0b0);
     free(rom);
 }
@@ -67,7 +67,7 @@ int main(void)
     for(unsigned i=0;i<128;++i)assert(bytes[(384+i)^S8]==(uint8_t)(i*3+7));
     assert(bytes[383]==0xff && bytes[512]==0xff);++cases;
     write_flashram(&f,0x08010000,0xe1000000,UINT32_MAX);uint32_t value;
-    flashram_dma_write(&f,ram,0,0x08000000,8);
+    flashram_dma_write(&f,ram,0,0x08000000,8,0);
     assert(((uint32_t*)ram)[0]==FLASHRAM_TYPE_ID && ((uint32_t*)ram)[1]==MX29L0000_ID);++cases;
     memset(bytes,0,sizeof(bytes));write_flashram(&f,0x08010000,0x4b000080,UINT32_MAX);
     write_flashram(&f,0x08010000,0x78000000,UINT32_MAX);
@@ -76,6 +76,19 @@ int main(void)
     struct sram sr;s.length=SRAM_SIZE;s.saves=0;memset(bytes,0,SRAM_SIZE);init_sram(&sr,&s,&test_storage_api);
     write_sram(&sr,0x08000004,0x12345678,UINT32_MAX);write_sram(&sr,0x08000004,0xabcd0000,0xffff0000);
     read_sram(&sr,0x08000004,&value);assert(value==0xabcd5678 && s.saves==2);++cases;
+    for (unsigned i = 0; i < 8; ++i) ram[i ^ S8] = (uint8_t)(i + 1);
+    sram_dma_read(&sr, ram, 0, 0x08007ffc, 8);
+    assert(s.saves == 4 && s.start == 0 && s.saved == 4);
+    sram_dma_write(&sr, out, 0, 0x08007ffc, 8, 0);
+    assert(memcmp(out, ram, 8) == 0);
+    write_flashram(&f, 0x08010000, 0xf0000000, UINT32_MAX);
+    s.length = FLASHRAM_SIZE;
+    bytes[(FLASHRAM_SIZE - 2) ^ S8] = 11;
+    bytes[(FLASHRAM_SIZE - 1) ^ S8] = 22;
+    flashram_dma_write(&f, out, 0, 0x0800ffff, 8, 0);
+    assert(out[0 ^ S8] == 11 && out[1 ^ S8] == 22 && out[2 ^ S8] == 0 && out[7 ^ S8] == 0);
+    flashram_dma_write(&f, out, 0, 0x0800fffe, 8, 2);
+    assert(out[0 ^ S8] == 11 && out[1 ^ S8] == 22 && out[7 ^ S8] == 0);
     printf("Cartridge saves: %u EEPROM/FlashRAM/SRAM boundary and persistence cases passed.\n",cases);
     puts("Cartridge ROM: CPU reads, PI DMA, end of image and 64 MiB mirroring passed.");
     return 0;

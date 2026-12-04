@@ -937,7 +937,7 @@ void main_prerun(void)
 core_result main_run(void)
 {
    if(!*r4300_stop(&g_dev.r4300))
-   run_r4300(&g_dev.r4300);
+   run_r4300(&g_dev.r4300, &g_dev.pi);
    return CORE_OK;
 }
 

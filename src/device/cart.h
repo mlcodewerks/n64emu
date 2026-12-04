@@ -64,7 +64,7 @@ void read_cart_rom(void* opaque, uint32_t address, uint32_t* value);
 void write_cart_rom(void* opaque, uint32_t address, uint32_t value, uint32_t mask);
 
 unsigned int cart_rom_dma_read(void* opaque, const uint8_t* dram, uint32_t dram_addr, uint32_t cart_addr, uint32_t length);
-unsigned int cart_rom_dma_write(void* opaque, uint8_t* dram, uint32_t dram_addr, uint32_t cart_addr, uint32_t length);
+unsigned int cart_rom_dma_write(void* opaque, uint8_t* dram, uint32_t dram_addr, uint32_t cart_addr, uint32_t length, uint32_t source_offset);
 
 struct eeprom
 {
@@ -134,7 +134,7 @@ void format_flashram(uint8_t* flash);
 void read_flashram(void* opaque, uint32_t address, uint32_t* value);
 void write_flashram(void* opaque, uint32_t address, uint32_t value, uint32_t mask);
 
-unsigned int flashram_dma_write(void* opaque, uint8_t* dram, uint32_t dram_addr, uint32_t cart_addr, uint32_t length);
+unsigned int flashram_dma_write(void* opaque, uint8_t* dram, uint32_t dram_addr, uint32_t cart_addr, uint32_t length, uint32_t source_offset);
 unsigned int flashram_dma_read(void* opaque, const uint8_t* dram, uint32_t dram_addr, uint32_t cart_addr, uint32_t length);
 
 #define IS_BUFFER_SIZE 0x1000
@@ -165,7 +165,7 @@ void init_sram(struct sram* sram,
                void* storage, const struct storage_backend_interface* istorage);
 
 unsigned int sram_dma_read(void* opaque, const uint8_t* dram, uint32_t dram_addr, uint32_t cart_addr, uint32_t length);
-unsigned int sram_dma_write(void* opaque, uint8_t* dram, uint32_t dram_addr, uint32_t cart_addr, uint32_t length);
+unsigned int sram_dma_write(void* opaque, uint8_t* dram, uint32_t dram_addr, uint32_t cart_addr, uint32_t length, uint32_t source_offset);
 void read_sram(void* opaque, uint32_t address, uint32_t* value);
 void write_sram(void* opaque, uint32_t address, uint32_t value, uint32_t mask);
 
@@ -203,9 +203,9 @@ void read_cart_dom2(void* opaque, uint32_t address, uint32_t* value);
 void write_cart_dom2(void* opaque, uint32_t address, uint32_t value, uint32_t mask);
 
 unsigned int cart_dom2_dma_read(void* opaque, const uint8_t* dram, uint32_t dram_addr, uint32_t cart_addr, uint32_t length);
-unsigned int cart_dom2_dma_write(void* opaque, uint8_t* dram, uint32_t dram_addr, uint32_t cart_addr, uint32_t length);
+unsigned int cart_dom2_dma_write(void* opaque, uint8_t* dram, uint32_t dram_addr, uint32_t cart_addr, uint32_t length, uint32_t source_offset);
 unsigned int cart_dom3_dma_read(void* opaque, const uint8_t* dram, uint32_t dram_addr, uint32_t cart_addr, uint32_t length);
-unsigned int cart_dom3_dma_write(void* opaque, uint8_t* dram, uint32_t dram_addr, uint32_t cart_addr, uint32_t length);
+unsigned int cart_dom3_dma_write(void* opaque, uint8_t* dram, uint32_t dram_addr, uint32_t cart_addr, uint32_t length, uint32_t source_offset);
 
 extern const struct joybus_device_interface
     g_ijoybus_device_cart;

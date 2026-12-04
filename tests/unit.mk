@@ -42,7 +42,7 @@ UNIT_DEVICE_HEADERS := $(wildcard src/device/*.h) src/device/rcp/rcp.h $(wildcar
 $(OUT)/cheats$(EXE): tests/cheats.c src/core/cheats.c $(UNIT_DEVICE_HEADERS) src/device/rcp/rdp/fb.h | $(OUT)
 	$(CC) $(CFLAGS) $(INCLUDES) -O2 -std=gnu99 $(filter %.c,$^) -o $@
 $(OUT)/rdp-registers$(EXE) $(OUT)/rcp-devices$(EXE) $(OUT)/memory-mapping$(EXE) $(OUT)/pif-channels$(EXE) $(OUT)/disk-geometry$(EXE) $(OUT)/storage-devices$(EXE): $(UNIT_DEVICE_HEADERS)
-$(OUT)/rcp-devices$(EXE): tests/rcp_devices.c tests/support.c src/device/rcp/rcp.c tests/support.h tests/headless.h | $(OUT)
+$(OUT)/rcp-devices$(EXE): tests/rcp_devices.c tests/support.c src/device/rcp/rcp.c src/device/rcp/rsp/rsp_core.c src/device/rcp/rsp/rsp_dma_memory.c src/core/file.c tests/support.h tests/headless.h | $(OUT)
 	$(CC) $(CFLAGS) $(INCLUDES) -O2 -std=gnu99 -flto -fwhole-program $(filter %.c,$^) -lm -o $@
 $(OUT)/memory-mapping$(EXE): tests/memory_mapping.c tests/support.c src/device/memory.c tests/support.h tests/headless.h | $(OUT)
 	$(CC) $(CFLAGS) $(INCLUDES) -O2 -std=gnu99 -flto -fwhole-program $(filter %.c,$^) -o $@

@@ -7,11 +7,27 @@ int main(void)
 {
 #ifdef N64EMU_USF
     assert(R4300_OFF_RAM_CYCLES == 0);
-    assert(r4300_off_ram_cycles(0) == 0 && r4300_off_ram_cycles(1) == 0);
+    assert(r4300_off_ram_cycles(R4300_RAM_DEFAULT) == 0);
+    assert(r4300_off_ram_cycles(R4300_RAM_COMPATIBLE) == 0);
 #else
     assert(R4300_OFF_RAM_CYCLES == 7);
-    assert(r4300_off_ram_cycles(0) == 7 && r4300_off_ram_cycles(1) == 3);
+    assert(r4300_off_ram_cycles(R4300_RAM_DEFAULT) == 7);
+    assert(r4300_off_ram_cycles(R4300_RAM_COMPATIBLE) == 3);
+    assert(r4300_off_ram_profile(5000, 0, 0, 100, 1) == R4300_RAM_COMPATIBLE);
+    assert(r4300_off_ram_profile(5000, 4499, 0, 0, 1) == R4300_RAM_COMPATIBLE);
+    assert(r4300_off_ram_profile(5000, 5050, 0, 100, 1) == R4300_RAM_COMPATIBLE);
+    assert(r4300_off_ram_profile(5000, 4501, 0, 100, 1) == R4300_RAM_COMPATIBLE);
+    assert(r4300_off_ram_profile(5000, 4500, 0, 100, 1) == R4300_RAM_IDLE);
+    assert(r4300_off_ram_profile(5000, 1001, 0, 100, 0) == R4300_RAM_COMPATIBLE);
+    assert(r4300_off_ram_profile(5000, 1000, 0, 100, 0) == R4300_RAM_IDLE);
+    for (unsigned interlaced = 0; interlaced < 2; ++interlaced) {
+        assert(r4300_off_ram_profile(5000, 1000, 5000, 100, interlaced) == R4300_RAM_COMPATIBLE);
+        assert(r4300_off_ram_profile(5000, 1000, 4800, 100, interlaced) == R4300_RAM_COMPATIBLE);
+        assert(r4300_off_ram_profile(5000, 1000, 4799, 100, interlaced) == R4300_RAM_IDLE);
+        assert(r4300_off_ram_profile(5000, 1000, 5001, 100, interlaced) == R4300_RAM_IDLE);
+    }
 #endif
+    assert(r4300_off_ram_cycles(R4300_RAM_IDLE) == 0);
     for (unsigned cycle = 0; cycle < 2; ++cycle) {
         assert(r4300_profile_cache_enabled(cycle) == cycle);
 #ifdef N64EMU_USF

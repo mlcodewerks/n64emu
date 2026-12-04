@@ -92,7 +92,7 @@ void renderer_register_options(retro_environment_t environment)
                 "Changes take effect while content is running.";
             if (!strcmp(d->key, "n64emu_cycle_timing")) {
                 d->desc = "Disable Cycle Timing";
-                d->info = "Disabled models CPU caches and pipeline interlocks. Enabled uses a fixed CPU RAM timing estimate and may skip disabled floating-point inexact-status reporting. Both retain arithmetic results, enabled exceptions and RCP timing. Restart content after changing this option.";
+                d->info = "Disabled models CPU caches and pipeline interlocks. Enabled estimates CPU RAM timing from graphics activity and may skip disabled floating-point inexact-status reporting. Both retain arithmetic results, enabled exceptions and RCP timing. Restart content after changing this option.";
                 d->category_key = "hacks";
             }
             if (!strcmp(d->key, "n64emu_cpu_overclock")) {

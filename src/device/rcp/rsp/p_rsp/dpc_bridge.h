@@ -16,6 +16,10 @@ void parallelRSPSetDpcCallbacks(void* opaque,
 void parallelRSPSetDmaCallbacks(void* opaque,
     void (*read)(void*, uint32_t, uint32_t),
     void (*write)(void*, uint32_t, uint32_t));
+void parallelRSPSetDmaScheduler(void* opaque,
+    int (*sync)(void*, unsigned),
+    int (*queue)(void*, unsigned, uint32_t),
+    void (*track)(void*, unsigned, unsigned));
 void parallelRSPSetRdramSize(uint32_t size);
 unsigned int parallelRSPExecutedCycles(void);
 enum { PARALLEL_RSP_STATE_WORDS = 369 };
