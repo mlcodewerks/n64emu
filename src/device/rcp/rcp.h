@@ -44,6 +44,8 @@ struct ai_controller
     int64_t idle_clock;
     uint32_t idle_phase;
 #ifndef N64EMU_USF
+    /* Two RDRAM beats can be staged ahead of DAC playback. */
+    uint32_t fetched, prefetch[4];
     uint32_t samples[1024];
     unsigned sample_count;
 #endif
@@ -254,6 +256,9 @@ void poweron_ri(struct ri_controller* ri);
 
 void read_ri_regs(void* opaque, uint32_t address, uint32_t* value);
 void write_ri_regs(void* opaque, uint32_t address, uint32_t value, uint32_t mask);
+
+struct rdp_timing_bus;
+void rcp_sample_rdram_bus(void *opaque, struct rdp_timing_bus *bus);
 
 struct mi_controller;
 struct ri_controller;

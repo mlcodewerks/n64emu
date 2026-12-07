@@ -174,27 +174,21 @@ static uint32_t rdp_retrace_service_margin(const uint32_t *vi,
 }
 #endif
 
-static void process_dpc_commands(struct rdp_core* dp, int from_rsp)
+static void process_dpc_commands_at(struct rdp_core* dp, int from_rsp,
+                                    int64_t submitted, unsigned submitted_overhang)
 {
     uint32_t dp_pending;
     struct rdp_timing_sync sync = {0};
-    int64_t submitted = dp->mi->r4300->cp0.count_clock;
-    if (dp->dpc_regs[DPC_STATUS_REG] & DPC_STATUS_FREEZE)
-        return;
     if (dp->dpc_regs[DPC_CURRENT_REG] == dp->dpc_regs[DPC_END_REG])
         return;
 
     attach_timing(dp);
     dp_pending = dp->mi->regs[MI_INTR_REG] & MI_INTR_DP;
-    if (dp->instruction_timing && (from_rsp || dp->vi_regs)) {
-        unsigned submitted_overhang = 0;
-#if defined(HAVE_PARALLEL_RSP)
-        if (from_rsp) {
-            unsigned cycles = parallelRSPExecutedCycles();
-            submitted = dp->sp->slice_start_clock + rsp_count_ticks(cycles, dp->sp->slice_overhang);
-            submitted_overhang = rsp_count_overhang(cycles, dp->sp->slice_overhang);
-        }
-#endif
+    if (dp->instruction_timing && (from_rsp || dp->vi_regs || dp->timing.observe_fetch)) {
+        struct rdp_timing_bus bus = {0};
+        if (dp->sample_bus) dp->sample_bus(dp->bus_context, &bus);
+        dp->timing.bus = bus.active ? &bus : NULL;
+        dp->timing.rdram_commands = !(dp->dpc_regs[DPC_STATUS_REG] & DPC_STATUS_XBUS_DMEM_DMA);
         uint32_t begin = dp->dpc_regs[DPC_CURRENT_REG] & 0xfffff8;
         uint32_t end = dp->dpc_regs[DPC_END_REG] & 0xfffff8;
         const uint32_t ram_size = dp->timing.rdram_bytes;
@@ -218,6 +212,7 @@ static void process_dpc_commands(struct rdp_core* dp, int from_rsp)
             rdp_timing_words_sync_at(&dp->timing, source, count, submitted, submitted_overhang, &sync);
             at += count * 4;
         }
+        dp->timing.bus = NULL;
     }
     retire_counters(dp, dp->mi->r4300->cp0.count_clock * 4);
     framebuffer_prepare_gpu(&dp->fb);
@@ -279,16 +274,19 @@ static void process_dpc_commands(struct rdp_core* dp, int from_rsp)
                     !rdp_timing_vi_alternate_rows(dp->vi_regs, sync.fb_width);
                 if (dp->instruction_timing && !dp->mi->r4300->cache_timing &&
                     !unadjusted_rsp_fence) {
-                    /* Keep short fences close to the raster estimate.
-                     * Ramp up the allowance past 1.6 VI fields.
-                     * Bound the resulting delay by three fields while
-                     * preserving any longer raster deadline. */
+                    /* Preserve the calibrated allowance for progressive
+                     * framebuffer feedback below the ramp. Bound the adjusted
+                     * delay by three fields while preserving the raster deadline. */
+                    const int progressive_aa_fence = decoded_rsp_fence && sync.one_cycle_aa_image_read &&
+                        dp->vi_regs && (dp->vi_regs[VI_STATUS_REG] & 0x42u) == 2u;
                     uint64_t estimated_delay = (uint64_t)delay * 5 / 4;
                     uint32_t field_ticks = dp->timing.vi_field_ticks;
                     if (field_ticks) {
                         uint64_t ramp_start = (uint64_t)field_ticks * 8 / 5;
                         uint64_t excess = delay > ramp_start ? delay - ramp_start : 0;
-                        uint64_t ramped_delay = ((uint64_t)delay * 105 + excess * 175) / 100;
+                        uint64_t ramped_delay = delay + excess * 175 / 100;
+                        if (progressive_aa_fence)
+                            ramped_delay += delay / 20;
                         uint64_t field_limit = (uint64_t)field_ticks * 3;
                         if (estimated_delay > ramped_delay)
                             estimated_delay = ramped_delay;
@@ -302,11 +300,19 @@ static void process_dpc_commands(struct rdp_core* dp, int from_rsp)
                             if (vi_event) {
                                 uint32_t next_vi = *vi_event - cp0->regs[CP0_COUNT_REG];
                                 if (next_vi <= field_ticks) {
+                                    /* A sync pulse can carry an otherwise on-time
+                                     * raster across retrace. Avoid granting a full
+                                     * new field of allowance on that transition. */
+                                    if (sync.seen && delay >= next_vi) {
+                                        uint64_t previous_retrace = delay - (delay - next_vi) % field_ticks;
+                                        int64_t drain = sync.drain_deadline - cp0->count_clock;
+                                        if (drain <= 0 || (uint64_t)drain < previous_retrace)
+                                            estimated_delay = delay;
+                                    }
                                     uint32_t until_vi = delay < next_vi ? next_vi - delay :
                                         field_ticks - (delay - next_vi) % field_ticks;
-                                    /* Keep the fixed allowance on shorter work. A fence
-                                     * spanning at least one and a half fields can use
-                                     * the margin even before the allowance ramps up. */
+                                    /* Leave time to service longer RSP fences when
+                                     * the adjusted deadline nears retrace. */
                                     int long_rsp_fence = decoded_rsp_fence &&
                                         (uint64_t)delay * 2 >= (uint64_t)field_ticks * 3;
                                     uint32_t margin = long_rsp_fence ?
@@ -320,8 +326,7 @@ static void process_dpc_commands(struct rdp_core* dp, int from_rsp)
                     }
                     /* Calibrate the additional allowance for progressive scanout
                      * with one-cycle antialiased framebuffer feedback. */
-                    if (decoded_rsp_fence && sync.one_cycle_aa_image_read && dp->vi_regs &&
-                        (dp->vi_regs[VI_STATUS_REG] & 0x42u) == 2u)
+                    if (progressive_aa_fence)
                         estimated_delay = delay + (estimated_delay - delay) * 97 / 100;
                     delay = estimated_delay > UINT32_MAX ? UINT32_MAX : (uint32_t)estimated_delay;
                 }
@@ -335,6 +340,146 @@ static void process_dpc_commands(struct rdp_core* dp, int from_rsp)
     }
 }
 
+static void process_dpc_commands(struct rdp_core* dp, int from_rsp)
+{
+    if (dp->dpc_regs[DPC_STATUS_REG] & DPC_STATUS_FREEZE) return;
+    int64_t now = busy_now(dp, from_rsp);
+    process_dpc_commands_at(dp, from_rsp, (now + 3) / 4, (unsigned)-now & 3);
+}
+
+/* The shuffler requests ten words when its 32-word FIFO has room. */
+enum { DPC_BURST_WORDS = 10, DPC_FIFO_WORDS = 32, DPC_REQUEST_LIMIT = 22 };
+
+static void dpc_fifo_decode(void* opaque, int64_t release, unsigned words)
+{
+    struct rdp_core* dp = (struct rdp_core*)opaque;
+    /* The parser has accepted these words in the current DMA delivery.
+     * Outstanding pixel work can still delay FullSync and the busy counters,
+     * but its estimated deadline must not hold the parsed words in the FIFO. */
+    if (release > dp->dma_quarters) release = dp->dma_quarters;
+    while (words-- && dp->command_decoded < dp->command_count)
+        dp->command_release[dp->command_decoded++] = release;
+}
+
+static void dpc_fifo_retire(struct rdp_core* dp, int64_t now)
+{
+    unsigned read = 0;
+    while (read < dp->command_decoded && dp->command_release[read] <= now) ++read;
+    if (read) {
+        dp->command_count -= read;
+        dp->command_decoded -= read;
+        memmove(dp->command_release, dp->command_release + read,
+                dp->command_count * sizeof(dp->command_release[0]));
+    }
+    if (dp->command_count <= DPC_REQUEST_LIMIT) dp->dpc_regs[DPC_STATUS_REG] |= DPC_STATUS_CBUF_READY;
+    else dp->dpc_regs[DPC_STATUS_REG] &= ~DPC_STATUS_CBUF_READY;
+}
+
+static void dpc_latch_start(struct rdp_core* dp)
+{
+    uint32_t* regs = dp->dpc_regs;
+    regs[DPC_CURRENT_REG] = regs[DPC_START_REG];
+    dp->dma_end = regs[DPC_END_REG];
+    dp->dma_xbus = regs[DPC_STATUS_REG] & DPC_STATUS_XBUS_DMEM_DMA;
+    regs[DPC_STATUS_REG] &= ~(DPC_STATUS_END_VALID | DPC_STATUS_START_VALID);
+}
+
+static void dpc_dma_schedule(struct rdp_core* dp, int64_t due)
+{
+    struct cp0* cp0 = &dp->mi->r4300->cp0;
+    add_interrupt_event_count(cp0, DP_DMA_EVT, cp0->regs[CP0_COUNT_REG] +
+        (uint32_t)((due + 3) / 4 - cp0->count_clock));
+}
+
+static void dpc_dma_deliver(struct rdp_core* dp, unsigned beats)
+{
+    uint32_t* regs = dp->dpc_regs;
+    uint32_t end = regs[DPC_CURRENT_REG] + beats * 8;
+    dp->dma_beats -= beats;
+    int64_t start = dp->dma_quarters;
+    dp->dma_quarters += (int64_t)beats * 3;
+    if (end > dp->dma_end) end = dp->dma_end;
+    if (end <= regs[DPC_CURRENT_REG]) return;
+
+    uint32_t guest_end = regs[DPC_END_REG];
+    uint32_t guest_xbus = regs[DPC_STATUS_REG] & DPC_STATUS_XBUS_DMEM_DMA;
+    regs[DPC_END_REG] = end;
+    regs[DPC_STATUS_REG] = (regs[DPC_STATUS_REG] & ~DPC_STATUS_XBUS_DMEM_DMA) | dp->dma_xbus;
+    if (dp->instruction_timing) {
+        dp->command_count += (end - regs[DPC_CURRENT_REG]) / 8;
+        dp->timing.observe_fetch = dpc_fifo_decode;
+    }
+    process_dpc_commands_at(dp, dp->dma_from_rsp, (start + 3) / 4, (unsigned)-start & 3);
+    dp->timing.observe_fetch = NULL;
+    regs[DPC_CURRENT_REG] = end;
+    regs[DPC_END_REG] = guest_end;
+    regs[DPC_STATUS_REG] = (regs[DPC_STATUS_REG] & ~DPC_STATUS_XBUS_DMEM_DMA) | guest_xbus;
+}
+
+static void dpc_dma_advance(struct rdp_core* dp, int64_t now)
+{
+    uint32_t* regs = dp->dpc_regs;
+    struct cp0* cp0 = &dp->mi->r4300->cp0;
+    if (regs[DPC_STATUS_REG] & DPC_STATUS_FREEZE) return;
+
+    for (;;) {
+        if (dp->dma_beats) {
+            int64_t due = dp->dma_quarters + (int64_t)dp->dma_beats * 3;
+            if (due > now) {
+                if (now >= dp->dma_quarters + 3)
+                    dpc_dma_deliver(dp, (unsigned)((now - dp->dma_quarters) / 3));
+                if (!get_event(&cp0->q, DP_DMA_EVT)) dpc_dma_schedule(dp, due);
+                break;
+            }
+            remove_event(&cp0->q, DP_DMA_EVT);
+            dpc_dma_deliver(dp, dp->dma_beats);
+        }
+        if (regs[DPC_CURRENT_REG] >= dp->dma_end && (regs[DPC_STATUS_REG] & DPC_STATUS_END_VALID))
+            dpc_latch_start(dp);
+        if (regs[DPC_CURRENT_REG] >= dp->dma_end) {
+            regs[DPC_STATUS_REG] &= ~DPC_STATUS_DMA_BUSY;
+            dpc_fifo_retire(dp, now);
+            break;
+        }
+        if (dp->dma_quarters > now) {
+            if (!get_event(&cp0->q, DP_DMA_EVT)) dpc_dma_schedule(dp, dp->dma_quarters);
+            break;
+        }
+        dpc_fifo_retire(dp, dp->dma_quarters);
+        if (dp->command_count > DPC_REQUEST_LIMIT) {
+            unsigned need = dp->command_count - DPC_REQUEST_LIMIT;
+            dp->dma_quarters = dp->command_release[need - 1];
+            if (dp->dma_quarters > now) {
+                if (!get_event(&cp0->q, DP_DMA_EVT)) dpc_dma_schedule(dp, dp->dma_quarters);
+                break;
+            }
+            remove_event(&cp0->q, DP_DMA_EVT);
+            dpc_fifo_retire(dp, dp->dma_quarters);
+        }
+        uint32_t address = regs[DPC_CURRENT_REG];
+        unsigned beats = (dp->dma_end - address) / 8;
+        unsigned page = (2048 - (address & 2047)) / 8;
+        if (beats > page) beats = page;
+        dp->dma_beats = beats < DPC_BURST_WORDS ? beats : DPC_BURST_WORDS;
+    }
+}
+
+void rdp_dma_event(void* opaque)
+{
+    struct rdp_core* dp = (struct rdp_core*)opaque;
+    dpc_dma_advance(dp, busy_now(dp, 0));
+}
+
+static void dpc_dma_submit(struct rdp_core* dp, int from_rsp, int64_t now)
+{
+    if (dp->dpc_regs[DPC_STATUS_REG] & DPC_STATUS_DMA_BUSY) return;
+    if (dp->dpc_regs[DPC_CURRENT_REG] >= dp->dma_end) return;
+    dp->dma_from_rsp = from_rsp;
+    dp->dma_quarters = now;
+    dp->dpc_regs[DPC_STATUS_REG] |= DPC_STATUS_DMA_BUSY;
+    dpc_dma_advance(dp, now);
+}
+
 static void update_dpc_status(struct rdp_core* dp, uint32_t w, int from_rsp)
 {
     /* clear / set xbus_dmem_dma */
@@ -342,8 +487,9 @@ static void update_dpc_status(struct rdp_core* dp, uint32_t w, int from_rsp)
     if (w & DPC_SET_XBUS_DMEM_DMA) dp->dpc_regs[DPC_STATUS_REG] |= DPC_STATUS_XBUS_DMEM_DMA;
 
     /* clear / set freeze */
-    if (w & DPC_CLR_FREEZE)
+    if ((w & (DPC_CLR_FREEZE | DPC_SET_FREEZE)) == DPC_CLR_FREEZE)
     {
+        uint32_t frozen = dp->dpc_regs[DPC_STATUS_REG] & DPC_STATUS_FREEZE;
         dp->dpc_regs[DPC_STATUS_REG] &= ~DPC_STATUS_FREEZE;
 
         if (dp->do_on_unfreeze & DELAY_DP_INT)
@@ -353,9 +499,19 @@ static void update_dpc_status(struct rdp_core* dp, uint32_t w, int from_rsp)
         dp->do_on_unfreeze = 0;
 #ifdef __LIBRETRO__
 #endif
-        process_dpc_commands(dp, from_rsp);
+        if (dp->fb.rdram) {
+            int64_t now = busy_now(dp, from_rsp);
+            if (dp->dpc_regs[DPC_STATUS_REG] & DPC_STATUS_DMA_BUSY) {
+                if (frozen && dp->dma_quarters < now) dp->dma_quarters = now;
+                dpc_dma_advance(dp, now);
+            }
+            else dpc_dma_submit(dp, from_rsp, now);
+        } else process_dpc_commands(dp, from_rsp);
     }
-    if (w & DPC_SET_FREEZE) dp->dpc_regs[DPC_STATUS_REG] |= DPC_STATUS_FREEZE;
+    if ((w & (DPC_CLR_FREEZE | DPC_SET_FREEZE)) == DPC_SET_FREEZE) {
+        dp->dpc_regs[DPC_STATUS_REG] |= DPC_STATUS_FREEZE;
+        if (dp->fb.rdram) remove_event(&dp->mi->r4300->cp0.q, DP_DMA_EVT);
+    }
 
     /* clear / set flush */
     if (w & DPC_CLR_FLUSH) dp->dpc_regs[DPC_STATUS_REG] &= ~DPC_STATUS_FLUSH;
@@ -403,6 +559,8 @@ void init_rdp(struct rdp_core* dp,
     dp->sp = sp;
     dp->mi = mi;
     dp->vi_regs = NULL;
+    dp->sample_bus = NULL;
+    dp->bus_context = NULL;
     dp->instruction_timing = 1;
 #ifdef __LIBRETRO__
     dp->instruction_timing = renderer_component_timing();
@@ -423,6 +581,10 @@ void poweron_rdp(struct rdp_core* dp)
     dp->clock_offset = 0;
     dp->pipe_sync_deadline = 0;
     dp->pipe_sync_overhang = 0;
+    dp->dma_end = dp->dma_beats = dp->dma_xbus = dp->dma_from_rsp = 0;
+    dp->dma_quarters = 0;
+    dp->command_count = dp->command_decoded = 0;
+    memset(dp->command_release, 0, sizeof(dp->command_release));
     rdp_counters_reset(&dp->counters);
     memset(&dp->timing, 0, sizeof(dp->timing));
     dp->timing.right = dp->timing.bottom = 4095;
@@ -431,34 +593,32 @@ void poweron_rdp(struct rdp_core* dp)
 }
 
 
+static uint32_t read_dpc(struct rdp_core* dp, unsigned reg, int from_rsp)
+{
+    int64_t now = 0;
+    if (dp->fb.rdram && (reg == DPC_STATUS_REG || reg == DPC_CURRENT_REG)) {
+        now = busy_now(dp, from_rsp);
+        dpc_dma_advance(dp, now);
+        dpc_fifo_retire(dp, now);
+    }
+    if (reg == DPC_CLOCK_REG) dp->dpc_regs[reg] = dpc_clock_now(dp, from_rsp);
+    read_busy(dp, reg, from_rsp);
+    uint32_t value = dp->dpc_regs[reg];
+#ifdef RDP_TIMING_OBSERVE_READ
+    RDP_TIMING_OBSERVE_READ(reg, from_rsp, dp->mi->r4300->cp0.count_clock,
+        dp->timing.deadline, value);
+#endif
+    return value;
+}
+
 void read_dpc_regs(void* opaque, uint32_t address, uint32_t* value)
 {
-    struct rdp_core* dp = (struct rdp_core*)opaque;
-    uint32_t reg = dpc_reg(address);
-
-    if (reg == DPC_CLOCK_REG)
-        dp->dpc_regs[DPC_CLOCK_REG] = dpc_clock_now(dp, 0);
-
-    read_busy(dp, reg, 0);
-    *value = dp->dpc_regs[reg];
-#ifdef RDP_TIMING_OBSERVE_READ
-    RDP_TIMING_OBSERVE_READ(reg, 0, dp->mi->r4300->cp0.count_clock,
-        dp->timing.deadline, *value);
-#endif
+    *value = read_dpc(opaque, dpc_reg(address), 0);
 }
 
 void read_rsp_dpc_regs(void* opaque, uint32_t address, uint32_t* value)
 {
-    struct rdp_core* dp = (struct rdp_core*)opaque;
-    if (dpc_reg(address) == DPC_CLOCK_REG)
-        dp->dpc_regs[DPC_CLOCK_REG] = dpc_clock_now(dp, 1);
-    read_busy(dp, dpc_reg(address), 1);
-    *value = dp->dpc_regs[dpc_reg(address)];
-#if defined(RDP_TIMING_OBSERVE_READ) && defined(HAVE_PARALLEL_RSP)
-    RDP_TIMING_OBSERVE_READ(dpc_reg(address), 1, dp->sp->slice_start_clock +
-        rsp_count_ticks(parallelRSPExecutedCycles(), dp->sp->slice_overhang),
-        dp->timing.deadline, *value);
-#endif
+    *value = read_dpc(opaque, dpc_reg(address), 1);
 }
 
 static void write_dpc_regs_from(void* opaque, uint32_t address, uint32_t value, uint32_t mask, int from_rsp)
@@ -466,10 +626,17 @@ static void write_dpc_regs_from(void* opaque, uint32_t address, uint32_t value, 
     struct rdp_core* dp = (struct rdp_core*)opaque;
     uint32_t reg = dpc_reg(address);
 
+    int64_t now = 0;
+    if (dp->fb.rdram && (reg == DPC_START_REG || reg == DPC_END_REG || reg == DPC_STATUS_REG)) {
+        now = busy_now(dp, from_rsp);
+        dpc_dma_advance(dp, now);
+    }
+
     switch(reg)
     {
     case DPC_STATUS_REG:
         update_dpc_status(dp, value & mask, from_rsp);
+        return;
     case DPC_CURRENT_REG:
     case DPC_CLOCK_REG:
     case DPC_BUFBUSY_REG:
@@ -491,17 +658,20 @@ static void write_dpc_regs_from(void* opaque, uint32_t address, uint32_t value, 
     case DPC_END_REG:
         masked_write(&dp->dpc_regs[reg], value, mask);
         dp->dpc_regs[reg] &= 0x00fffff8;
-        if (dp->dpc_regs[DPC_STATUS_REG] & DPC_STATUS_START_VALID)
-        {
-            dp->dpc_regs[DPC_CURRENT_REG] = dp->dpc_regs[DPC_START_REG];
-            dp->dpc_regs[DPC_STATUS_REG] &= ~DPC_STATUS_START_VALID;
+        if (dp->dpc_regs[DPC_STATUS_REG] & DPC_STATUS_START_VALID) {
+            if (dp->fb.rdram && (dp->dpc_regs[DPC_STATUS_REG] & DPC_STATUS_DMA_BUSY))
+                dp->dpc_regs[DPC_STATUS_REG] |= DPC_STATUS_END_VALID;
+            else dpc_latch_start(dp);
+        } else {
+            dp->dma_end = dp->dpc_regs[DPC_END_REG];
         }
         if (!(dp->dpc_regs[DPC_STATUS_REG] & DPC_STATUS_FREEZE)) {
-            dp->dpc_regs[DPC_STATUS_REG] |= UINT32_C(0xa8);
+            dp->dpc_regs[DPC_STATUS_REG] |= DPC_STATUS_START_GCLK | DPC_STATUS_PIPE_BUSY;
             dp->pipe_sync_deadline = -1;
             dp->pipe_sync_overhang = 0;
+            if (dp->fb.rdram) dpc_dma_submit(dp, from_rsp, now);
+            else process_dpc_commands(dp, from_rsp);
         }
-        process_dpc_commands(dp, from_rsp);
         break;
     }
 }

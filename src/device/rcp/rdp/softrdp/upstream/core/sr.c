@@ -15,7 +15,8 @@
 #include <string.h>
 
 
-#define SR_STATE_SNAPSHOT_MAGIC 0x32535253u /* "SRS2" */
+#define SR_STATE_LEGACY_MAGIC 0x32535253u /* SRS2 */
+#define SR_STATE_SNAPSHOT_MAGIC 0x33535253u /* SRS3 */
 typedef struct sr_state_snapshot {
     uint32_t magic;
     uint32_t size;
@@ -25,6 +26,9 @@ typedef struct sr_state_snapshot {
     /* TMEM's bytes only, laid out exactly as the tmem_state the format was
      * defined with, so existing dumps keep loading. */
     _Alignas(64) uint8_t tmem[SR_TMEM_SIZE];
+    uint32_t cmd_words[SR_MAX_COMMAND_WORDS];
+    uint32_t cmd_words_loaded;
+    uint32_t cmd_current_address;
 } sr_state_snapshot;
 
 #define DP_STATUS_XBUS_DMA 0x001u
@@ -54,6 +58,9 @@ sr_result sr_save_state(const sr_context *ctx, void *data, size_t size)
     snapshot.vi_frame_count=ctx->vi_frame_count;
     memcpy(snapshot.copy_hidden_latch,ctx->memory.copy_hidden_latch,sizeof(ctx->memory.copy_hidden_latch));
     memcpy(snapshot.tmem, ctx->tmem.bytes, sizeof(snapshot.tmem));
+    snapshot.cmd_words_loaded = ctx->cmd_words_loaded;
+    snapshot.cmd_current_address = ctx->cmd_current_address;
+    memcpy(snapshot.cmd_words, ctx->cmd_words, ctx->cmd_words_loaded * sizeof(uint32_t));
     memcpy(data, &snapshot, sizeof(snapshot));
     return SR_OK;
 }
@@ -62,10 +69,13 @@ sr_result sr_load_state(sr_context *ctx, const void *data, size_t size)
 {
     if (!ctx || !data) return SR_ERROR_INVALID_ARGUMENT;
     sr_flush(ctx);
-    if (size != sizeof(sr_state_snapshot)) return SR_ERROR_INVALID_ARGUMENT;
-    sr_state_snapshot snapshot;
-    memcpy(&snapshot, data, sizeof(snapshot));
-    if (snapshot.magic != SR_STATE_SNAPSHOT_MAGIC || snapshot.size != sizeof(snapshot))
+    size_t legacy_size = offsetof(sr_state_snapshot, cmd_words);
+    if (size < legacy_size) return SR_ERROR_INVALID_ARGUMENT;
+    sr_state_snapshot snapshot = {0};
+    memcpy(&snapshot, data, legacy_size);
+    if (snapshot.magic == SR_STATE_SNAPSHOT_MAGIC && snapshot.size == sizeof(snapshot) &&
+        size >= sizeof(snapshot)) memcpy(&snapshot, data, sizeof(snapshot));
+    else if (snapshot.magic != SR_STATE_LEGACY_MAGIC || snapshot.size != legacy_size)
         return SR_ERROR_INVALID_ARGUMENT;
     ctx->rdp = snapshot.rdp;
 #if SOFTRDP_SCALE > 1
@@ -87,6 +97,18 @@ sr_result sr_load_state(sr_context *ctx, const void *data, size_t size)
     memcpy(ctx->memory.copy_hidden_latch,snapshot.copy_hidden_latch,sizeof(ctx->memory.copy_hidden_latch));
     ctx->vi_plan_prepared=false;
     memcpy(ctx->tmem.bytes, snapshot.tmem, sizeof(snapshot.tmem));
+    ctx->cmd_words_loaded = 0;
+    if (snapshot.cmd_words_loaded && snapshot.cmd_words_loaded < SR_MAX_COMMAND_WORDS) {
+        unsigned op = (snapshot.cmd_words[0] >> 24) & 63;
+        unsigned count = rdp_command_word_count((rdp_command_id)op);
+        if (snapshot.cmd_words_loaded < count && count <= SR_MAX_COMMAND_WORDS) {
+            ctx->cmd_id = (uint8_t)op;
+            ctx->cmd_word_count = count;
+            ctx->cmd_current_address = snapshot.cmd_current_address;
+            ctx->cmd_words_loaded = snapshot.cmd_words_loaded;
+            memcpy(ctx->cmd_words, snapshot.cmd_words, snapshot.cmd_words_loaded * sizeof(uint32_t));
+        }
+    }
     tmem_palette_refresh(&ctx->tmem);
     ctx->fb_z_update = ctx->rdp.other_modes.z_update;
     ctx->fb_z_compare = ctx->rdp.other_modes.z_compare;

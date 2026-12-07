@@ -67,7 +67,7 @@ static inline int rdp_timing_adapter_valid(const struct rdp_timing_adapter *a)
         t->fb_width <= 1024 && t->tex_width <= 1024 && t->scissor_field <= 3 &&
         t->left <= 4095 && t->top <= 4095 && t->right <= 4095 && t->bottom <= 4095 &&
         (t->fb_address | t->tex_address | t->z_address) < 0x1000000u &&
-        t->atomic_primitive <= 1 && t->reject <= 1 &&
+        t->atomic_primitive <= 1 && t->reject <= 1 && t->sync_overlap <= RDP_TIMING_SYNC_OVERLAP_CLOCKS &&
         (!t->pos || (t->length == rdp_timing_packet_words(t->words[0]) && t->pos < t->length));
 }
 
@@ -85,6 +85,9 @@ static inline int rdp_timing_adapter_after_load(struct rdp_timing_adapter *a,
     rdp_timing_adapter_set_vi(a, NULL, 0, 0);
     a->timing.vi_elapsed = 0;
     a->timing.span_fraction = 0;
+    a->timing.bus = NULL;
+    a->timing.delivery_clocks = 0;
+    a->timing.rdram_commands = 0;
     a->timing.validate_uniform_ram = 0;
     for (i = 0; i < 8; ++i) {
         struct rdp_uniform_depth *u = &a->timing.uniform[i];

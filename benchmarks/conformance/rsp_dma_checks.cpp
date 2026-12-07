@@ -140,5 +140,40 @@ int main()
     assert(rdram[edge + 2] == 0x76543210);
     parallelRSPSetRdramSize(0x800000);
     parallelRSPSetDmaCallbacks(nullptr, nullptr, nullptr);
+
+    struct scheduled_read {
+        CPUState& sp;
+        unsigned start = 0;
+        unsigned end = 0;
+        bool imem = false;
+    } read{sp};
+    parallelRSPSetDmaScheduler(&read,
+        [](void* opaque, unsigned cycles) -> int {
+            auto& request = *static_cast<scheduled_read*>(opaque);
+            assert(cycles == request.end && cycles - request.start == 9);
+            *request.sp.cp0.cr[CP0_REGISTER_DMA_BUSY] = 0;
+            (request.imem ? request.sp.imem : request.sp.dmem)[0] = 0xabc01234;
+            return request.imem;
+        },
+        [](void*, unsigned reg, uint32_t value) {
+            assert(reg == CP0_REGISTER_DMA_READ_LENGTH && value == 7);
+            return 0;
+        },
+        [](void* opaque, unsigned start, unsigned end) {
+            auto& request = *static_cast<scheduled_read*>(opaque);
+            request.start = start;
+            request.end = end;
+            *request.sp.cp0.cr[CP0_REGISTER_DMA_BUSY] = 1;
+        });
+    sp.cycle_limit = sp.cycles + 100;
+    sp.sr[1] = 7;
+    // The next instruction can access DMEM or execute the newly loaded IMEM.
+    assert(RSP_MTC0(&sp, CP0_REGISTER_DMA_READ_LENGTH, 1) == MODE_CONTINUE);
+    assert(dmem[0] == 0xabc01234 && !registers[CP0_REGISTER_DMA_BUSY]);
+    read.imem = true;
+    sp.dirty_blocks = 0;
+    assert(RSP_MTC0(&sp, CP0_REGISTER_DMA_READ_LENGTH, 1) == MODE_CHECK_FLAGS);
+    assert(imem[0] == 0xabc01234 && sp.dirty_blocks);
+    parallelRSPSetDmaScheduler(nullptr, nullptr, nullptr, nullptr);
     std::puts("RSP DMA: clocks, strides, IMEM invalidation, SP wrap and RDRAM bounds passed.");
 }

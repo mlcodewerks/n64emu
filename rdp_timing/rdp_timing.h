@@ -28,6 +28,20 @@
 #define RDP_TIMING_STATE_OFFSET 4000
 
 #define RDP_RASTER_STATE_OFFSET 18432u
+enum { RDP_TIMING_ALPHA_MODE_VALID = 0x200u, RDP_TIMING_ALPHA_MODE_MASK = 0x130u };
+/* Order of DMA grants when several clients are ready together. */
+enum rdp_timing_bus_client {
+    RDP_BUS_VI, RDP_BUS_SI, RDP_BUS_AI, RDP_BUS_REFRESH, RDP_BUS_PI,
+    RDP_BUS_MI, RDP_BUS_SP, RDP_BUS_COMMAND, RDP_BUS_SPAN
+};
+struct rdp_timing_bus_window {
+    uint64_t begin, end;
+    uint32_t period, busy; /* All values are in quarter COUNT ticks. */
+};
+struct rdp_timing_bus {
+    struct rdp_timing_bus_window client[RDP_BUS_SPAN];
+    unsigned active;
+};
 struct rdp_uniform_depth { uint32_t address, width, height, z, valid; };
 struct rdp_timing {
     int64_t deadline;
@@ -39,9 +53,11 @@ struct rdp_timing {
     uint32_t fb_width, fb_address, scissor_field;
     /* Quarter COUNT ticks by which the rounded deadline exceeds real work. */
     uint32_t clock_overhang;
+    uint32_t sync_overlap;
     uint32_t z_address, atomic_primitive;
     uint32_t primitive_color, environment_color, blend_color, fill_color;
     uint32_t combine_hi, combine_lo, primitive_depth, reject;
+    uint32_t alpha_modes;
     struct rdp_uniform_depth uniform[8];
     void (*observe_busy)(void *, int64_t, int64_t, unsigned);
     void *busy_context;
@@ -54,21 +70,75 @@ struct rdp_timing {
     uint64_t vi_elapsed;
     uint32_t span_fraction; /* Submission-local Q8 remainder; never serialized. */
     uint32_t overlap_span_startup; /* Derived fast timing profile; never serialized. */
+    const struct rdp_timing_bus *bus;
+    uint64_t delivery_clocks;
+    unsigned rdram_commands;
+    void (*observe_fetch)(void *, int64_t, unsigned);
 };
+
+/* Move a request through the free portions of the captured bus schedule.
+ * Coincident reservations block the bus once. VI scanout is already
+ * accounted for by the phase-aware span model. */
+static inline uint64_t rdp_timing_bus_service(const struct rdp_timing *t,
+    enum rdp_timing_bus_client client, uint64_t offset, uint64_t clocks, int refresh)
+{
+    if (!clocks || !t->bus || t->deadline < 0 || t->deadline > INT64_MAX / 4)
+        return clocks;
+    unsigned active = t->bus->active & ((1u << client) - 1);
+    if (client == RDP_BUS_SPAN) active &= ~(1u << RDP_BUS_VI);
+    if (!refresh) active &= ~(1u << RDP_BUS_REFRESH);
+    if (!active) return clocks;
+    uint64_t first = (uint64_t)t->deadline * 4 + offset * 3;
+    if (first < t->clock_overhang) return clocks;
+    first -= t->clock_overhang;
+    uint64_t now = first, remaining = clocks * 3;
+    while (remaining) {
+        uint64_t next = now + remaining, blocked = now;
+        for (unsigned i = 0; i < (unsigned)client; ++i) {
+            if (!(active & (1u << i))) continue;
+            const struct rdp_timing_bus_window *window = &t->bus->client[i];
+            if (!window->period || now >= window->end) continue;
+            uint64_t start = window->begin;
+            if (now >= start) {
+                uint64_t phase = (now - start) % window->period;
+                if (phase < window->busy) {
+                    uint64_t end = now + window->busy - phase;
+                    if (end > window->end) end = window->end;
+                    if (blocked < end) blocked = end;
+                    continue;
+                }
+                start = now + window->period - phase;
+            }
+            if (start < next && start < window->end) next = start;
+        }
+        if (blocked > now) {
+            now = blocked;
+        } else {
+            remaining -= next - now;
+            now = next;
+        }
+    }
+    return (now - first + 2) / 3;
+}
 
 /* Command-derived uniform regions are proofs, not samples from GPU-stale
  * RDRAM. CPU/DMA and overlapping raster writes invalidate them. Unknown or
  * partially overwritten regions retain conservative work. */
 static inline void rdp_timing_invalidate_range(struct rdp_timing *t, uint32_t address, uint64_t bytes)
 {
-    address &= 0xffffffu;
-    uint64_t end_write = (uint64_t)address + bytes;
+    if (!bytes) return;
+    /* RDP writes can wrap at the installed RDRAM size. Proofs name storage,
+     * including when a write reaches it through an aliased address. */
+    uint32_t space = t->rdram_bytes;
+    if (!space || space > 0x1000000u || (space & (space - 1))) space = 0x1000000u;
+    address &= space - 1;
+    uint64_t end_write = (uint64_t)address + (bytes < space ? bytes : space);
     for (unsigned i = 0; i < 8; ++i) {
         struct rdp_uniform_depth *u = &t->uniform[i];
         uint64_t end = (uint64_t)u->address + (uint64_t)u->width * u->height * 2;
-        if (u->valid && (bytes >= 0x1000000 ||
+        if (u->valid && (bytes >= space ||
             (address < end && u->address < end_write) ||
-            (end_write > 0x1000000 && u->address < end_write - 0x1000000))) u->valid = 0;
+            (end_write > space && u->address < end_write - space))) u->valid = 0;
     }
 }
 static inline uint32_t rdp_timing_decompress_z(uint32_t packed)
@@ -107,8 +177,18 @@ static inline int rdp_timing_alpha_result(const struct rdp_timing *t)
 {
     if (!(t->modes & 1)) return 0;
     if (t->modes & (2u | 0x3000u)) return -1;
-    unsigned a = (t->combine_lo >> 21) & 7, b = (t->combine_lo >> 3) & 7;
-    unsigned c = (t->combine_lo >> 18) & 7, d = t->combine_lo & 7;
+    unsigned threshold = t->blend_color & 255;
+    if (!threshold) return 0;
+    /* Two-cycle compare sees cycle zero of the next pixel. A uniform
+     * result is independent of which pixel supplied it. Chroma key can
+     * override the final-cycle alpha used in one-cycle mode. */
+    int two_cycle = t->cycle_type == 1;
+    if (!two_cycle && (t->alpha_modes & 0x300u) != RDP_TIMING_ALPHA_MODE_VALID)
+        return -1;
+    unsigned a = two_cycle ? (t->combine_hi >> 12) & 7 : (t->combine_lo >> 21) & 7;
+    unsigned b = (t->combine_lo >> (two_cycle ? 12 : 3)) & 7;
+    unsigned c = two_cycle ? (t->combine_hi >> 9) & 7 : (t->combine_lo >> 18) & 7;
+    unsigned d = (t->combine_lo >> (two_cycle ? 9 : 0)) & 7;
     if (a != b && c != 7) return -1;
     unsigned alpha;
     if (d == 3) alpha = t->primitive_color & 255;
@@ -116,7 +196,9 @@ static inline int rdp_timing_alpha_result(const struct rdp_timing *t)
     else if (d == 6) alpha = 255;
     else if (d == 7) alpha = 0;
     else return -1;
-    return alpha < (t->blend_color & 255);
+    unsigned max_dither = (t->alpha_modes & 0x30u) == 0x30u ? 0 : 7;
+    if (alpha >= threshold) return 0;
+    return alpha + max_dither < threshold ? 1 : -1;
 }
 static inline int rdp_timing_depth_result(struct rdp_timing *t, unsigned x1, unsigned y1)
 {
@@ -304,8 +386,12 @@ static inline int rdp_timing_vi_alternate_rows(const uint32_t *vi, unsigned fb_w
  * simulated. Vertical phase and source-row banking follow programmed VI. */
 static inline uint64_t rdp_timing_vi_service(const struct rdp_timing *t, struct rdp_timing_vi *vi,
     uint64_t bus, uint64_t overlap, uint64_t color, uint64_t depth, unsigned color_stream,
-    unsigned depth_stream, unsigned depth_write)
+    unsigned depth_stream, unsigned depth_write, int refresh)
 {
+    if (t->bus && bus > overlap) {
+        uint64_t service = rdp_timing_bus_service(t, RDP_BUS_SPAN, t->vi_elapsed, bus - overlap, refresh);
+        bus = service + overlap;
+    }
     if (!bus || !vi->period) return bus - overlap;
     uint64_t phase = rdp_timing_vi_phase(vi, t->vi_elapsed, 0, 0);
     uint64_t remaining = bus - overlap, elapsed = 0, credit = 0;
@@ -344,7 +430,7 @@ static inline uint64_t rdp_timing_vi_bus(const struct rdp_timing *t, struct rdp_
     uint64_t bus, uint64_t color, uint64_t depth, unsigned color_stream, unsigned depth_stream,
     unsigned depth_write)
 {
-    return rdp_timing_vi_service(t, vi, bus, 0, color, depth, color_stream, depth_stream, depth_write);
+    return rdp_timing_vi_service(t, vi, bus, 0, color, depth, color_stream, depth_stream, depth_write, 0);
 }
 
 /* Estimate a 16-byte color buffer: eight RGBA16 or four RGBA32 pixels.
@@ -511,6 +597,11 @@ static inline uint64_t rdp_timing_buffered_vi(struct rdp_timing *t, struct rdp_t
     uint64_t work, unsigned profile, uint64_t color, uint64_t depth,
     unsigned color_live, unsigned depth_live)
 {
+    if (t->bus && (color_live || depth_live)) {
+        uint64_t clocks = (work + 255) / 256;
+        uint64_t service = rdp_timing_bus_service(t, RDP_BUS_SPAN, t->vi_elapsed, clocks, 0);
+        work += (service - clocks) * 256;
+    }
     if (!vi->period) return work;
     unsigned op = (t->words[0] >> 24) & 63u;
     /* With ordinary vertical stepping the color-only estimate covers
@@ -593,7 +684,8 @@ static inline unsigned rdp_timing_span_startup(const struct rdp_timing *t, int m
         return 4u + 2u * t->cycle_type;
 
     unsigned op = (t->words[0] >> 24) & 63;
-    if (t->atomic_primitive || op < 8 || op > 15 || t->vi_elapsed <= t->length / 2)
+    if (t->atomic_primitive || op < 8 || op > 15 ||
+        t->vi_elapsed <= t->length / 2 || t->vi_elapsed <= t->delivery_clocks)
         return 15u;
 
     /* Both profiles use the same video-calibrated startup when 16-bit
@@ -775,7 +867,8 @@ static inline uint64_t rdp_timing_buffered_span(struct rdp_timing *t, struct rdp
      * this overlap in its store startup estimate. */
     if (!t->cycle_type && op == 0x0e && profile == 4 && pixels <= 8 &&
         !t->atomic_primitive && !t->overlap_span_startup &&
-        t->vi_elapsed > t->length / 2 && (t->modes & 0x4040u) == 0x4000u &&
+        t->vi_elapsed > t->length / 2 && t->vi_elapsed > t->delivery_clocks &&
+        (t->modes & 0x4040u) == 0x4000u &&
         rdp_timing_vi_alternate_rows(t->vi_regs, t->fb_width))
         startup -= 2;
     /* Short textured Z triangles without shade or AA still wait for
@@ -818,6 +911,9 @@ static inline uint64_t rdp_timing_buffered_span(struct rdp_timing *t, struct rdp
     return q>>8;
 }
 
+/* The edge walker visits states 0 through 8 for each row. */
+enum { RDP_TIMING_EDGE_SPAN_CLOCKS = 9 };
+
 /* RDRAM transfers use estimated 16-byte color-buffer segments (eight RGBA16
  * or four RGBA32 pixels). RGBA32 segmentation is a capacity extrapolation,
  * not a measured hardware buffer size. Charge bus
@@ -830,7 +926,13 @@ static inline uint64_t rdp_timing_buffered_span(struct rdp_timing *t, struct rdp
  * command-derived rejection suppresses stores while retaining earlier reads. */
 static inline uint64_t rdp_timing_span(struct rdp_timing* t, struct rdp_timing_vi *vi, int y, int left, int right)
 {
-    if (right <= left || !rdp_timing_keeps_row(t, y)) return 0;
+    if (right <= left) return 0;
+    if (!rdp_timing_keeps_row(t, y)) {
+        if (t->cycle_type < 2) return 0;
+        /* Field scissoring suppresses stores while the edge walker advances. */
+        t->vi_elapsed += RDP_TIMING_EDGE_SPAN_CLOCKS;
+        return RDP_TIMING_EDGE_SPAN_CLOCKS;
+    }
     uint64_t pixels = (unsigned)(right - left);
     uint64_t bits_per_pixel = 4u << (t->fb_size & 3);
     uint64_t first = (uint64_t)t->fb_address * 8 +
@@ -838,11 +940,12 @@ static inline uint64_t rdp_timing_span(struct rdp_timing* t, struct rdp_timing_v
     uint64_t color = rdp_timing_bus_words(first, pixels * bits_per_pixel);
     if (t->cycle_type >= 2) {
         uint64_t work = rdp_timing_vi_bus(t, vi, color, first, 0, 1, 0, 0);
+        /* The edge walk overlaps the copy pipeline and RDRAM store service. */
+        if (work < RDP_TIMING_EDGE_SPAN_CLOCKS) work = RDP_TIMING_EDGE_SPAN_CLOCKS;
         if (t->cycle_type == 2) {
-            /* Copy can emit four 16-bit or two 32-bit texels per clock.
-             * Unaligned writes may take more beats than the TMEM pipeline. */
-            unsigned pixels_per_clock = t->fb_size == 3 ? 2 : 4;
-            uint64_t copy_clocks = (pixels + pixels_per_clock - 1) / pixels_per_clock;
+            /* The copy pipeline processes four texels per step. The store
+             * estimate separately accounts for framebuffer size and alignment. */
+            uint64_t copy_clocks = (pixels + 3) / 4;
             if (work < copy_clocks) work = copy_clocks;
         }
         t->vi_elapsed += work;
@@ -910,7 +1013,7 @@ static inline uint64_t rdp_timing_span(struct rdp_timing* t, struct rdp_timing_v
         (((first + (pixels - 1) * bits_per_pixel) >> 23) != (first >> 23) ||
         ((depth + (pixels - 1) * 16) >> 23) != (depth >> 23))) bank_overlap = 0;
     bus = rdp_timing_vi_service(t, vi, bus, bank_overlap, first, depth, color_write || color_read,
-        depth_read || depth_write, depth_write);
+        depth_read || depth_write, depth_write, 0);
     uint64_t raster = pixels * (t->cycle_type + 1);
     /* Effective buffered-read floor calibrated against Thar0's 320x240
      * RGBA16 rejection cases with VI off. At eight pixels per buffer the
@@ -982,7 +1085,8 @@ static inline uint64_t rdp_timing_rectangle(struct rdp_timing* t,
     rdp_timing_vi_init(&vi, t);
     unsigned period = 16u >> (t->fb_size & 3);
     unsigned rows = y1 - y0;
-    if (t->cycle_type >= 2 && rows > period) {
+    const unsigned external = t->bus ? t->bus->active & ~((1u << RDP_BUS_VI) | (1u << RDP_BUS_REFRESH)) : 0;
+    if (t->cycle_type >= 2 && rows > period && !external) {
         uint64_t blank_clocks = UINT64_MAX;
         if (vi.period) {
             uint64_t phase = rdp_timing_vi_phase(&vi, t->vi_elapsed, 0, 0);
@@ -1041,29 +1145,39 @@ static inline void rdp_timing_edge_bounds(int64_t a, int64_t b, int64_t da, int6
     }
 }
 
-/* A load issues whole TMEM words. The source range can cross a RDRAM row
+/* A load issues whole TMEM words in aligned 64-byte memory requests. The
+ * full-burst cadence includes read response latency and the request handoff.
+ * A source range can cross a RDRAM row
  * before the last word is complete, and each tile row restarts at its own
  * source stride. Model the memory side separately from TMEM throughput. */
-static inline uint64_t rdp_timing_load(struct rdp_timing *t, unsigned op)
+static inline uint64_t rdp_timing_load(struct rdp_timing *t, unsigned op, int queued)
 {
     unsigned sl = (t->words[0] >> 12) & 4095, tl = t->words[0] & 4095;
     unsigned sh = (t->words[1] >> 12) & 4095, th = t->words[1] & 4095;
+    if (sh < sl) return 0;
     if (op == 0x33) {
+        if (sh - sl >= 2048) return 0;
         tl &= 1023;
         th = tl; /* The low field in LoadBlock is DXT, not a final row. */
     } else {
+        if (th < tl) return 0;
         sl >>= 2; tl >>= 2; sh >>= 2; th >>= 2;
     }
-    if (sh < sl || th < tl) return 0;
-    unsigned texels = (sh - sl + 1) & 4095;
-    if (!texels) return 0;
+    unsigned texels = sh - sl + 1;
     unsigned palette = op == 0x30 && t->tex_size == 2;
     unsigned texels_per_step = t->tex_size ? 16u >> t->tex_size : 4;
     if (palette) texels_per_step = 1;
     unsigned steps = (texels + texels_per_step - 1) / texels_per_step;
+    unsigned row_clocks = steps;
+    if (row_clocks < RDP_TIMING_EDGE_SPAN_CLOCKS)
+        row_clocks = RDP_TIMING_EDGE_SPAN_CLOCKS;
     unsigned bytes = steps * (palette ? 2 : t->tex_size ? 8 : 1);
     uint64_t start = t->vi_elapsed;
-    uint64_t previous = UINT64_MAX;
+    uint32_t open_row[16];
+    unsigned active_banks = 0;
+    /* Expose the measured handoff for an idle load. Queued raster work can
+     * overlap most of that latency, as can the fast timing profile. */
+    const unsigned handoff = queued || t->overlap_span_startup ? 2 : 18;
     struct rdp_timing_vi vi;
     rdp_timing_vi_init(&vi, t);
     for (unsigned row = tl; row <= th; ++row) {
@@ -1077,30 +1191,47 @@ static inline uint64_t rdp_timing_load(struct rdp_timing *t, unsigned op)
             uint64_t physical = address & 0xffffffu;
             uint64_t next = (address | 2047u) + 1;
             if (next > end) next = end;
-            unsigned setup = previous == UINT64_MAX ? 5 :
-                (previous >> 11) == (physical >> 11) ? 0 :
-                (previous >> 20) == (physical >> 20) ? 3 : 5;
-            t->vi_elapsed += rdp_timing_vi_bus(t, &vi, (next - address) / 8 + setup,
-                physical * 8, 0, 1, 0, 0);
-            previous = physical + next - address - 8;
+            unsigned bank = (unsigned)(physical >> 20);
+            unsigned row_id = (unsigned)(physical >> 11);
+            unsigned setup = !(active_banks & (1u << bank)) || open_row[bank] != row_id ? 5 : 0;
+            active_banks |= 1u << bank;
+            open_row[bank] = row_id;
+            uint64_t bursts = (next + 63) / 64 - address / 64;
+            uint64_t clocks = (next - address) / 8 + bursts * handoff + setup;
+            /* Only the new burst model accounts for refresh separately.
+             * The calibrated span costs already include refresh. */
+            t->vi_elapsed += rdp_timing_vi_service(t, &vi, clocks, 0, physical * 8, 0, 1, 0, 0, 1);
             address = next;
         }
-        if (t->vi_elapsed - row_start < steps)
-            t->vi_elapsed = row_start + steps;
+        if (t->vi_elapsed - row_start < row_clocks)
+            t->vi_elapsed = row_start + row_clocks;
     }
     return t->vi_elapsed - start;
 }
+
+enum {
+    RDP_TIMING_SYNC_LOAD_CLOCKS = 22,
+    RDP_TIMING_SYNC_TILE_CLOCKS = 30,
+    RDP_TIMING_SYNC_PIPE_CLOCKS = 47,
+    RDP_TIMING_SYNC_DECODE_CLOCKS = 3,
+    RDP_TIMING_FULLSYNC_STROBE_CLOCKS = 42,
+    RDP_TIMING_FULLSYNC_RELEASE_CLOCKS = 2,
+    RDP_TIMING_SYNC_OVERLAP_CLOCKS = 49
+};
 
 /* Native raster work, independent of host rendering speed/upscaling. Costs
  * follow the documented 1/2-cycle pixel and 64-bit fill/copy throughputs.
  * Edge/coverage and RDRAM arbitration remain estimates, not a cycle-accurate
  * rasterizer. A packet can arrive over several DPC END writes. */
-static inline uint64_t rdp_timing_clocks(struct rdp_timing* t)
+static inline uint64_t rdp_timing_clocks_queued(struct rdp_timing* t, int queued)
 {
     const uint32_t* w = t->words;
     unsigned op = (w[0] >> 24) & 63;
     uint64_t work = 0;
-    t->vi_elapsed = t->length / 2;
+    t->delivery_clocks = t->length / 2;
+    if (t->rdram_commands)
+        t->delivery_clocks = rdp_timing_bus_service(t, RDP_BUS_COMMAND, 0, t->delivery_clocks, 0);
+    t->vi_elapsed = t->delivery_clocks;
     t->span_fraction = 0;
     t->reject = 0;
     if (op == 0x3a) t->primitive_color = w[1];
@@ -1112,6 +1243,7 @@ static inline uint64_t rdp_timing_clocks(struct rdp_timing* t)
     if (op == 0x2f) {
         t->cycle_type = (w[0] >> 20) & 3; t->modes = w[1];
         t->atomic_primitive = (w[0] >> 23) & 1;
+        t->alpha_modes = RDP_TIMING_ALPHA_MODE_VALID | (w[0] & RDP_TIMING_ALPHA_MODE_MASK);
     }
     if (op == 0x3e) t->z_address = w[1] & 0xffffff;
     if (op == 0x3f) {
@@ -1129,8 +1261,8 @@ static inline uint64_t rdp_timing_clocks(struct rdp_timing* t)
         t->right = (w[1] >> 12) & 4095; t->bottom = w[1] & 4095;
         t->scissor_field = (w[1] >> 24) & 3;
     }
-    if (op >= 8 && op <= 15) {
-        t->reject = rdp_timing_alpha_result(t) == 1;
+    if (op >= 8 && op <= 15 && t->right > t->left && t->bottom > t->top) {
+        t->reject = t->cycle_type < 2 && rdp_timing_alpha_result(t) == 1;
         int yh = rdp_timing_signed(w[1], 14), ym = rdp_timing_signed(w[1] >> 16, 14);
         int yl = rdp_timing_signed(w[0], 14);
         int first = yh >> 2, last = (yl + 3) >> 2;
@@ -1154,7 +1286,8 @@ static inline uint64_t rdp_timing_clocks(struct rdp_timing* t)
         struct rdp_timing_vi vi;
         if (first < last) rdp_timing_vi_init(&vi, t);
         for (int y = first; y < last; ++y) {
-            if (!rdp_timing_keeps_row(t, y)) continue;
+            int keep_row = rdp_timing_keeps_row(t, y);
+            if (!keep_row && t->cycle_type < 2) continue;
             /* The rasterizer visits the union of all four quarter-row edges,
              * including its last pixel even when that pixel has zero coverage.
              * A midpoint sample drops work on thin or steep triangles. */
@@ -1176,7 +1309,7 @@ static inline uint64_t rdp_timing_clocks(struct rdp_timing* t)
             if (left < (int64_t)(t->left >> 2)) left = t->left >> 2;
             if (right > (int64_t)((t->right + 3) >> 2)) right = (t->right + 3) >> 2;
             if (right > left) {
-                RDP_TIMING_OBSERVE_SPAN(t, right-left, 1);
+                if (keep_row) RDP_TIMING_OBSERVE_SPAN(t, right-left, 1);
                 work += rdp_timing_span(t, &vi, y, (int)left, (int)right);
             }
         }
@@ -1201,16 +1334,18 @@ static inline uint64_t rdp_timing_clocks(struct rdp_timing* t)
             int depth = rdp_timing_depth_result(t, x1, (bottom + 3) >> 2);
             t->reject = t->cycle_type < 2 && (alpha == 1 || depth == 1);
             work = rdp_timing_rectangle(t, x0, top >> 2, x1, (bottom + 3) >> 2);
-            uint64_t bytes = (uint64_t)t->fb_width * ((bottom + 3) >> 2) * (4u << t->fb_size) / 8;
-            if (!t->reject) rdp_timing_invalidate_range(t, t->fb_address, bytes);
+            /* The scissor can extend beyond the programmed row stride. */
+            uint64_t end_pixel = (uint64_t)t->fb_width * (((bottom + 3) >> 2) - 1) + x1;
+            if (rows && !t->reject)
+                rdp_timing_invalidate_range(t, t->fb_address, (end_pixel * (4u << t->fb_size) + 7) / 8);
             if (t->cycle_type == 3 && t->fb_size == 2 && !left && !top &&
                 !(t->scissor_field & 2) && !(bottom & 3) &&
                 (unsigned)x1 == t->fb_width && !(t->fill_color & 3) &&
                 (t->fill_color >> 16) == (t->fill_color & 0xffff))
                 rdp_timing_record_uniform(t, t->fb_address, t->fb_width, (bottom + 3) >> 2,
                     rdp_timing_decompress_z(t->fill_color));
-            if (t->cycle_type < 2 && (t->modes & 0x24u) == 0x24u && !t->reject) {
-                rdp_timing_invalidate_range(t, t->z_address, (uint64_t)t->fb_width * ((bottom + 3) >> 2) * 2);
+            if (rows && t->cycle_type < 2 && (t->modes & 0x24u) == 0x24u && !t->reject) {
+                rdp_timing_invalidate_range(t, t->z_address, end_pixel * 2);
                 if (!left && !top && !(t->scissor_field & 2) && !((right | bottom) & 3) &&
                     !(t->modes & (8u | 0x3000u)) &&
                     (unsigned)x1 == t->fb_width && alpha == 0 && depth == 0 &&
@@ -1220,13 +1355,15 @@ static inline uint64_t rdp_timing_clocks(struct rdp_timing* t)
             }
         }
     }
-    if (op >= 8 && op <= 15 && !t->reject) {
-        rdp_timing_invalidate_range(t, t->fb_address, (uint64_t)t->fb_width * ((t->bottom + 3) >> 2) * (4u << t->fb_size) / 8);
-        if (t->modes & 0x20) rdp_timing_invalidate_range(t, t->z_address,
-            (uint64_t)t->fb_width * ((t->bottom + 3) >> 2) * 2);
+    if (op >= 8 && op <= 15 && work && !t->reject) {
+        uint64_t end_pixel = (uint64_t)t->fb_width * (((t->bottom + 3) >> 2) - 1) + ((t->right + 3) >> 2);
+        rdp_timing_invalidate_range(t, t->fb_address, (end_pixel * (4u << t->fb_size) + 7) / 8);
+        if (t->cycle_type < 2 && (t->modes & 0x20) && ((op & 1) || (t->modes & 4)))
+            rdp_timing_invalidate_range(t, t->z_address, end_pixel * 2);
     }
     if (op == 0x30 || op == 0x33 || op == 0x34)
-        work = rdp_timing_load(t, op);
+        work = rdp_timing_load(t, op, queued);
+    if (!work) t->reject = 0;
     /* No-memory alpha failure: 4/6 clocks per span plus eleven drain clocks.
      * Including the rectangle delivery clock gives the measured twelve-clock
      * primitive overhead, independently of width, height or ROM identity. */
@@ -1235,15 +1372,21 @@ static inline uint64_t rdp_timing_clocks(struct rdp_timing* t)
         ((op >= 8 && op <= 15) || op == 0x24 || op == 0x25 || op == 0x36))
         work += 35; /* SDK specifies 30-40 idle clocks per primitive. */
     /* Pipeline synchronization has a cost even for an empty display list. */
-    if (op == 0x27) work += 50;
-    if (op == 0x28) work += 33;
-    if (op == 0x26) work += 25; /* SyncLoad; 0x31 is reserved. */
-    uint64_t clocks = t->length / 2 + work;
+    if (op == 0x26) work += RDP_TIMING_SYNC_LOAD_CLOCKS + RDP_TIMING_SYNC_DECODE_CLOCKS;
+    if (op == 0x27) work += RDP_TIMING_SYNC_PIPE_CLOCKS + RDP_TIMING_SYNC_DECODE_CLOCKS;
+    if (op == 0x28) work += RDP_TIMING_SYNC_TILE_CLOCKS + RDP_TIMING_SYNC_DECODE_CLOCKS;
+    if (op == 0x29) work += RDP_TIMING_FULLSYNC_STROBE_CLOCKS + RDP_TIMING_FULLSYNC_RELEASE_CLOCKS;
+    uint64_t clocks = t->delivery_clocks + work;
     RDP_TIMING_OBSERVE_COMMAND(t, op, work);
     /* Raster/transfer work is serialized with packet delivery here. Pipeline
      * overlap between commands and contention with clients other than VI
      * remain unmodeled; span memory traffic overlaps its pixel pipeline. */
     return clocks;
+}
+
+static inline uint64_t rdp_timing_clocks(struct rdp_timing* t)
+{
+    return rdp_timing_clocks_queued(t, 0);
 }
 
 /* Standalone command cost; queued work carries its rounding in finish(). */
@@ -1260,6 +1403,8 @@ struct rdp_timing_sync {
     uint32_t fb_width;
     int64_t deadline;
     int one_cycle_aa_image_read;
+    int64_t strobe_deadline;
+    int64_t drain_deadline;
 };
 
 static inline void rdp_timing_finish_at(struct rdp_timing* t, int64_t submitted,
@@ -1269,14 +1414,56 @@ static inline void rdp_timing_finish_at(struct rdp_timing* t, int64_t submitted,
      * the previous completion round up to the same tick. */
     submitted_overhang &= 3u;
     if (t->deadline < submitted ||
-        (t->deadline == submitted && t->clock_overhang > submitted_overhang)) {
+        (t->deadline == submitted && t->clock_overhang >= submitted_overhang)) {
         t->deadline = submitted;
         t->clock_overhang = submitted_overhang;
+        t->sync_overlap = 0;
     }
+    unsigned op = (t->words[0] >> 24) & 63;
+    unsigned primitive = (op >= 8 && op <= 15) || op == 0x24 || op == 0x25 || op == 0x36;
+    unsigned sync_op = op >= 0x26 && op <= 0x29;
+    unsigned load = op == 0x30 || op == 0x33 || op == 0x34;
     int64_t begin = t->deadline >= INT64_MIN / 4 && t->deadline <= INT64_MAX / 4 ?
         (t->deadline == INT64_MIN / 4 && t->clock_overhang ? INT64_MIN :
             t->deadline * 4 - t->clock_overhang) : INT64_MAX;
-    uint64_t quarters = rdp_timing_clocks(t) * 3 - t->clock_overhang;
+    /* A submitted packet can wait behind raster work even after its bytes
+     * have reached the shuffler. */
+    const int queued = t->deadline > submitted || t->clock_overhang < submitted_overhang;
+    uint64_t clocks = rdp_timing_clocks_queued(t, queued);
+    if (t->observe_fetch && begin < INT64_MAX - (int64_t)(t->delivery_clocks * 3))
+        t->observe_fetch(t->busy_context, begin + (int64_t)(t->delivery_clocks * 3), t->length / 2);
+    uint64_t quarters = clocks * 3 - t->clock_overhang;
+    int64_t drain_deadline = t->deadline;
+    int64_t strobe_deadline = 0;
+    if (sync_op) {
+        /* The attribute countdown can overlap the queued pipeline tail.
+         * Command delivery stays visible and FullSync also waits for the
+         * memory span unit to release the interrupt. */
+        unsigned overlap = t->sync_overlap * 3;
+        uint64_t queued_ticks = (uint64_t)t->deadline - (uint64_t)submitted;
+        if (queued_ticks <= RDP_TIMING_SYNC_OVERLAP_CLOCKS) {
+            unsigned queued = (unsigned)queued_ticks * 4 + submitted_overhang - t->clock_overhang;
+            if (overlap > queued) overlap = queued;
+        }
+        if (op == 0x29) {
+            int strobe = (int)(clocks - RDP_TIMING_FULLSYNC_RELEASE_CLOCKS) * 3 - (int)overlap;
+            int relative = strobe - (int)t->clock_overhang;
+            int rounded = relative > 0 ? (relative + 3) / 4 : relative / 4;
+            strobe_deadline = rounded > 0 && t->deadline > INT64_MAX - rounded ?
+                INT64_MAX : t->deadline + rounded;
+            quarters = (strobe > 0 ? (unsigned)strobe : 0) +
+                RDP_TIMING_FULLSYNC_RELEASE_CLOCKS * 3 - t->clock_overhang;
+        } else {
+            uint64_t wait = (clocks - t->delivery_clocks) * 3;
+            quarters -= overlap < wait ? overlap : wait;
+        }
+    }
+    if (sync_op) t->sync_overlap = 0;
+    else if ((primitive || load) && clocks > t->delivery_clocks) {
+        uint64_t work = clocks - t->delivery_clocks;
+        t->sync_overlap = work < RDP_TIMING_SYNC_OVERLAP_CLOCKS ?
+            (uint32_t)work : (uint32_t)RDP_TIMING_SYNC_OVERLAP_CLOCKS;
+    }
     uint64_t ticks = (quarters + 3) / 4;
     if (ticks > (uint64_t)INT64_MAX || t->deadline > INT64_MAX - (int64_t)ticks) {
         t->deadline = INT64_MAX;
@@ -1286,12 +1473,12 @@ static inline void rdp_timing_finish_at(struct rdp_timing* t, int64_t submitted,
         t->clock_overhang = (uint32_t)(ticks * 4 - quarters);
     }
     if (t->observe_busy && begin != INT64_MAX && t->deadline <= INT64_MAX / 4) {
-        unsigned op = (t->words[0] >> 24) & 63;
-        unsigned primitive = (op >= 8 && op <= 15) || op == 0x24 || op == 0x25 || op == 0x36;
-        unsigned sync_op = op >= 0x26 && op <= 0x29;
-        unsigned load = op == 0x30 || op == 0x33 || op == 0x34;
         unsigned mask = 1u | ((primitive || sync_op || load) ? 2u : 0u) | (load ? 4u : 0u);
         int64_t end = t->deadline * 4 - t->clock_overhang;
+        /* FullSync can wait on its own countdown after raster and command
+         * work have retired. That wait gates the interrupt and pipe status. */
+        if (op == 0x29 && (uint64_t)(end - begin) > t->delivery_clocks * 3)
+            end = begin + (int64_t)(t->delivery_clocks * 3);
         if (primitive && t->reject && !(t->modes & 0x50u)) {
             t->observe_busy(t->busy_context, begin, end, 1);
             t->observe_busy(t->busy_context, begin, end - (t->cycle_type + 1) * 3, 2);
@@ -1308,6 +1495,8 @@ static inline void rdp_timing_finish_at(struct rdp_timing* t, int64_t submitted,
         sync->one_cycle_aa_image_read = t->cycle_type == 0 && (t->modes & 0x48u) == 0x48u;
         sync->fb_width = t->fb_width;
         sync->deadline = t->deadline;
+        sync->strobe_deadline = strobe_deadline;
+        sync->drain_deadline = drain_deadline;
     }
     RDP_TIMING_OBSERVE_FINISH(t, submitted);
     t->pos = 0;

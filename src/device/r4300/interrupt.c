@@ -579,6 +579,11 @@ void gen_interrupt(struct r4300_core* r4300)
             call_interrupt_handler(&r4300->cp0, 12);
             break;
 
+        case DP_DMA_EVT:
+            remove_interrupt_event(&r4300->cp0);
+            call_interrupt_handler(&r4300->cp0, 13);
+            break;
+
         case CPU_WRITE_EVT:
             r4300_write_buffer_retire(r4300,
                 (uint64_t)r4300->cp0.q.first->data.deadline << cp0_cpu_clock_shift(&r4300->cp0));

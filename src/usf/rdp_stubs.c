@@ -79,6 +79,7 @@ void write_dps_regs(void* opaque,uint32_t address,uint32_t value,uint32_t mask) 
     struct rdp_core* dp=opaque; unsigned reg=dps_reg(address); dp->dps_regs[reg]=(dp->dps_regs[reg]&~mask)|(value&mask);
 }
 void rdp_interrupt_event(void* opaque) { struct rdp_core* dp=opaque; raise_rcp_interrupt(dp->mi,MI_INTR_DP); }
+void rdp_dma_event(void* opaque) { (void)opaque; }
 uint32_t rdp_dpc_clock_value(const struct rdp_core* dp,uint32_t count) { (void)count; return dp->dpc_regs[DPC_CLOCK_REG]; }
 void rdp_restore_dpc_clock(struct rdp_core* dp,uint32_t count) { (void)dp; (void)count; }
 uint32_t rdp_sync_full_delay(const struct rdp_core* dp) { (void)dp; return 0; }

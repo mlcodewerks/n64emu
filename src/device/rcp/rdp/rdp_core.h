@@ -18,7 +18,9 @@ enum
     DPC_STATUS_FREEZE        = 0x002,
     DPC_STATUS_FLUSH         = 0x004,
     DPC_STATUS_START_GCLK    = 0x008,
+    DPC_STATUS_PIPE_BUSY     = 0x020,
     DPC_STATUS_CBUF_READY    = 0x080,
+    DPC_STATUS_DMA_BUSY      = 0x100,
     DPC_STATUS_END_VALID     = 0x200,
     DPC_STATUS_START_VALID   = 0x400,
     /* DPC status - write */
@@ -84,12 +86,21 @@ struct rdp_core
     /* -1: open pipe; positive: FullSync completion in COUNT ticks. */
     int64_t pipe_sync_deadline;
     uint32_t pipe_sync_overhang;
+    uint32_t dma_end;
+    uint32_t dma_beats;
+    uint32_t dma_xbus;
+    uint32_t dma_from_rsp;
+    int64_t dma_quarters;
+    int64_t command_release[32];
+    unsigned command_count, command_decoded;
 
     struct fb fb;
 
     struct rsp_core* sp;
     struct mi_controller* mi;
     const uint32_t* vi_regs;
+    void (*sample_bus)(void *, struct rdp_timing_bus *);
+    void *bus_context;
     struct rdp_timing timing;
     struct rdp_counters counters;
     int instruction_timing;
@@ -127,5 +138,6 @@ void read_dps_regs(void* opaque, uint32_t address, uint32_t* value);
 void write_dps_regs(void* opaque, uint32_t address, uint32_t value, uint32_t mask);
 
 void rdp_interrupt_event(void* opaque);
+void rdp_dma_event(void* opaque);
 
 #endif

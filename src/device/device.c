@@ -106,7 +106,8 @@ void init_device(struct device* dev,
         { dev,             nmi_int_handler             }, /* NMI */
         { dev,             reset_hard_handler          }, /* reset_hard */
         { &dev->sp,        rsp_end_of_dma_event        },
-        { &dev->ai,        ai_fetch_event             }
+        { &dev->ai,        ai_fetch_event             },
+        { &dev->dp,        rdp_dma_event               }
     };
 
 #define R(x) read_ ## x
@@ -173,6 +174,10 @@ void init_device(struct device* dev,
     dev->r4300.cp0.tlb.aleck64 = arcade != ALECK64_NONE;
     dev->r4300.vi=&dev->vi;
     init_rdp(&dev->dp, &dev->sp, &dev->mi, &dev->mem, &dev->rdram, &dev->r4300);
+#ifndef N64EMU_USF
+    dev->dp.sample_bus = rcp_sample_rdram_bus;
+    dev->dp.bus_context = dev;
+#endif
     init_rsp(&dev->sp, mem_base_u32(base, MM_RSP_MEM), &dev->mi, &dev->dp, &dev->ri);
     init_ai(&dev->ai, &dev->mi, &dev->ri, &dev->vi, aout, iaout);
     init_mi(&dev->mi, &dev->r4300);

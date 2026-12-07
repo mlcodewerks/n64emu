@@ -192,11 +192,12 @@ void write_rdram_regs(void* opaque, uint32_t address, uint32_t value, uint32_t m
 {
     struct rdram* rdram = (struct rdram*)opaque;
     uint32_t reg = rdram_reg(address);
-    if (reg >= RDRAM_REGS_COUNT) return;
+    if (reg >= RDRAM_REGS_COUNT || reg == RDRAM_CONFIG_REG || reg == RDRAM_DEVICE_MANUF_REG) {
+        rdram->r4300->mi->regs[MI_INIT_MODE_REG] &= ~UINT32_C(0x80);
+        return;
+    }
     size_t module;
     size_t modules = get_modules_count(rdram);
-
-    if (reg == RDRAM_CONFIG_REG || reg == RDRAM_DEVICE_MANUF_REG) return;
 
     if (address & RDRAM_BCAST_ADDRESS_MASK) {
         for (module = 0; module < modules; ++module) {
@@ -240,4 +241,5 @@ void write_rdram_dram(void* opaque, uint32_t address, uint32_t value, uint32_t m
 
     if ((size_t)addr < rdram->dram_size / 4)
         masked_write(&rdram->dram[addr], value, mask);
+    rdram->r4300->mi->regs[MI_INIT_MODE_REG] &= ~UINT32_C(0x80);
 }

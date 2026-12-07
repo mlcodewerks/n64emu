@@ -50,8 +50,13 @@ _Static_assert(PI_SHORT_DMA_STATE_OFFSET + sizeof(int64_t) + sizeof(uint32_t) <=
 
 _Static_assert(16384 + 4 + PARALLEL_RSP_STATE_WORDS * 4 + 24 <= RDP_RASTER_STATE_OFFSET,
     "RDP raster state overlaps native RSP state");
-_Static_assert(RDP_RASTER_STATE_OFFSET + 192 <= 20480,
+enum { RDP_SYNC_STATE_OFFSET = RDP_RASTER_STATE_OFFSET + 200, RDP_SYNC_STATE_TAG = 0x52445359 };
+enum { AI_PREFETCH_STATE_OFFSET = RDP_SYNC_STATE_OFFSET + 8, AI_PREFETCH_STATE_TAG = 0x41495046 };
+enum { SP_DMA_PROGRESS_OFFSET = AI_PREFETCH_STATE_OFFSET + 24, SP_DMA_PROGRESS_TAG = 0x5350444d };
+enum { DP_DMA_PROGRESS_OFFSET = SP_DMA_PROGRESS_OFFSET + 36, DP_DMA_PROGRESS_TAG = 0x4450444d };
+_Static_assert(DP_DMA_PROGRESS_OFFSET + 36 + 32 * sizeof(int64_t) <= 20480,
     "RDP raster state exceeds its reserved area");
+enum { RDP_ALPHA_STATE_TAG = 0x5244414cu };
 
 static const char* savestate_magic = "M64+SAVE";
 enum { SAVESTATE_HACKS_VERSION = 0x00012500 };
@@ -933,6 +938,9 @@ int core_state_load(struct device* dev, const void *data)
             if (u->width > 1024 || u->height > 1024 || u->z > 0x3ffff ||
                 (uint64_t)u->address + (uint64_t)u->width * u->height * 2 > 0x1000000) u->valid = 0;
         }
+        if (GETDATA(curr, uint32_t) == RDP_ALPHA_STATE_TAG)
+            dev->dp.timing.alpha_modes = GETDATA(curr, uint32_t) &
+                (RDP_TIMING_ALPHA_MODE_VALID | RDP_TIMING_ALPHA_MODE_MASK);
         if (!rdp_counters_load(&dev->dp.counters,
                 data_0001_0200 + RDP_COUNTER_STATE_OFFSET, RDP_COUNTER_STATE_BYTES)) {
             free(savestateData); return 0;
@@ -945,6 +953,11 @@ int core_state_load(struct device* dev, const void *data)
                 (uint64_t)(dev->dp.dpc_regs[DPC_BUFBUSY_REG + i] & 0xffffff) * 3;
     }
     dev->dp.timing.validate_uniform_ram = 1;
+    curr = data_0001_0200 + RDP_SYNC_STATE_OFFSET;
+    if (version >= 0x00011a00 && GETDATA(curr, uint32_t) == RDP_SYNC_STATE_TAG) {
+        uint32_t overlap = GETDATA(curr, uint32_t);
+        if (overlap <= RDP_TIMING_SYNC_OVERLAP_CLOCKS) dev->dp.timing.sync_overlap = overlap;
+    }
     ai_rebase_timing(&dev->ai);
     curr = data_0001_0200 + AI_FIFO_STATE_OFFSET;
     if (GETDATA(curr, uint32_t) == AI_FIFO_STATE_TAG) {
@@ -972,6 +985,19 @@ int core_state_load(struct device* dev, const void *data)
         dev->ai.idle_clock = GETDATA(curr, int64_t);
         dev->ai.idle_phase = GETDATA(curr, uint64_t);
     }
+#ifndef N64EMU_USF
+    curr = data_0001_0200 + AI_PREFETCH_STATE_OFFSET;
+    if (version >= 0x00011a00 && GETDATA(curr, uint32_t) == AI_PREFETCH_STATE_TAG) {
+        uint32_t fetched = GETDATA(curr, uint32_t);
+        uint32_t played = dev->ai.fifo[0].length - dev->ai.last_read;
+        uint32_t first_beat = played & ~UINT32_C(7);
+        if (!(fetched & 7) && fetched >= first_beat && fetched <= dev->ai.fifo[0].length &&
+            fetched - first_beat <= sizeof(dev->ai.prefetch)) {
+            dev->ai.fetched = fetched;
+            COPYARRAY(dev->ai.prefetch, curr, uint32_t, 4);
+        }
+    }
+#endif
     ai_restore_fetch(&dev->ai);
     rsp_rebase_dma(&dev->sp);
     curr = data_0001_0200 + RCP_PHASE_STATE_OFFSET;
@@ -979,6 +1005,58 @@ int core_state_load(struct device* dev, const void *data)
     uint32_t rcp_phase = GETDATA(curr, uint32_t);
     if (get_event(&dev->r4300.cp0.q, RSP_DMA_EVT)) dev->sp.dma_end_overhang = rcp_phase & 3;
     if (dev->dp.pipe_sync_deadline > 0) dev->dp.pipe_sync_overhang = (rcp_phase >> 2) & 3;
+
+    curr = data_0001_0200 + SP_DMA_PROGRESS_OFFSET;
+    if (version >= 0x00011a00 && GETDATA(curr, uint32_t) == SP_DMA_PROGRESS_TAG) {
+        dev->sp.dma_mem_addr = GETDATA(curr, uint32_t) & 0x1ff8;
+        dev->sp.dma_dram_addr = GETDATA(curr, uint32_t) & 0xfffff8;
+        uint32_t cycles = GETDATA(curr, uint32_t);
+        uint32_t done = GETDATA(curr, uint32_t);
+        int64_t start = GETDATA(curr, int64_t);
+        int64_t next = GETDATA(curr, int64_t);
+        uint32_t length = ((dev->sp.fifo[0].length & 0xfff) | 7) + 1;
+        uint32_t rows = ((dev->sp.fifo[0].length >> 12) & 255) + 1;
+        if (cycles >= length * rows / 8 && cycles <= 131080 && done < length * rows &&
+            !(done & 7) && start >= 0 && start <= INT64_MAX - (int64_t)cycles * 3 &&
+            next > start && next <= start + (int64_t)cycles * 3 &&
+            (dev->sp.regs[SP_DMA_BUSY_REG] & 1) && get_event(&dev->r4300.cp0.q, RSP_DMA_EVT)) {
+            int64_t end = start + (int64_t)cycles * 3;
+            dev->sp.dma_cycles = cycles;
+            dev->sp.dma_bytes_done = done;
+            dev->sp.dma_start_quarters = start;
+            dev->sp.dma_next_quarters = next;
+            dev->sp.dma_end_clock = end / 4 + (end % 4 != 0);
+            dev->sp.dma_end_overhang = (unsigned)-end & 3;
+        }
+    }
+
+    dev->dp.dma_end = dev->dp.dpc_regs[DPC_END_REG] & 0xfffff8;
+    dev->dp.dma_beats = dev->dp.dma_from_rsp = 0;
+    dev->dp.dma_xbus = dev->dp.dpc_regs[DPC_STATUS_REG] & DPC_STATUS_XBUS_DMEM_DMA;
+    dev->dp.dma_quarters = 0;
+    dev->dp.command_count = dev->dp.command_decoded = 0;
+    dev->dp.timing.observe_fetch = NULL;
+    curr = data_0001_0200 + DP_DMA_PROGRESS_OFFSET;
+    if (version >= 0x00011a00 && GETDATA(curr, uint32_t) == DP_DMA_PROGRESS_TAG) {
+        uint32_t end = GETDATA(curr, uint32_t) & 0xfffff8;
+        unsigned beats = GETDATA(curr, uint32_t);
+        uint32_t xbus = GETDATA(curr, uint32_t) & DPC_STATUS_XBUS_DMEM_DMA;
+        uint32_t from_rsp = GETDATA(curr, uint32_t) != 0;
+        int64_t quarters = GETDATA(curr, int64_t);
+        unsigned count = GETDATA(curr, uint32_t);
+        unsigned decoded = GETDATA(curr, uint32_t);
+        if (beats <= 10 && count <= 32 && decoded <= count && count - decoded < 22 &&
+            quarters >= 0 && quarters <= INT64_MAX - 32) {
+            dev->dp.dma_end = end;
+            dev->dp.dma_beats = beats;
+            dev->dp.dma_xbus = xbus;
+            dev->dp.dma_from_rsp = from_rsp;
+            dev->dp.dma_quarters = quarters;
+            dev->dp.command_count = count;
+            dev->dp.command_decoded = decoded;
+            COPYARRAY(dev->dp.command_release, curr, int64_t, count);
+        }
+    } else dev->dp.dpc_regs[DPC_STATUS_REG] &= ~(DPC_STATUS_DMA_BUSY | DPC_STATUS_END_VALID);
 
     dev->r4300.cp2_latch=0;
     memset(dev->r4300.icache_shadow_tags,0,sizeof(dev->r4300.icache_shadow_tags));
@@ -1605,6 +1683,33 @@ int core_state_save(const struct device* dev, void *data)
         PUTDATA(curr, uint32_t, u->address); PUTDATA(curr, uint32_t, u->width);
         PUTDATA(curr, uint32_t, u->height); PUTDATA(curr, uint32_t, u->z); PUTDATA(curr, uint32_t, u->valid);
     }
+    PUTDATA(curr, uint32_t, RDP_ALPHA_STATE_TAG);
+    PUTDATA(curr, uint32_t, dev->dp.timing.alpha_modes);
+    PUTDATA(curr, uint32_t, RDP_SYNC_STATE_TAG);
+    PUTDATA(curr, uint32_t, dev->dp.timing.sync_overlap);
+#ifndef N64EMU_USF
+    PUTDATA(curr, uint32_t, AI_PREFETCH_STATE_TAG);
+    PUTDATA(curr, uint32_t, dev->ai.fetched);
+    PUTARRAY(dev->ai.prefetch, curr, uint32_t, 4);
+#endif
+    curr = save->data + 16788288 + sizeof(queue) + 4 + SP_DMA_PROGRESS_OFFSET;
+    PUTDATA(curr, uint32_t, SP_DMA_PROGRESS_TAG);
+    PUTDATA(curr, uint32_t, dev->sp.dma_mem_addr);
+    PUTDATA(curr, uint32_t, dev->sp.dma_dram_addr);
+    PUTDATA(curr, uint32_t, dev->sp.dma_cycles);
+    PUTDATA(curr, uint32_t, dev->sp.dma_bytes_done);
+    PUTDATA(curr, int64_t, dev->sp.dma_start_quarters);
+    PUTDATA(curr, int64_t, dev->sp.dma_next_quarters);
+    curr = save->data + 16788288 + sizeof(queue) + 4 + DP_DMA_PROGRESS_OFFSET;
+    PUTDATA(curr, uint32_t, DP_DMA_PROGRESS_TAG);
+    PUTDATA(curr, uint32_t, dev->dp.dma_end);
+    PUTDATA(curr, uint32_t, dev->dp.dma_beats);
+    PUTDATA(curr, uint32_t, dev->dp.dma_xbus);
+    PUTDATA(curr, uint32_t, dev->dp.dma_from_rsp);
+    PUTDATA(curr, int64_t, dev->dp.dma_quarters);
+    PUTDATA(curr, uint32_t, dev->dp.command_count);
+    PUTDATA(curr, uint32_t, dev->dp.command_decoded);
+    PUTARRAY(dev->dp.command_release, curr, int64_t, dev->dp.command_count);
     if (!rdp_counters_save(&dev->dp.counters,
             save->data + 16788288 + sizeof(queue) + 4 + RDP_COUNTER_STATE_OFFSET,
             RDP_COUNTER_STATE_BYTES)) { free(save->data); free(save); return 0; }

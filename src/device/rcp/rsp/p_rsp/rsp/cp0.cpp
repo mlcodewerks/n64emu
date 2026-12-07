@@ -325,6 +325,22 @@ extern "C"
 		return rsp->dirty_blocks ? MODE_CHECK_FLAGS : MODE_CONTINUE;
 	}
 
+	static void charge_dma_write(RSP::CPUState *rsp, uint32_t dest, uint32_t source,
+	                             uint32_t length, unsigned count)
+	{
+		constexpr unsigned row_size = 2048;
+		constexpr unsigned write_reuse_cycles = 128;
+		const unsigned row_offset = dest & (row_size - 1);
+		const bool contiguous = count == 0 && !(source & 0x1000) && dest < dma_rdram_size;
+		const bool reuse = contiguous && row_offset && length <= row_size - row_offset &&
+			dest == rsp->dma_write_end && rsp->cycles - rsp->dma_write_cycle <= write_reuse_cycles;
+		const unsigned minimum = reuse ? 24 : 25;
+		const unsigned payload = length / 8;
+		rsp->cycles += (payload < minimum ? minimum : payload) * (count + 1);
+		rsp->dma_write_end = contiguous ? dest + length : 0;
+		rsp->dma_write_cycle = rsp->cycles;
+	}
+
 	static void rsp_dma_write(RSP::CPUState *rsp)
 	{
 		const uint32_t ram_size = dma_rdram_size;
@@ -343,18 +359,7 @@ extern "C"
 
 		// Estimate one clock of write setup overlap for consecutive DMEM
 		// transfers to the same RDRAM row within the current scheduler slice.
-		constexpr unsigned row_size = 2048;
-		constexpr unsigned write_reuse_cycles = 128;
-		const unsigned row_offset = dest & (row_size - 1);
-		const bool contiguous_block = count == 0 && !(source & 0x1000) && dest < ram_size;
-		const bool reuse = contiguous_block && row_offset && length <= row_size - row_offset &&
-			dest == rsp->dma_write_end && rsp->cycles - rsp->dma_write_cycle <= write_reuse_cycles;
-		const unsigned min_write_cycles = reuse ? 24 : 25;
-		const unsigned payload_cycles = length / 8;
-		const unsigned block_cycles = payload_cycles < min_write_cycles ? min_write_cycles : payload_cycles;
-		rsp->cycles += block_cycles * (count + 1);
-		rsp->dma_write_end = contiguous_block ? dest + length : 0;
-		rsp->dma_write_cycle = rsp->cycles;
+		charge_dma_write(rsp, dest, source, length, count);
 
 #ifdef INTENSE_DEBUG
 		fprintf(stderr, "DMA WRITE: (0x%x <- 0x%x) len %u, count %u, skip %u\n", dest & 0x7ffffc, source & 0x1ffc,
@@ -416,10 +421,12 @@ extern "C"
 		switch (static_cast<CP0Registers>(rd & 15))
 		{
 		case CP0_REGISTER_DMA_CACHE:
+			if (dma_queue && dma_queue(dma_scheduler, rd, val)) break;
 			*rsp->cp0.cr[CP0_REGISTER_DMA_CACHE] = val & 0x1ff8;
 			break;
 
 		case CP0_REGISTER_DMA_DRAM:
+			if (dma_queue && dma_queue(dma_scheduler, rd, val)) break;
 			*rsp->cp0.cr[CP0_REGISTER_DMA_DRAM] = val & 0xfffff8;
 			break;
 
@@ -429,15 +436,28 @@ extern "C"
 		{
 			if (dma_queue && dma_queue(dma_scheduler, rd, val))
 				return imem_changed ? MODE_CHECK_FLAGS : MODE_CONTINUE;
-			*rsp->cp0.cr[rd] = val;
 			const unsigned start = rsp->cycles;
+			if (dma_track && rsp->cycle_limit != UINT32_MAX) {
+				const unsigned length = ((val & 0xfff) | 7) + 1;
+				const unsigned count = (val >> 12) & 255;
+				if (rd == CP0_REGISTER_DMA_READ_LENGTH) {
+					rsp->cycles += rsp_dma_transfer_cycles(length, count + 1);
+					rsp->dma_write_end = 0;
+				} else charge_dma_write(rsp, *rsp->cp0.cr[CP0_REGISTER_DMA_DRAM],
+				                        *rsp->cp0.cr[CP0_REGISTER_DMA_CACHE], length, count);
+				dma_track(dma_scheduler, start, rsp->cycles);
+				// This instruction has charged the transfer through its final beat.
+				// Retire it before resuming the microcode at that clock.
+				const bool dma_changed = sync_dma(rsp, rd);
+				return imem_changed || dma_changed ? MODE_CHECK_FLAGS : MODE_CONTINUE;
+			}
+			*rsp->cp0.cr[rd] = val;
 			int mode = imem_changed ? MODE_CHECK_FLAGS : MODE_CONTINUE;
 			if (rd == CP0_REGISTER_DMA_READ_LENGTH)
 				mode = rsp_dma_read(rsp);
 			else
 				rsp_dma_write(rsp);
-			if (dma_track)
-				dma_track(dma_scheduler, start, rsp->cycles);
+			if (dma_track) dma_track(dma_scheduler, start, rsp->cycles);
 			return mode;
 		}
 #else

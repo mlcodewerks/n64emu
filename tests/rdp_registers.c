@@ -5,6 +5,7 @@
 static unsigned presentations;
 static struct rdp_core* submitting_dp;
 static unsigned rsp_cycles, queued_events, queued_delay, next_vi, pending_dp_count;
+static unsigned command_dma_count;
 static int renderer_signals = 1;
 void cp0_update_count(struct r4300_core* r){(void)r;}
 uint32_t* r4300_cp0_regs(struct cp0* c){return c->regs;}
@@ -15,7 +16,19 @@ unsigned* get_event(const struct interrupt_queue* q,int type)
     if (!submitting_dp) return NULL;
     if (type == VI_INT && next_vi) return &next_vi;
     if (type == DP_INT && pending_dp_count) return &pending_dp_count;
+    if (type == DP_DMA_EVT && command_dma_count) return &command_dma_count;
     return NULL;
+}
+void add_interrupt_event_count(struct cp0* c, int type, unsigned count)
+{
+    assert(submitting_dp && c == &submitting_dp->mi->r4300->cp0 && type == DP_DMA_EVT);
+    command_dma_count = count;
+}
+void remove_event(struct interrupt_queue* q, int type)
+{
+    (void)q;
+    assert(type == DP_DMA_EVT);
+    command_dma_count = 0;
 }
 void add_interrupt_event(struct cp0* c,int type,unsigned delay)
 {
@@ -77,29 +90,30 @@ static void check_fullsync_scheduling(void)
         int later_image_read;
         unsigned delay;
     } cases[] = {
-        {0, 0, 1, 1000,   0, 0, 0, NO_MODE_CHANGE, 947},
-        {0, 1, 1, 1000,   0, 0, 0, NO_MODE_CHANGE, 902},
-        {1, 0, 1, 1000,   0, 0, 0, NO_MODE_CHANGE, 902},
-        {1, 1, 1, 1000,   0, 0, 0, NO_MODE_CHANGE, 902},
-        {0, 0, 0,    0,   0, 0, 0, NO_MODE_CHANGE,  84},
+        {0, 0, 1, 1000,   0, 0, 0, NO_MODE_CHANGE, 935},
+        {0, 1, 1, 1000,   0, 0, 0, NO_MODE_CHANGE, 935},
+        {1, 0, 1, 1000,   0, 0, 0, NO_MODE_CHANGE, 935},
+        {1, 1, 1, 1000,   0, 0, 0, NO_MODE_CHANGE, 935},
+        {0, 0, 0,    0,   0, 0, 0, NO_MODE_CHANGE,  80},
         {0, 1, 0,    0,   0, 0, 0, NO_MODE_CHANGE,  80},
-        {1, 0, 0,    0,   0, 0, 0, NO_MODE_CHANGE, 168},
+        {1, 0, 0,    0,   0, 0, 0, NO_MODE_CHANGE, 160},
         {1, 1, 0,    0,   0, 0, 0, NO_MODE_CHANGE, 160},
-        {1, 0, 1,    0,   0, 0, 0, NO_MODE_CHANGE,  82},
-        {0, 0, 1, 1000, 920, 0, 0, NO_MODE_CHANGE, 919},
-        {1, 0, 1, 1000, 920, 0, 0, NO_MODE_CHANGE, 902},
-        {1, 0, 1, 1000,   0, 0, 0x40, NO_MODE_CHANGE, 947},
-        {1, 0, 1, 1000,   0, 0, 0x48, NO_MODE_CHANGE, 945},
-        {1, 0, 1, 1000, 920, 0, 0x48, NO_MODE_CHANGE, 918},
-        {1, 1, 1, 1000,   0, 0, 0x48, NO_MODE_CHANGE, 902},
-        {1, 0, 1, 1000,   0, 1, 0x48, NO_MODE_CHANGE, 947},
-        {1, 0, 1, 1000,   0, 1, 0, NO_MODE_CHANGE, 947},
-        {1, 0, 1, 1000,   0, 2, 0, NO_MODE_CHANGE, 947},
-        {1, 0, 1, 1000,   0, 3, 0, NO_MODE_CHANGE, 947},
+        {1, 0, 1,    0,   0, 0, 0, NO_MODE_CHANGE, 115},
+        {0, 0, 1, 1000, 920, 0, 0, NO_MODE_CHANGE, 935},
+        {1, 0, 1, 1000, 920, 0, 0, NO_MODE_CHANGE, 935},
+        {1, 0, 1, 18100,  0, 0, 0x40, NO_MODE_CHANGE, 21596},
+        {1, 0, 1, 18100,  0, 0, 0x48, NO_MODE_CHANGE, 22363},
+        {1, 0, 1, 1000,   0, 0, 0x48, NO_MODE_CHANGE, 979},
+        {1, 0, 1, 1000, 920, 0, 0x48, NO_MODE_CHANGE, 935},
+        {1, 1, 1, 1000,   0, 0, 0x48, NO_MODE_CHANGE, 935},
+        {1, 0, 1, 18100,  0, 1, 0x48, NO_MODE_CHANGE, 21596},
+        {1, 0, 1, 18100,  0, 1, 0, NO_MODE_CHANGE, 21596},
+        {1, 0, 1, 18100,  0, 2, 0, NO_MODE_CHANGE, 21596},
+        {1, 0, 1, 18100,  0, 3, 0, NO_MODE_CHANGE, 21596},
         /* A later mode command cannot change the first fence's policy. */
-        {1, 0, 1, 1000,   0, 0, 0, 1, 902},
-        {1, 0, 1, 1000,   0, 0, 0x40, 0, 947},
-        {1, 0, 1, 1000,   0, 0, 0x48, 0, 945},
+        {1, 0, 1, 18100,  0, 0, 0, 1, 18035},
+        {1, 0, 1, 18100,  0, 0, 0x40, 0, 21596},
+        {1, 0, 1, 18100,  0, 0, 0x48, 0, 22363},
     };
     static struct r4300_core cpu;
     struct vi_controller vi = {0};
@@ -149,13 +163,13 @@ static void check_fullsync_scheduling(void)
     }
 
     /* A close long Off-mode fence can leave one halfline to service DP.
-     * Cover its decoded deadline and the boundary below the ramp. */
+     * If the strobe crosses retrace, it must get no extra allowance. */
     static const struct { unsigned backlog, retrace, delay; } margin_cases[] = {
-        {19060, 9000, 18980},
-        {19090, 9000, 18992},
+        {19060, 9000, 18995},
+        {19090, 9000, 19025},
         {18098, 9000, 18999},
-        {15758, 5700, 15680},
-        { 1000,  940,   939},
+        {15758, 5700, 15693},
+        { 1000,  940,   935},
     };
     vi_regs[VI_V_SYNC_REG] = 524;
     vi_regs[VI_V_START_REG] = (34u << 16) | 514u;
@@ -187,20 +201,20 @@ static void check_fullsync_scheduling(void)
     commands[4] = UINT32_C(0x3f10027f); /* 640-pixel color image. */
     commands[5] = 0;
     poweron_rdp(&dp);
-    dp.timing.deadline = 1000;
+    dp.timing.deadline = 18100;
     dp.dpc_regs[DPC_STATUS_REG] |= DPC_STATUS_XBUS_DMEM_DMA;
     queued_events = 0;
     write_rsp_dpc_regs(&dp, DPC_END_REG * 4, sizeof(commands), UINT32_MAX);
     assert(dp.timing.fb_width == 640);
-    assert(queued_events == 1 && queued_delay == 947);
+    assert(queued_events == 1 && queued_delay == 21596);
 
     poweron_rdp(&dp);
-    dp.timing.deadline = 1000;
+    dp.timing.deadline = 18100;
     dp.dpc_regs[DPC_STATUS_REG] |= DPC_STATUS_XBUS_DMEM_DMA;
     commands[0] = commands[4];
     queued_events = 0;
     write_rsp_dpc_regs(&dp, DPC_END_REG * 4, sizeof(commands), UINT32_MAX);
-    assert(queued_events == 1 && queued_delay == 902);
+    assert(queued_events == 1 && queued_delay == 18035);
     submitting_dp = NULL;
 }
 
@@ -227,14 +241,14 @@ static void check_native_rsp_fences(void)
 
     sp.slice_start_clock = 124;
     write_rsp_dpc_regs(&dp, DPC_STATUS_REG * 4, DPC_CLR_FREEZE, UINT32_MAX);
-    assert(queued_events == 1 && queued_delay == 85);
+    assert(queued_events == 1 && queued_delay == 118);
     assert(!(mi.regs[MI_INTR_REG] & MI_INTR_DP));
 
     /* The first completion is latched. A later fence must leave it intact. */
     mi.regs[MI_INTR_REG] |= MI_INTR_DP;
     sp.slice_start_clock = 128;
     write_rsp_dpc_regs(&dp, DPC_END_REG * 4, 16, UINT32_MAX);
-    assert(queued_events == 2 && queued_delay == 89);
+    assert(queued_events == 2 && queued_delay == 152);
     assert(mi.regs[MI_INTR_REG] & MI_INTR_DP);
     pending_dp_count = 189;
     write_rsp_dpc_regs(&dp, DPC_END_REG * 4, 24, UINT32_MAX);
@@ -250,8 +264,55 @@ static void check_native_rsp_fences(void)
     write_rsp_dpc_regs(&dp, DPC_END_REG * 4, 8, UINT32_MAX);
     assert(queued_events == 2 && dp.timing.pos == 2);
     write_rsp_dpc_regs(&dp, DPC_END_REG * 4, 24, UINT32_MAX);
-    assert(queued_events == 3 && queued_delay == 83 && !dp.timing.pos);
+    assert(queued_events == 3 && queued_delay == 116 && !dp.timing.pos);
     assert(!(mi.regs[MI_INTR_REG] & MI_INTR_DP));
+    renderer_signals = 1;
+    submitting_dp = NULL;
+}
+
+static void check_command_dma(void)
+{
+    static struct r4300_core cpu;
+    uint32_t commands[1024] = {0};
+    struct rdram rdram = {.dram = commands, .dram_size = sizeof(commands)};
+    struct mi_controller mi = {.r4300 = &cpu};
+    struct rsp_core sp = {.mem = commands};
+    struct rdp_core dp = {0};
+    uint32_t value;
+
+    init_rdp(&dp, &sp, &mi, NULL, &rdram, &cpu);
+    poweron_rdp(&dp);
+    submitting_dp = &dp;
+    renderer_signals = 0;
+    write_dpc_regs(&dp, DPC_START_REG * 4, 0x100, UINT32_MAX);
+    write_dpc_regs(&dp, DPC_END_REG * 4, 0x120, UINT32_MAX);
+    assert(command_dma_count == 3);
+    cpu.cp0.count_clock = cpu.cp0.regs[CP0_COUNT_REG] = 1;
+    read_dpc_regs(&dp, DPC_CURRENT_REG * 4, &value);
+    assert(value == 0x108);
+    write_dpc_regs(&dp, DPC_START_REG * 4, 0x200, UINT32_MAX);
+    write_dpc_regs(&dp, DPC_END_REG * 4, 0x208, UINT32_MAX);
+    read_dpc_regs(&dp, DPC_STATUS_REG * 4, &value);
+    assert((value & 0x700) == 0x700);
+    cpu.cp0.count_clock = cpu.cp0.regs[CP0_COUNT_REG] = 3;
+    read_dpc_regs(&dp, DPC_CURRENT_REG * 4, &value);
+    assert(value == 0x200 && command_dma_count == 4);
+    cpu.cp0.count_clock = cpu.cp0.regs[CP0_COUNT_REG] = 4;
+    read_dpc_regs(&dp, DPC_CURRENT_REG * 4, &value);
+    assert(value == 0x208 && !command_dma_count);
+
+    dp.timing.deadline = 1000;
+    write_dpc_regs(&dp, DPC_START_REG * 4, 0x300, UINT32_MAX);
+    write_dpc_regs(&dp, DPC_END_REG * 4, 0x500, UINT32_MAX);
+    cpu.cp0.count_clock = cpu.cp0.regs[CP0_COUNT_REG] = 30;
+    read_dpc_regs(&dp, DPC_STATUS_REG * 4, &value);
+    assert((value & (DPC_STATUS_DMA_BUSY | DPC_STATUS_CBUF_READY)) ==
+        (DPC_STATUS_DMA_BUSY | DPC_STATUS_CBUF_READY));
+    assert(dp.dpc_regs[DPC_CURRENT_REG] == 0x410 && command_dma_count == 34);
+    assert(dp.timing.deadline >= 1000);
+    cpu.cp0.count_clock = cpu.cp0.regs[CP0_COUNT_REG] = 1100;
+    read_dpc_regs(&dp, DPC_CURRENT_REG * 4, &value);
+    assert(value == 0x500 && !command_dma_count);
     renderer_signals = 1;
     submitting_dp = NULL;
 }
@@ -262,6 +323,7 @@ int main(void)
     check_sync_full_delay();
     check_fullsync_scheduling();
     check_native_rsp_fences();
+    check_command_dma();
     struct mi_controller mi={0};mi.r4300=&cpu;struct rdp_core dp={0};uint32_t value;
     init_rdp(&dp,&sp,&mi,NULL,NULL,&cpu);poweron_rdp(&dp);
     read_dpc_regs(&dp,DPC_STATUS_REG*4,&value);assert(value==DPC_STATUS_START_GCLK);

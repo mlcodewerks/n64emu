@@ -53,32 +53,141 @@ static void texture_load_checks(void)
     t.tex_width = 32;
     t.words[0] = 0x33000000u;
     t.words[1] = (4u << 12) | 2048u; /* Five texels, two TMEM words. */
-    assert(rdp_timing_clocks(&t) == 8);
+    assert(rdp_timing_clocks(&t) == 26); /* One request for two TMEM words. */
     t.tex_address = 2040;
-    assert(rdp_timing_clocks(&t) == 11); /* Second word opens a new RDRAM row. */
+    assert(rdp_timing_clocks(&t) == 49); /* Second request opens a new RDRAM row. */
     t.tex_address = 0xffff8;
-    assert(rdp_timing_clocks(&t) == 13); /* The next word starts in another bank. */
+    assert(rdp_timing_clocks(&t) == 49); /* The next request starts in another bank. */
+    t.words[1] = (40u << 12) | 2048u;
+    t.tex_address = 0;
+    assert(rdp_timing_clocks(&t) == 53);
     t.tex_address = 2;
-    assert(rdp_timing_clocks(&t) == 9); /* Full final step at an unaligned address. */
+    assert(rdp_timing_clocks(&t) == 54); /* Full final step at an unaligned address. */
     t.words[0] |= 1024u;
-    assert(rdp_timing_clocks(&t) == 9); /* LoadBlock source row is ten bits. */
+    assert(rdp_timing_clocks(&t) == 54); /* LoadBlock source row is ten bits. */
     t.tex_address = 0;
     t.tex_width = 1024;
     t.words[0] = 0x34000000u;
     t.words[1] = (12u << 12) | 4u;
-    assert(rdp_timing_clocks(&t) == 11); /* Two separate source rows. */
+    assert(rdp_timing_clocks(&t) == 49); /* Each source row incurs a new request. */
     t.words[0] = 0x30000000u;
     t.words[1] = 63u << 14;
     assert(rdp_timing_clocks(&t) == 65); /* 64 TMEM writes overlap aligned reads. */
     t.words[1] = 0;
     t.tex_address = 2047;
-    assert(rdp_timing_clocks(&t) == 7); /* Odd palette reads rotate in one dword. */
+    assert(rdp_timing_clocks(&t) == 25); /* The unaligned palette entry stays in one word. */
 
     t.tex_size = 0;
     t.tex_address = 0;
     t.words[0] = 0x33000000u;
     t.words[1] = 63u << 12;
-    assert(rdp_timing_clocks(&t) == 17); /* Four texels per CI4 step. */
+    assert(rdp_timing_clocks(&t) == 26); /* Four texels per CI4 step. */
+
+    t.tex_size = 2;
+    t.tex_address = 0x63310;
+    t.words[1] = 1023u << 12;
+    assert(rdp_timing_clocks(&t) == 861); /* 31 full bursts plus two partial bursts. */
+    assert(rdp_timing_clocks_queued(&t, 1) == 333);
+    t.overlap_span_startup = 1;
+    assert(rdp_timing_clocks(&t) == 333);
+    t.overlap_span_startup = 0;
+    t.tex_address = 0;
+    t.words[1] = 2047u << 12;
+    assert(rdp_timing_clocks(&t) == 1675); /* Largest valid LoadBlock. */
+    t.words[1] = 2048u << 12;
+    assert(rdp_timing_clocks(&t) == 1); /* Oversized LoadBlock is empty. */
+    t.words[0] = 0x34003000u;
+    t.words[1] = 2u << 12;
+    assert(rdp_timing_clocks(&t) == 1); /* Inverted S in the same texel. */
+    t.words[0] = 0x30000003u;
+    t.words[1] = 2u;
+    assert(rdp_timing_clocks(&t) == 1); /* Inverted T in the same row. */
+}
+
+static void bus_and_sync_checks(void)
+{
+    static const unsigned releases[] = {5, 24, 11};
+    for (unsigned op = 0; op < 3; ++op) {
+        struct rdp_timing waiting;
+        memset(&waiting, 0, sizeof(waiting));
+        waiting.deadline = 100;
+        waiting.sync_overlap = 20;
+        waiting.length = 2;
+        waiting.words[0] = (0x26u + op) << 24;
+        rdp_timing_finish_at(&waiting, 80, 0, NULL);
+        assert(waiting.deadline == 100 + releases[op] && waiting.sync_overlap == 0);
+    }
+    struct rdp_timing t;
+    struct rdp_timing_bus bus;
+    memset(&t, 0, sizeof(t));
+    memset(&bus, 0, sizeof(bus));
+    t.bus = &bus;
+    bus.active = (1u << RDP_BUS_SI) | (1u << RDP_BUS_SP) | (1u << RDP_BUS_REFRESH);
+    bus.client[RDP_BUS_SI].begin = 3;
+    bus.client[RDP_BUS_SI].end = 9;
+    bus.client[RDP_BUS_SI].period = bus.client[RDP_BUS_SI].busy = 6;
+    bus.client[RDP_BUS_SP].begin = 6;
+    bus.client[RDP_BUS_SP].end = 12;
+    bus.client[RDP_BUS_SP].period = bus.client[RDP_BUS_SP].busy = 6;
+    bus.client[RDP_BUS_REFRESH].begin = 15;
+    bus.client[RDP_BUS_REFRESH].end = 18;
+    bus.client[RDP_BUS_REFRESH].period = bus.client[RDP_BUS_REFRESH].busy = 3;
+    assert(rdp_timing_bus_service(&t, RDP_BUS_AI, 0, 3, 0) == 5);
+    assert(rdp_timing_bus_service(&t, RDP_BUS_COMMAND, 0, 3, 0) == 6);
+    assert(rdp_timing_bus_service(&t, RDP_BUS_SPAN, 0, 3, 1) == 7);
+
+    memset(&t, 0, sizeof(t));
+    t.deadline = 100;
+    t.sync_overlap = RDP_TIMING_SYNC_OVERLAP_CLOCKS;
+    const uint32_t fence[] = {0x29000000, 0};
+    struct rdp_timing_sync sync;
+    memset(&sync, 0, sizeof(sync));
+    rdp_timing_words_sync(&t, fence, 2, 0, &sync);
+    assert(sync.strobe_deadline == 96 && sync.drain_deadline == 100 && sync.deadline == 102);
+    memset(&sync, 0, sizeof(sync));
+    rdp_timing_words_sync(&t, fence, 2, 200, &sync);
+    assert(sync.strobe_deadline == 233 && sync.deadline == 234);
+}
+
+static void alpha_compare_checks(void)
+{
+    struct rdp_timing t;
+    memset(&t, 0, sizeof(t));
+    const uint32_t setup[] = {
+        0x3a000000, 100, 0x39000000, 100,                /* Alpha and threshold. */
+        0x3c000000, (3u << 9) | 7u,                     /* Cycle 0 primitive, cycle 1 zero. */
+        0x2f100030, 1,                                  /* Two-cycle, dither disabled. */
+    };
+    rdp_timing_words(&t, setup, sizeof(setup) / sizeof(setup[0]), 0);
+    assert(rdp_timing_alpha_result(&t) == 0);
+    t.blend_color = 104;
+    assert(rdp_timing_alpha_result(&t) == 1);
+    const uint32_t dither[] = {0x2f100000, 1};
+    rdp_timing_words(&t, dither, 2, 0);
+    assert(rdp_timing_alpha_result(&t) == -1);
+    t.blend_color = 108;
+    assert(rdp_timing_alpha_result(&t) == 1);
+    const uint32_t key[] = {0x2f000130, 1};
+    rdp_timing_words(&t, key, 2, 0);
+    assert(rdp_timing_alpha_result(&t) == -1);
+    const uint32_t normal[] = {0x2f000030, 1};
+    rdp_timing_words(&t, normal, 2, 0);
+    assert(rdp_timing_alpha_result(&t) == 1);
+    t.alpha_modes = 0; /* A legacy state lacks the high mode flags. */
+    assert(rdp_timing_alpha_result(&t) == -1);
+
+    const uint32_t two_cycle[] = {0x2f100030, 1};
+    rdp_timing_words(&t, two_cycle, 2, 0);
+    t.right = t.bottom = 4;
+    t.scissor_field = 3;
+    struct port_test_trace trace = {0, 0, 0, 0, 0};
+    struct port_test_trace expected = {0, 0, 0, 0, 0};
+    t.observe_busy = port_busy;
+    t.busy_context = &trace;
+    const uint32_t rectangle[] = {0x36004004, 0};
+    rdp_timing_words(&t, rectangle, 2, 100);
+    port_busy(&expected, 400, 403, 3);
+    assert(!t.reject && trace.busy_count == 1 && trace.busy_hash == expected.busy_hash);
 }
 
 static void raster_work_checks(void)
@@ -86,14 +195,21 @@ static void raster_work_checks(void)
     struct rdp_timing t;
     memset(&t, 0, sizeof(t));
     t.cycle_type = 2;
-    t.fb_width = 8;
+    t.fb_width = 64;
+    t.fb_size = 1;
+    assert(rdp_timing_rectangle(&t, 0, 0, 8, 4) == 36);
+    assert(rdp_timing_rectangle(&t, 0, 0, 64, 4) == 64); /* Four texels per copy step. */
+    t.cycle_type = 3;
+    assert(rdp_timing_rectangle(&t, 0, 0, 8, 4) == 36);
     t.fb_size = 2;
-    assert(rdp_timing_rectangle(&t, 0, 0, 8, 4) == 8);
+    assert(rdp_timing_rectangle(&t, 0, 0, 64, 4) == 64); /* Wide fill is store-bound. */
+    t.cycle_type = 2;
     t.fb_size = 3;
-    assert(rdp_timing_rectangle(&t, 0, 0, 8, 4) == 16);
+    assert(rdp_timing_rectangle(&t, 0, 0, 32, 4) == 64);
     t.fb_address = 4;
     t.scissor_field = 3;
-    assert(rdp_timing_rectangle(&t, 0, 0, 8, 4) == 10);
+    /* Two unaligned store rows and two edge-walker-only rows. */
+    assert(rdp_timing_rectangle(&t, 0, 0, 32, 4) == 52);
 
     memset(&t, 0, sizeof(t));
     t.length = 8;
@@ -111,8 +227,33 @@ static void raster_work_checks(void)
     rdp_timing_record_uniform(&t, t.z_address, t.fb_width, 1, 0);
     uint64_t rejected = rdp_timing_clocks(&t);
     assert(t.reject && rdp_timing_uniform(&t, t.z_address));
-    rdp_timing_invalidate_range(&t, t.z_address, 2);
+    rdp_timing_invalidate_range(&t, t.z_address + 2, 0);
+    assert(rdp_timing_uniform(&t, t.z_address));
+    rdp_timing_invalidate_range(&t, t.z_address + t.rdram_bytes, 2);
     assert(rdp_timing_clocks(&t) > rejected && !t.reject);
+
+    t.words[0] = 0x08800010u;
+    t.words[1] = 16u << 16;
+    t.bottom = 16;
+    t.cycle_type = 3;
+    t.scissor_field = 3;
+    assert(rdp_timing_clocks(&t) == 40); /* Four delivery clocks and four row walks. */
+
+    t.left = t.right = 3;
+    rdp_timing_record_uniform(&t, t.fb_address, t.fb_width, 4, 0);
+    assert(rdp_timing_clocks(&t) == 4); /* An empty fractional scissor renders nothing. */
+    assert(rdp_timing_uniform(&t, t.fb_address));
+
+    t.length = 2;
+    t.left = 0;
+    t.right = 40;
+    t.fb_width = 4;
+    t.scissor_field = 0;
+    t.words[0] = 0x36000000u | (36u << 12);
+    t.words[1] = 0;
+    rdp_timing_record_uniform(&t, t.fb_address + 16, 4, 1, 0);
+    assert(rdp_timing_clocks(&t) == 10);
+    assert(!rdp_timing_uniform(&t, t.fb_address + 16));
 }
 
 static void blanking_rectangle_checks(void)
@@ -177,24 +318,24 @@ static void fixed_checks(void)
     assert(rdp_timing_adapter_feed_words(&a, setup, 8, 0));
     assert(a.timing.deadline == 3 && !a.timing.clock_overhang);
     /* The first command arrives at COUNT 99.5 and retires at 100.25.
-     * A fragmented fence arrives at 100.25 and finishes exactly at 101. */
+     * A fragmented fence keeps the fractional submission time. */
     init(&a, &trace);
-    struct rdp_timing_sync fractional = {0, 0, 0, 0, 0};
+    struct rdp_timing_sync fractional = {0, 0, 0, 0, 0, 0, 0};
     rdp_timing_words_sync_at(&a.timing, setup, 2, 100, 2, &fractional);
     assert(a.timing.deadline == 101 && a.timing.clock_overhang == 3);
     rdp_timing_words_sync_at(&a.timing, fences, 1, 101, 3, &fractional);
     assert(!fractional.seen);
     rdp_timing_words_sync_at(&a.timing, fences + 1, 1, 101, 3, &fractional);
-    assert(fractional.seen && fractional.deadline == 101 && !a.timing.clock_overhang);
-    /* A submission at 101.5 starts a new interval instead of inheriting
+    assert(fractional.seen && fractional.deadline == 134 && !a.timing.clock_overhang);
+    /* A submission at 134.5 starts a new interval instead of inheriting
      * the preceding packet's completion time. */
-    rdp_timing_words_sync_at(&a.timing, setup, 2, 102, 2, NULL);
-    assert(a.timing.deadline == 103 && a.timing.clock_overhang == 3);
+    rdp_timing_words_sync_at(&a.timing, setup, 2, 135, 2, NULL);
+    assert(a.timing.deadline == 136 && a.timing.clock_overhang == 3);
     init(&a, &trace);
     assert(rdp_timing_adapter_feed_words(&a, fences, 1, 0));
     assert(!trace.fence_count && a.timing.pos == 1 && !a.timing.deadline);
     assert(rdp_timing_adapter_feed_words(&a, fences + 1, 5, 0));
-    assert(trace.fence_count == 2 && trace.first_fence == 1 && trace.last_fence == 3);
+    assert(trace.fence_count == 2 && trace.first_fence == 34 && trace.last_fence == 69);
     before = port_state_hash(&a.timing);
     assert(!rdp_timing_adapter_feed_be(&a, fences, 3, 0));
     assert(!rdp_timing_adapter_feed_words(&a, NULL, 1, 0));
@@ -214,7 +355,7 @@ static void fixed_checks(void)
     }
     init(&a, &trace);
     assert(rdp_timing_adapter_feed_be(&a, be, n * 4, 0));
-    assert(a.timing.deadline == 79 && a.timing.clock_overhang == 1 && trace.fence_count == 1);
+    assert(a.timing.deadline == 112 && a.timing.clock_overhang == 1 && trace.fence_count == 1);
     init(&restored, &other);
     for (i = 0; i < n; ++i) assert(rdp_timing_adapter_feed_words(&restored, words + i, 1, 0));
     assert(port_state_hash(&a.timing) == port_state_hash(&restored.timing));
@@ -390,6 +531,8 @@ static void differential(void)
 int main(void)
 {
     texture_load_checks();
+    bus_and_sync_checks();
+    alpha_compare_checks();
     raster_work_checks();
     blanking_rectangle_checks();
     fixed_checks();
