@@ -60,7 +60,12 @@ int main(int argc, char **argv) {
             [](const Option &option) { return option.key == "n64emu_cycle_timing"; });
         if (core.loaded() || timing == core.options.end() || timing->value != "off")
             throw std::runtime_error("Core options must restore before a ROM is opened");
-        core.set_option(*timing, "on");
+        size_t checked = 0, unchecked = 0;
+        if (!timing->category.empty() || timing->label != "Cycle Timing" ||
+            !core_option_boolean(*timing, checked, unchecked) ||
+            timing->values[checked] != "on" || timing->values[unchecked] != "off")
+            throw std::runtime_error("Cycle Timing must be a top-level checkbox that enables Accurate timing");
+        core.set_option(*timing, timing->values[checked]);
         auto pak = std::find_if(core.options.begin(), core.options.end(),
             [](const Option &option) { return option.key == "mupen64plus-pak3"; });
         if (pak == core.options.end() || pak->value != "rumble")
@@ -74,6 +79,11 @@ int main(int argc, char **argv) {
         saved = cJSON_GetObjectItemCaseSensitive(values.get(), "mupen64plus-pak3");
         if (!cJSON_IsString(saved) || std::string(saved->valuestring) != "memory")
             throw std::runtime_error("Player Pak options must save before a ROM is opened");
+        core.set_option(*timing, timing->values[unchecked]);
+        values = config_section(directory, "core_options");
+        saved = cJSON_GetObjectItemCaseSensitive(values.get(), "n64emu_cycle_timing");
+        if (!cJSON_IsString(saved) || std::string(saved->valuestring) != "off")
+            throw std::runtime_error("Disabling Cycle Timing must save Cycle Timing Off");
         dsp_chain chain;
         dsp_chain_window dsp;
         const char *tabs[] = {"Video", "Audio", "Input", "Core"};

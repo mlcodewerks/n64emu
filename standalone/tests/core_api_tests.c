@@ -48,6 +48,7 @@ int main(int argc, char **argv)
     CHECK(!n64emu_set_option("wtfn64_timing", "on"));
     CHECK(n64emu_get_option(option_index("n64emu_cycle_timing"), &option));
     CHECK(!strcmp(option.key, "n64emu_cycle_timing") && !strcmp(option.value, "on"));
+    CHECK(!strcmp(option.label, "Cycle Timing") && option.category == NULL);
     CHECK(n64emu_set_option(option.key, "off"));
     CHECK(!n64emu_set_option(option.key, "fast"));
     CHECK(n64emu_set_option(option.key, "on"));
@@ -72,7 +73,7 @@ int main(int argc, char **argv)
     }
     for (unsigned i = 0; i < n64emu_option_count(); ++i) {
         CHECK(n64emu_get_option(i, &option));
-        if (!strcmp(option.key, "n64emu_cycle_timing") || !strcmp(option.key, "n64emu_cpu_overclock") ||
+        if (!strcmp(option.key, "n64emu_cpu_overclock") ||
             !strcmp(option.key, "n64emu_rdp_scale") ||
             !strcmp(option.key, switches[0]) || !strcmp(option.key, switches[1]))
             CHECK(option.category && !strcmp(option.category, "hacks"));

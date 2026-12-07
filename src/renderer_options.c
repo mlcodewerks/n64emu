@@ -91,9 +91,11 @@ void renderer_register_options(retro_environment_t environment)
                 "Changes take effect when content is restarted." :
                 "Changes take effect while content is running.";
             if (!strcmp(d->key, "n64emu_cycle_timing")) {
-                d->desc = "Disable Cycle Timing";
-                d->info = "Disabled models CPU caches and pipeline interlocks. Enabled estimates CPU RAM timing from graphics activity and may skip disabled floating-point inexact-status reporting. Both retain arithmetic results, enabled exceptions and RCP timing. Restart content after changing this option.";
-                d->category_key = "hacks";
+                d->desc = "Cycle Timing";
+                d->info = "Enabled models CPU caches and pipeline interlocks. Disabled uses cacheless CPU RAM "
+                          "timing and may skip disabled floating-point inexact-status reporting. Both retain "
+                          "RCP timing, arithmetic results and enabled exceptions. Close and reopen content "
+                          "to apply this setting.";
             }
             if (!strcmp(d->key, "n64emu_cpu_overclock")) {
                 d->info = "Run more emulated CPU cycles per system tick. 1x is stock. Higher multipliers can change game behavior. Save states require the same multiplier. Restart content after changing this option.";
@@ -129,7 +131,7 @@ void renderer_register_options(retro_environment_t environment)
                         !strcmp(p, "rumble") ? "Rumble Pak" :
                         !strcmp(p, "transfer") ? "Transfer Pak" : "None";
                 else if (!strcmp(d->key, "n64emu_cycle_timing"))
-                    d->values[j - 1].label = !strcmp(p, "on") ? "Disabled" : "Enabled";
+                    d->values[j - 1].label = !strcmp(p, "on") ? "Enabled" : "Disabled";
                 p = next;
             } while (p && j < RETRO_NUM_CORE_OPTION_VALUES_MAX - 1);
             d->default_value = d->values[0].value;
@@ -261,14 +263,14 @@ void renderer_read_options(retro_environment_t env)
     s->upscale = 1;
 #else
     /* Explicit opt-in; obsolete/invalid settings leave Accurate enabled. */
-    const char *timing = value(env, "n64emu_cycle_timing", "on");
+    const bool disable_cache_timing = !strcmp(value(env, "n64emu_cycle_timing", "on"), "off");
     const char *overclock = value(env, "n64emu_cpu_overclock", "1x");
     const char *scale = value(env, "n64emu_rdp_scale", "1x");
-    s->per_cycle_timing = strcmp(timing, "off") != 0;
+    s->per_cycle_timing = !disable_cache_timing;
     s->cpu_overclock_shift = !strcmp(overclock, "2x") ? 1 : !strcmp(overclock, "4x") ? 2 : 0;
     s->ignore_tlb_exceptions = toggle(env, "n64emu_ignore_tlb_exceptions", false);
     s->disable_expansion_pak = toggle(env, "n64emu_disable_expansion_pak", false);
-    s->relaxed_fp_status = N64EMU_RELAXED_FP_STATUS_AVAILABLE && !s->per_cycle_timing;
+    s->relaxed_fp_status = N64EMU_RELAXED_FP_STATUS_AVAILABLE && disable_cache_timing;
     s->component_timing = true;
     s->upscale = !strcmp(scale, "4x") ? 4 : !strcmp(scale, "2x") ? 2 : 1;
 #endif

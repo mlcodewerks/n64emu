@@ -85,7 +85,14 @@ bool core_option_boolean(const Option &option, size_t &enabled, size_t &disabled
     if (first < 0 || second < 0 || first == second)
         return false;
     enabled = first ? 0 : 1;
-    disabled = first ? 1 : 0;
+    // Display labels can invert the meaning of the stored on/off values.
+    if (option.value_labels.size() == 2) {
+        const int first_label = boolean_token(option.value_labels[0]);
+        const int second_label = boolean_token(option.value_labels[1]);
+        if (first_label >= 0 && second_label >= 0 && first_label != second_label)
+            enabled = first_label ? 0 : 1;
+    }
+    disabled = 1 - enabled;
     return true;
 }
 

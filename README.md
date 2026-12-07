@@ -142,18 +142,20 @@ and give the `.key` file the archive's base name.
 The core verifies the decrypted game's SHA-1 against the metadata before
 booting. The direct boot path is experimental.
 
-### Compatibility hacks
+### Cycle timing
 
+**Cycle Timing** appears directly under **Settings → Core** in standalone
+and **Core Options** in RetroArch. Enabled is the default and uses Accurate
+CPU cache and pipeline timing. Disabled uses cacheless CPU RAM timing and
+reduces the RAM allowance during sustained rendering gaps. The lower
+allowance takes effect sooner during interlaced output. Short cartridge
+DMA bursts retain the usual RAM allowance. Both modes retain RCP timing.
+Close and reopen the game to apply the change.
+
+### Compatibility hacks
 
 Open **Settings → Core → Hacks** in standalone or **Core Options → Hacks**
 in RetroArch. These settings take effect when content restarts.
-
-**Disable Cycle Timing** defaults to Disabled, which models CPU caches and
-pipeline interlocks. Enabled uses a cacheless CPU RAM estimate with a lower
-allowance during sustained rendering gaps. The lower allowance takes effect
-sooner during interlaced output. Short cartridge DMA bursts retain the usual
-RAM allowance. Both modes retain RCP timing. Saved
-`n64emu_cycle_timing` values are `on` for Disabled and `off` for Enabled.
 
 **RDP resolution scale** supports 1x, 2x, or 4x. Restart the game to apply it.
 
