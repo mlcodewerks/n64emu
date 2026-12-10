@@ -54,8 +54,10 @@ enum { RDP_SYNC_STATE_OFFSET = RDP_RASTER_STATE_OFFSET + 200, RDP_SYNC_STATE_TAG
 enum { AI_PREFETCH_STATE_OFFSET = RDP_SYNC_STATE_OFFSET + 8, AI_PREFETCH_STATE_TAG = 0x41495046 };
 enum { SP_DMA_PROGRESS_OFFSET = AI_PREFETCH_STATE_OFFSET + 24, SP_DMA_PROGRESS_TAG = 0x5350444d };
 enum { DP_DMA_PROGRESS_OFFSET = SP_DMA_PROGRESS_OFFSET + 36, DP_DMA_PROGRESS_TAG = 0x4450444d };
-_Static_assert(DP_DMA_PROGRESS_OFFSET + 36 + 32 * sizeof(int64_t) <= 20480,
-    "RDP raster state exceeds its reserved area");
+enum { VI_LINE_STATE_OFFSET = DP_DMA_PROGRESS_OFFSET + 36 + 32 * sizeof(int64_t),
+       VI_LINE_STATE_TAG = 0x56494c4e };
+_Static_assert(VI_LINE_STATE_OFFSET + 12 <= 20480,
+    "RCP state exceeds its reserved area");
 enum { RDP_ALPHA_STATE_TAG = 0x5244414cu };
 
 static const char* savestate_magic = "M64+SAVE";
@@ -917,6 +919,12 @@ int core_state_load(struct device* dev, const void *data)
     dev->sp.clock_overhang = version >= 0x00011800 ? GETDATA(curr, uint32_t) & 3u : 0;
     if (version < 0x00011100)
         dev->sp.rsp_completion_status &= SP_STATUS_HALT | SP_STATUS_BROKE;
+    curr = data_0001_0200 + VI_LINE_STATE_OFFSET;
+    if (version >= 0x00011a00 && GETDATA(curr, uint32_t) == VI_LINE_STATE_TAG) {
+        const uint32_t pending = GETDATA(curr, uint32_t);
+        const uint32_t count = GETDATA(curr, uint32_t);
+        if (pending) add_interrupt_event_count(&dev->r4300.cp0, VI_LINE_EVT, count);
+    } else vi_restore_line_interrupt(&dev->vi);
 #ifdef __LIBRETRO__
     n64video_load_noise(data_0001_0200 + 20480);
 #endif
@@ -1710,6 +1718,11 @@ int core_state_save(const struct device* dev, void *data)
     PUTDATA(curr, uint32_t, dev->dp.command_count);
     PUTDATA(curr, uint32_t, dev->dp.command_decoded);
     PUTARRAY(dev->dp.command_release, curr, int64_t, dev->dp.command_count);
+    curr = save->data + 16788288 + sizeof(queue) + 4 + VI_LINE_STATE_OFFSET;
+    const unsigned* vi_line = get_event(&dev->r4300.cp0.q, VI_LINE_EVT);
+    PUTDATA(curr, uint32_t, VI_LINE_STATE_TAG);
+    PUTDATA(curr, uint32_t, vi_line != NULL);
+    PUTDATA(curr, uint32_t, vi_line ? *vi_line : 0);
     if (!rdp_counters_save(&dev->dp.counters,
             save->data + 16788288 + sizeof(queue) + 4 + RDP_COUNTER_STATE_OFFSET,
             RDP_COUNTER_STATE_BYTES)) { free(save->data); free(save); return 0; }

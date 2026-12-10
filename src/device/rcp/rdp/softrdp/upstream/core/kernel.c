@@ -180,9 +180,11 @@ static SR_ALWAYS_INLINE texture_sample triangle_texture(const kernel_span *span,
         s = stage_texcoord_direct(a.s);
         t = stage_texcoord_direct(a.t);
     }
+    const int32_t sample_s = stage_texture_coordinate(s);
+    const int32_t sample_t = stage_texture_coordinate(t);
     if (!span->lod)
         return sample_texels(span, &primitive->texture, &primitive->texture_cycle1,
-                             s, t, 0u, full);
+                             sample_s, sample_t, 0u, full);
 
     /* The x neighbour is the next pixel in walking order, which is the one to
      * the left in a non-flipped triangle. Its divide is then the previous
@@ -226,9 +228,9 @@ static SR_ALWAYS_INLINE texture_sample triangle_texture(const kernel_span *span,
      * samples the primitive's base tile pair; only the fraction is computed. */
     if (!primitive->texture_lod)
         return sample_texels(span, &primitive->texture, &primitive->texture_cycle1,
-                             s, t, lod.fraction, full);
+                             sample_s, sample_t, lod.fraction, full);
     return sample_texels(span, &primitive->lod_textures[lod.tile0],
-                         &primitive->lod_textures_cycle1[lod.tile1], s, t,
+                         &primitive->lod_textures_cycle1[lod.tile1], sample_s, sample_t,
                          lod.fraction, full);
 }
 
@@ -1308,24 +1310,39 @@ static sr_result copy_write_group(sr_memory *memory,
                                            const rdp_copy_group *group,
                                            rdp_copy_hidden_pair *pending)
 {
+    const rdp_texture_size size = primitive->framebuffer.color_image.size;
+    const rdp_blend_state *blend = &primitive->fragment.blend;
+    const bool alpha_compare = (primitive->plan.stages & RDP_DRAW_ALPHA_COMPARE) != 0;
     for (uint32_t lane = 0; lane < group->count; lane++) {
         if (!(group->valid_mask & (uint8_t)(1u << lane))) continue;
         const uint16_t copy_value = group->value[lane];
-        const bool passes_alpha =
-            !(primitive->plan.stages & RDP_DRAW_ALPHA_COMPARE) ||
-            (primitive->framebuffer.color_image.size == RDP_SIZE_16BPP
-                ? (copy_value & 1u) != 0u
-                : copy_value >= primitive->fragment.blend.blend_color.a);
-        if (!passes_alpha) continue;
+        const int lane_x = first_x + direction * (int)(lane * SOFTRDP_SCALE);
+        if (alpha_compare) {
+            if (size == RDP_SIZE_16BPP) {
+                if (!(copy_value & 1u)) continue;
+            } else {
+                uint8_t threshold = blend->blend_color.a;
+                if (size == RDP_SIZE_8BPP && blend->alpha_compare_dither) {
+                    /* MS_SI compares the aligned destination word after the
+                     * copy-data shuffler. Each byte rotates the same threshold. */
+                    const uint32_t address = primitive->framebuffer.color_image.address +
+                        framebuffer_raster_pixel(&primitive->framebuffer, (uint32_t)lane_x, y);
+                    const uint32_t noise = (uint8_t)rdp_pixel_noise(address >> 2,
+                        sr_raster_to_pixel(y), primitive->color.primitive_counter);
+                    const uint32_t shift = (address & 3u) * 2u;
+                    threshold = (uint8_t)((noise >> shift) | (noise << (8u - shift)));
+                }
+                if (copy_value < threshold) continue;
+            }
+        }
         for (uint32_t sx = 0; sx < (uint32_t)SOFTRDP_SCALE; sx++) {
-            const int pixel_x = first_x + direction *
-                (int)(lane * (uint32_t)SOFTRDP_SCALE + sx);
+            const int pixel_x = lane_x + direction * (int)sx;
             if (direction > 0 ? pixel_x > terminal_x : pixel_x < terminal_x)
                 break;
             const sr_result result = framebuffer_write_copy(memory,
                 &primitive->framebuffer, (uint32_t)pixel_x, y, copy_value);
             if (result != SR_OK) return result;
-            if (pending && primitive->framebuffer.color_image.size <= RDP_SIZE_8BPP)
+            if (pending && size <= RDP_SIZE_8BPP)
                 copy_accumulate_hidden_pair(memory, primitive, pending,
                     (uint32_t)pixel_x, y, copy_value);
         }
@@ -1357,6 +1374,8 @@ static sr_result kernel_copy_triangle(sr_memory *memory,
         int32_t base_s, base_t;
         if (primitive->texture.perspective) {
             stage_perspective_divide(s, t, w, &base_s, &base_t);
+            base_s = stage_texture_coordinate(base_s);
+            base_t = stage_texture_coordinate(base_t);
         } else {
             base_s = stage_texcoord_direct(s);
             base_t = stage_texcoord_direct(t);

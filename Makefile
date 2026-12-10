@@ -355,6 +355,11 @@ CXXFLAGS    += $(CPUOPTS) $(COREFLAGS) $(INCFLAGS) $(PLATCFLAGS) $(fpic) $(CPUFL
 CFLAGS      += $(CPUOPTS) $(COREFLAGS) $(INCFLAGS) $(PLATCFLAGS) $(fpic) $(CPUFLAGS) $(DYNAFLAGS) $(SHARED_TLS_FLAGS)
 
 $(CORE_DIR)/src/device/r4300/cpu_ops.o $(CORE_DIR)/src/device/r4300/jit_runtime.o: CFLAGS += -O3
+
+N64EMU_VERSION_FILE := $(CORE_DIR)/VERSION
+$(CORE_DIR)/src/core/runtime.o: $(N64EMU_VERSION_FILE)
+$(CORE_DIR)/src/core/runtime.o: private override CPPFLAGS += -DN64EMU_VERSION='"$(strip $(file <$(N64EMU_VERSION_FILE)))"'
+
 # Keep precise host operations behind an integer ABI; dispatch and guest checks use fast-math.
 $(CORE_DIR)/src/device/r4300/cpu_ops.o: CFLAGS += -ffast-math
 $(CORE_DIR)/src/device/r4300/fpu_native.o: CFLAGS += -O3 -fno-fast-math -fno-math-errno -frounding-math -ffp-contract=off

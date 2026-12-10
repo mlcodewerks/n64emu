@@ -77,7 +77,7 @@ struct pif
 
 static osal_inline uint32_t pif_address(uint32_t address)
 {
-    return (address & 0xfffc);
+    return address & (PIF_ROM_SIZE + PIF_RAM_SIZE - 4u);
 }
 
 void init_pif(struct pif* pif,

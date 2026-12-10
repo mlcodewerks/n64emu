@@ -35,6 +35,36 @@ static void check_noise_alignment(void)
     }
 }
 
+static void check_dither_reconstruction(void)
+{
+    enum { COUNT = 9 };
+    vi_aa_texel above[COUNT + 4], mid[COUNT + 4], below[COUNT + 4];
+    const vi_aa_texel *rows[] = {above + 2, mid + 2, below + 2};
+    sr_rgba8 out[COUNT];
+    vi_scanout_plan plan = { .dither_filter_enable = true };
+
+    for (unsigned coverage = 0; coverage <= 7; coverage += 7) {
+        for (unsigned i = 0; i < COUNT + 4; i++) {
+            above[i] = (vi_aa_texel){0x90, 0x20, 0xff, 0};
+            mid[i] = (vi_aa_texel){0x85, 0x2b, 0xf9, coverage};
+            below[i] = (vi_aa_texel){0x81, 0x2f, 0xf8, 0};
+        }
+        for (unsigned aa = 0; aa <= VI_AA_REPLICATE; aa++) {
+            plan.aa_mode = aa;
+            vi_filter_row(&plan, rows, 0, COUNT, false, out, true);
+            /* Three neighbours above contribute +1 to red and -1 to green.
+             * Every blue sample is in the centre's 5-bit bin. */
+            const bool reconstruct = coverage == 7 || aa >= VI_AA_RESAMP_ONLY;
+            for (unsigned x = 0; x < COUNT; x++) {
+                assert(out[x].r == (reconstruct ? 0x88 : 0x85));
+                assert(out[x].g == (reconstruct ? 0x28 : 0x2b));
+                assert(out[x].b == 0xf9);
+                assert(out[x].a == (reconstruct ? 7 : 0));
+            }
+        }
+    }
+}
+
 static uint32_t check_filtered_scanout(void)
 {
     enum { RAM_BYTES = 8192, WIDTH = 57 * SOFTRDP_SCALE, HEIGHT = 13 * SOFTRDP_SCALE };
@@ -121,6 +151,7 @@ static void check_sample_import(void)
 int main(void)
 {
     check_noise_alignment();
+    check_dither_reconstruction();
     static uint8_t ram[8 * 1024 * 1024];
     sr_memory memory = {0};
     memory.rdram = ram; memory.rdram_size = sizeof(ram);
@@ -181,10 +212,11 @@ int main(void)
     }
     printf("Overscan VI bounds: %u NTSC/PAL, RGBA16/32, progressive/interlaced, filter/bypass checks at %ux passed.\n",
            checks, SOFTRDP_SCALE);
-    /* Captured from the scalar renderer before the packed row filters. This
-     * also covers framebuffer alpha, borders and untouched stride padding. */
-    static const uint32_t scanout_hash[] = {0x7a39c39bu, 0xa8db90dfu, 0xb072c3b7u};
+    /* Scalar scanout reference, including alpha, borders and stride padding. */
+    static const uint32_t scanout_hash[] = {0xa116893du, 0x05925f85u, 0xf1ac042du};
     const uint32_t hash = check_filtered_scanout();
+    if (hash != scanout_hash[SR_SCALE_LOG2])
+        fprintf(stderr, "Unexpected %ux scanout hash: %08x\n", SOFTRDP_SCALE, hash);
     assert(hash == scanout_hash[SR_SCALE_LOG2]);
 #if SOFTRDP_SCALE > 1
     check_sample_import();

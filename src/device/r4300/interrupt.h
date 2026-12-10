@@ -50,5 +50,6 @@ void nmi_int_handler(void* opaque);
 #define CPU_WRITE_EVT 0x1000
 #define AI_FETCH_EVT 0x2000
 #define DP_DMA_EVT  0x4000
+#define VI_LINE_EVT 0x8000
 
 #endif /* N64EMU_DEVICE_R4300_INTERRUPT_H */

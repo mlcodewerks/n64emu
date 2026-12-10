@@ -402,7 +402,7 @@ void core_runtime_set_environment(retro_environment_t cb)
 void core_runtime_get_system_info(struct retro_system_info *info)
 {
     info->library_name = "n64emu";
-    info->library_version = "0.01";
+    info->library_version = N64EMU_VERSION;
 #ifdef N64EMU_USF
     info->valid_extensions = "n64|v64|z64|bin|u1";
 #else

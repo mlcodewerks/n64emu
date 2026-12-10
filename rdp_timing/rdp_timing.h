@@ -73,6 +73,7 @@ struct rdp_timing {
     const struct rdp_timing_bus *bus;
     uint64_t delivery_clocks;
     unsigned rdram_commands;
+    unsigned flush_spans;
     void (*observe_fetch)(void *, int64_t, unsigned);
 };
 
@@ -1234,6 +1235,11 @@ static inline uint64_t rdp_timing_clocks_queued(struct rdp_timing* t, int queued
     t->vi_elapsed = t->delivery_clocks;
     t->span_fraction = 0;
     t->reject = 0;
+    if (t->flush_spans && ((op >= 8 && op <= 15) || op == 0x24 || op == 0x25 ||
+        op == 0x30 || op == 0x33 || op == 0x34 || op == 0x36)) {
+        RDP_TIMING_OBSERVE_COMMAND(t, op, 0);
+        return t->delivery_clocks;
+    }
     if (op == 0x3a) t->primitive_color = w[1];
     if (op == 0x3b) t->environment_color = w[1];
     if (op == 0x39) t->blend_color = w[1];
@@ -1420,9 +1426,10 @@ static inline void rdp_timing_finish_at(struct rdp_timing* t, int64_t submitted,
         t->sync_overlap = 0;
     }
     unsigned op = (t->words[0] >> 24) & 63;
-    unsigned primitive = (op >= 8 && op <= 15) || op == 0x24 || op == 0x25 || op == 0x36;
+    unsigned primitive = !t->flush_spans &&
+        ((op >= 8 && op <= 15) || op == 0x24 || op == 0x25 || op == 0x36);
     unsigned sync_op = op >= 0x26 && op <= 0x29;
-    unsigned load = op == 0x30 || op == 0x33 || op == 0x34;
+    unsigned load = !t->flush_spans && (op == 0x30 || op == 0x33 || op == 0x34);
     int64_t begin = t->deadline >= INT64_MIN / 4 && t->deadline <= INT64_MAX / 4 ?
         (t->deadline == INT64_MIN / 4 && t->clock_overhang ? INT64_MIN :
             t->deadline * 4 - t->clock_overhang) : INT64_MAX;

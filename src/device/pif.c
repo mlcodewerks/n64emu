@@ -522,8 +522,10 @@ void write_pif_mem(void* opaque, uint32_t address, uint32_t value, uint32_t mask
         return;
     }
 
-    if ((pif->si->regs[SI_STATUS_REG] & (SI_STATUS_DMA_BUSY | SI_STATUS_IO_BUSY)) == SI_STATUS_DMA_BUSY)
+    if ((pif->si->regs[SI_STATUS_REG] & (SI_STATUS_DMA_BUSY | SI_STATUS_IO_BUSY)) == SI_STATUS_DMA_BUSY) {
+        pif->si->regs[SI_STATUS_REG] |= SI_STATUS_DMA_ERROR;
         return;
+    }
     /* PIF RAM receives the complete shifted CPU bus word, including SB/SH. */
     *(uint32_t*)(&pif->base[addr]) = fromhl(value);
 

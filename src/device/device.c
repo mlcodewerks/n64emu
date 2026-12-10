@@ -107,7 +107,8 @@ void init_device(struct device* dev,
         { dev,             reset_hard_handler          }, /* reset_hard */
         { &dev->sp,        rsp_end_of_dma_event        },
         { &dev->ai,        ai_fetch_event             },
-        { &dev->dp,        rdp_dma_event               }
+        { &dev->dp,        rdp_dma_event               },
+        { &dev->vi,        vi_line_interrupt_event     }
     };
 
 #define R(x) read_ ## x

@@ -528,6 +528,30 @@ static void differential(void)
 }
 #endif
 
+static void flush_span_checks(void)
+{
+    const uint32_t commands[] = {
+        0x3f10000f, 0x1000, 0x3d10000f, 0x2000, 0x2f300000, 0,
+        0x3603c03c, 0, 0x34000000, 0x0003c03c, 0x29000000, 0
+    };
+    uint32_t no_spans[sizeof(commands) / sizeof(*commands)];
+    memcpy(no_spans, commands, sizeof(commands));
+    memset(no_spans + 6, 0, 4 * sizeof(uint32_t));
+    struct rdp_timing normal, flushed, reference;
+    memset(&normal, 0, sizeof(normal));
+    normal.right = normal.bottom = 4095;
+    flushed = reference = normal;
+    flushed.flush_spans = 1;
+    struct rdp_timing_sync normal_sync = {0}, flushed_sync = {0}, reference_sync = {0};
+    const unsigned words = sizeof(commands) / sizeof(*commands);
+    rdp_timing_words_sync_at(&normal, commands, words, 0, 0, &normal_sync);
+    rdp_timing_words_sync_at(&flushed, commands, words, 0, 0, &flushed_sync);
+    rdp_timing_words_sync_at(&reference, no_spans, words, 0, 0, &reference_sync);
+    assert(normal_sync.seen && flushed_sync.seen && reference_sync.seen);
+    assert(flushed_sync.deadline == reference_sync.deadline && flushed_sync.deadline < normal_sync.deadline);
+    assert(flushed.fb_width == 16 && flushed.tex_width == 16 && flushed.cycle_type == 3);
+}
+
 int main(void)
 {
     texture_load_checks();
@@ -535,6 +559,7 @@ int main(void)
     alpha_compare_checks();
     raster_work_checks();
     blanking_rectangle_checks();
+    flush_span_checks();
     fixed_checks();
     buffered_checks();
     puts("Portable API: clock carry, fences, packet sizes, endian input, restore, VI snapshots, invalidation and overflow passed.");

@@ -179,7 +179,7 @@ static inline __m128i sr_vi_reconstruct4(__m128i center, const uint8_t *above,
     const __m128i low = _mm_xor_si128(base, _mm_set1_epi8((char)0x80));
 #endif
     const __m128i high = _mm_or_si128(low, _mm_set1_epi8(7));
-    __m128i sum = sr_vi_reconstruct_tap(base, low, high, sr_vi_load4(above - 4));
+    __m128i sum = sr_vi_reconstruct_tap(center, low, high, sr_vi_load4(above - 4));
     sum = sr_vi_reconstruct_tap(sum, low, high, sr_vi_load4(above));
     sum = sr_vi_reconstruct_tap(sum, low, high, sr_vi_load4(above + 4));
     sum = sr_vi_reconstruct_tap(sum, low, high, sr_vi_load4(mid - 4));

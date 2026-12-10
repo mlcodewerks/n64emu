@@ -287,8 +287,9 @@ int save_eventqueue_infos(const struct cp0* cp0, char *buf)
 
     for (e = cp0->q.first; e != NULL; e = e->next)
     {
-        /* The CPU and AI reconstruct these events from their clocks on load. */
-        if (e->data.type == CPU_WRITE_EVT || e->data.type == AI_FETCH_EVT) continue;
+        /* These events are restored separately from device state. */
+        if (e->data.type == CPU_WRITE_EVT || e->data.type == AI_FETCH_EVT ||
+            e->data.type == VI_LINE_EVT) continue;
         memcpy(buf + len    , &e->data.type , 4);
         memcpy(buf + len + 4, &e->data.count, 4);
         len += 8;
@@ -582,6 +583,11 @@ void gen_interrupt(struct r4300_core* r4300)
         case DP_DMA_EVT:
             remove_interrupt_event(&r4300->cp0);
             call_interrupt_handler(&r4300->cp0, 13);
+            break;
+
+        case VI_LINE_EVT:
+            remove_interrupt_event(&r4300->cp0);
+            call_interrupt_handler(&r4300->cp0, 14);
             break;
 
         case CPU_WRITE_EVT:

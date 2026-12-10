@@ -32,6 +32,7 @@ typedef struct sr_state_snapshot {
 } sr_state_snapshot;
 
 #define DP_STATUS_XBUS_DMA 0x001u
+#define DP_STATUS_FLUSH 0x004u
 #define DP_INTERRUPT 0x20u
 
 static inline uint32_t image_bytes_per_pixel(rdp_texture_size size);
@@ -929,7 +930,8 @@ static sr_result sr_process_rdp_list_internal(sr_context *ctx)
 
     current = read_reg(ctx->host.dp_regs, SR_DP_CURRENT) & ~7u;
     end = read_reg(ctx->host.dp_regs, SR_DP_END) & ~7u;
-    xbus_dma = (read_reg(ctx->host.dp_regs, SR_DP_STATUS) & DP_STATUS_XBUS_DMA) != 0;
+    const uint32_t status = read_reg(ctx->host.dp_regs, SR_DP_STATUS);
+    xbus_dma = (status & DP_STATUS_XBUS_DMA) != 0;
     ctx->debug.last_list_current = current;
     ctx->debug.last_list_end = end;
     ctx->debug.last_list_bytes = end > current ? end - current : 0u;
@@ -1004,6 +1006,17 @@ static sr_result sr_process_rdp_list_internal(sr_context *ctx)
         probe.id = id;
         probe.word_count = (uint8_t)ctx->cmd_word_count;
         memcpy(probe.words, ctx->cmd_words, ctx->cmd_word_count * sizeof(uint32_t));
+        if (status & DP_STATUS_FLUSH) {
+            /* EW suppresses span production, while attributes and syncs still
+             * run. Loads latch their tile bounds before producing spans. */
+            if (rdp_command_is_draw(id)) {
+                probe.id = RDP_CMD_NO_OP;
+                memset(probe.words, 0, probe.word_count * sizeof(uint32_t));
+            } else if (id == RDP_CMD_LOAD_BLOCK || id == RDP_CMD_LOAD_TILE || id == RDP_CMD_LOAD_TLUT) {
+                probe.id = RDP_CMD_SET_TILE_SIZE;
+                probe.words[0] = (probe.words[0] & 0x00ffffffu) | ((uint32_t)probe.id << 24);
+            }
+        }
         bool serial_command = false;
         if (rdp_decode_command(&probe) == SR_OK) {
             serial_command = command_crosses_rows(ctx, &probe);
@@ -1013,12 +1026,12 @@ static sr_result sr_process_rdp_list_internal(sr_context *ctx)
             hazard_track(ctx, &probe);
         }
 
-        if (!cmdbuf_append(ctx, ctx->cmd_words, ctx->cmd_word_count)) {
+        if (!cmdbuf_append(ctx, probe.words, probe.word_count)) {
             /* Out of memory: render what we have to bound the buffer, then
              * retry the append. */
             cmdbuf_flush(ctx);
             if (rdp_decode_command(&probe) == SR_OK) hazard_track(ctx, &probe);
-            if (!cmdbuf_append(ctx, ctx->cmd_words, ctx->cmd_word_count)) {
+            if (!cmdbuf_append(ctx, probe.words, probe.word_count)) {
                 ctx->cmd_words_loaded = 0;
                 ctx->debug.last_result = SR_ERROR_INVALID_ARGUMENT;
                 finish_rdp_list(ctx);

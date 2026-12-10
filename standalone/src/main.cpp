@@ -4,6 +4,7 @@
 #include "core_options_window.h"
 #include "dsp_chain_window.h"
 #include "frame_pacing.h"
+#include "git_commit.h"
 #include "imgui.h"
 #include "imgui_impl_win32.h"
 #include "input_window.h"
@@ -36,6 +37,32 @@ using DropHandle = std::unique_ptr<std::remove_pointer_t<HDROP>, decltype(&DragF
 DropHandle dropped(nullptr, DragFinish);
 constexpr int ui_scale_percentages[] = {0, 50, 75, 100, 125, 150, 175, 200};
 constexpr const char *ui_scale_labels[] = {"Auto (fit window)", "50%", "75%", "100%", "125%", "150%", "175%", "200%"};
+constexpr char about_title[] = "About n64emu";
+
+void draw_about_dialog(bool open) {
+    if (open)
+        ImGui::OpenPopup(about_title);
+    if (!ImGui::IsPopupOpen(about_title))
+        return;
+
+    const auto area = ui_work_area();
+    const float width = std::min(area.GetWidth(), ImGui::GetFontSize() * 30.f);
+    ImGui::SetNextWindowPos(area.GetCenter(), ImGuiCond_Always, ImVec2(0.5f, 0.5f));
+    ImGui::SetNextWindowSizeConstraints(ImVec2(width, 0), ImVec2(width, area.GetHeight()));
+    if (ImGui::BeginPopupModal(about_title, nullptr,
+                               ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoSavedSettings)) {
+        ImGui::TextUnformatted("Version " N64EMU_VERSION);
+        ImGui::TextUnformatted("Git commit");
+        ImGui::TextWrapped("%s", N64EMU_GIT_COMMIT);
+        ImGui::Spacing();
+        ImGui::TextWrapped("Copyright (c) 2026, mudlord");
+        ImGui::TextUnformatted("BSD 3-Clause License");
+        ImGui::Spacing();
+        if (ImGui::Button("Close") || ImGui::IsKeyPressed(ImGuiKey_Escape))
+            ImGui::CloseCurrentPopup();
+        ImGui::EndPopup();
+    }
+}
 
 fs::path read_dropped_file(DropHandle drop) {
     const UINT length = DragQueryFileW(drop.get(), 0, nullptr, 0);
@@ -491,6 +518,7 @@ int main() {
                 video.draw(width, height, menu_height);
                 if (!shader.empty() && !video_shaders().error.empty())
                     throw std::runtime_error(video_shaders().error);
+                bool open_about = false;
                 if (ImGui::BeginMainMenuBar()) {
                     if (ImGui::BeginMenu(ICON_FK_FOLDER_OPEN " File")) {
                         if (ImGui::MenuItem("Open Nintendo 64 ROM..."))
@@ -555,7 +583,7 @@ int main() {
                         {"Log", &logs},
                     };
                     const float spacing = ImGui::GetStyle().ItemSpacing.x;
-                    float tools_width = 0;
+                    float tools_width = ImGui::CalcTextSize("Help").x + 2 * spacing;
                     for (const auto &tool : tools)
                         tools_width += ImGui::CalcTextSize(tool.label).x + 2 * spacing;
                     const bool compact = tools_width > ImGui::GetContentRegionAvail().x;
@@ -564,6 +592,10 @@ int main() {
                             ImGui::MenuItem(tool.label, nullptr, tool.visible);
                         if (compact) ImGui::EndMenu();
                     }
+                    if (ImGui::BeginMenu("Help")) {
+                        open_about = ImGui::MenuItem(about_title);
+                        ImGui::EndMenu();
+                    }
                     const char *title = core.loaded() ? core.name().c_str() : "n64emu - no ROM loaded";
                     if (ImGui::CalcTextSize(title).x + 3 * spacing < ImGui::GetContentRegionAvail().x) {
                         ImGui::Separator();
@@ -571,6 +603,7 @@ int main() {
                     }
                     ImGui::EndMainMenuBar();
                 }
+                draw_about_dialog(open_about);
                 try {
                     picker.draw();
                 } catch (const std::exception &e) {

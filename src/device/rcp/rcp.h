@@ -377,6 +377,7 @@ double vi_actual_refresh_rate(const struct vi_controller* vi);
 unsigned int vi_legacy_savestate_delay(const struct vi_controller* vi);
 unsigned int vi_legacy_savestate_count_per_scanline(const struct vi_controller* vi);
 void vi_rebase_timing(struct vi_controller* vi, unsigned int legacy_delay);
+void vi_restore_line_interrupt(struct vi_controller* vi);
 void vi_schedule_vertical_interrupt(struct vi_controller* vi);
 void set_vi_vertical_interrupt(struct vi_controller* vi);
 
@@ -389,6 +390,7 @@ void read_vi_regs(void* opaque, uint32_t address, uint32_t* value);
 void write_vi_regs(void* opaque, uint32_t address, uint32_t value, uint32_t mask);
 
 void vi_vertical_interrupt_event(void* opaque);
+void vi_line_interrupt_event(void* opaque);
 
 
 

@@ -1178,22 +1178,13 @@ void rcp_sample_rdram_bus(void *opaque, struct rdp_timing_bus *bus)
 }
 #endif
 
-static int validate_dma(struct si_controller* si, uint32_t reg)
-{
-    if ((si->regs[reg] & 0x1fffffff) != 0x1fc007c0)
-    {
-        core_log(CORE_LOG_ERROR, "Unknown SI DMA PIF address: %08x", si->regs[reg]);
-        return 0;
-    }
-
-    return 1;
-}
+enum { SI_PIF_ADDR_MASK = PIF_ROM_SIZE + PIF_RAM_SIZE - 4, SI_DRAM_ADDR_MASK = 0xfffffc };
 
 static void copy_pif_rdram(struct si_controller* si)
 {
-    uint32_t* pif_ram = (uint32_t*)si->pif->ram;
     struct rdram* ram = si->ri->rdram;
     const int to_rdram = si->dma_dir == SI_DMA_READ;
+    const uint32_t pif_base = si->regs[to_rdram ? SI_PIF_ADDR_RD64B_REG : SI_PIF_ADDR_WR64B_REG] & SI_PIF_ADDR_MASK;
     uint32_t address = si->dma_dram_addr;
     for (uint32_t offset = 0; offset < PIF_RAM_SIZE; address = 0) {
         uint32_t span = PIF_RAM_SIZE - offset;
@@ -1206,15 +1197,29 @@ static void copy_pif_rdram(struct si_controller* si)
         if (to_rdram) {
             if (valid) {
                 invalidate_r4300_cached_code(si->mi->r4300, address, valid);
-                for (uint32_t i = 0; i < valid; i += 4)
-                    ram->dram[(address + i) / 4] = tohl(pif_ram[(offset + i) / 4]);
+                for (uint32_t i = 0; i < valid; i += 4) {
+                    const uint32_t pif_addr = pif_base + offset + i;
+                    uint32_t word = 0;
+                    if (pif_addr < PIF_ROM_SIZE)
+                        memcpy(&word, si->pif->base + pif_addr, sizeof(word));
+                    else if (pif_addr < PIF_ROM_SIZE + PIF_RAM_SIZE) {
+                        memcpy(&word, si->pif->ram + pif_addr - PIF_ROM_SIZE, sizeof(word));
+                        word = tohl(word);
+                    }
+                    ram->dram[(address + i) / 4] = word;
+                }
                 post_framebuffer_write(&si->dp->fb, address, valid);
             }
         } else {
             if (valid)
                 pre_framebuffer_read_range(&si->dp->fb, address, valid);
-            for (uint32_t i = 0; i < span; i += 4)
-                pif_ram[(offset + i) / 4] = i < valid ? fromhl(ram->dram[(address + i) / 4]) : 0;
+            for (uint32_t i = 0; i < span; i += 4) {
+                const uint32_t pif_addr = pif_base + offset + i;
+                if (pif_addr >= PIF_ROM_SIZE && pif_addr < PIF_ROM_SIZE + PIF_RAM_SIZE) {
+                    const uint32_t word = i < valid ? fromhl(ram->dram[(address + i) / 4]) : 0;
+                    memcpy(si->pif->ram + pif_addr - PIF_ROM_SIZE, &word, sizeof(word));
+                }
+            }
         }
         offset += span;
     }
@@ -1247,30 +1252,15 @@ static unsigned int si_duration(struct si_controller* si, int read)
 #endif
 }
 
-static void dma_si_write(struct si_controller* si)
+static void start_si_dma(struct si_controller* si, bool to_rdram)
 {
-    if (!validate_dma(si, SI_PIF_ADDR_WR64B_REG))
-        return;
-
-    si->dma_dir = SI_DMA_WRITE;
+    si->dma_dir = to_rdram ? SI_DMA_READ : SI_DMA_WRITE;
     si->dma_dram_addr = si->regs[SI_DRAM_ADDR_REG] & 0xfffff8;
 
     cp0_update_count(si->mi->r4300);
     si->regs[SI_STATUS_REG] |= SI_STATUS_DMA_BUSY;
-    add_interrupt_event(&si->mi->r4300->cp0, SI_INT, si_duration(si, 0) + add_random_interrupt_time(si->mi->r4300));
-}
-
-static void dma_si_read(struct si_controller* si)
-{
-    if (!validate_dma(si, SI_PIF_ADDR_RD64B_REG))
-        return;
-
-    si->dma_dir = SI_DMA_READ;
-    si->dma_dram_addr = si->regs[SI_DRAM_ADDR_REG] & 0xfffff8;
-
-    cp0_update_count(si->mi->r4300);
-    si->regs[SI_STATUS_REG] |= SI_STATUS_DMA_BUSY;
-    add_interrupt_event(&si->mi->r4300->cp0, SI_INT, si_duration(si, 1) + add_random_interrupt_time(si->mi->r4300));
+    add_interrupt_event(&si->mi->r4300->cp0, SI_INT,
+        si_duration(si, to_rdram) + add_random_interrupt_time(si->mi->r4300));
 }
 
 void init_si(struct si_controller* si,
@@ -1301,6 +1291,9 @@ void read_si_regs(void* opaque, uint32_t address, uint32_t* value)
     uint32_t reg = si_reg(address);
 
     *value = reg < SI_REGS_COUNT ? si->regs[reg] : 0;
+    if (reg == SI_PIF_ADDR_RD64B_REG || reg == SI_PIF_ADDR_WR64B_REG)
+        *value &= SI_PIF_ADDR_MASK;
+    if (reg == SI_DRAM_ADDR_REG) *value &= SI_DRAM_ADDR_MASK;
 }
 
 void write_si_regs(void* opaque, uint32_t address, uint32_t value, uint32_t mask)
@@ -1318,17 +1311,16 @@ void write_si_regs(void* opaque, uint32_t address, uint32_t value, uint32_t mask
     {
     case SI_DRAM_ADDR_REG:
         masked_write(&si->regs[SI_DRAM_ADDR_REG], value, mask);
-        si->regs[SI_DRAM_ADDR_REG] &= 0xfffff8;
+        si->regs[SI_DRAM_ADDR_REG] &= SI_DRAM_ADDR_MASK;
         break;
 
     case SI_PIF_ADDR_RD64B_REG:
-        masked_write(&si->regs[SI_PIF_ADDR_RD64B_REG], value, mask);
-        dma_si_read(si);
-        break;
-
     case SI_PIF_ADDR_WR64B_REG:
-        masked_write(&si->regs[SI_PIF_ADDR_WR64B_REG], value, mask);
-        dma_si_write(si);
+        /* Both command ports share the PIF address register. */
+        masked_write(&si->regs[reg], value, mask);
+        si->regs[reg] &= SI_PIF_ADDR_MASK;
+        si->regs[reg == SI_PIF_ADDR_RD64B_REG ? SI_PIF_ADDR_WR64B_REG : SI_PIF_ADDR_RD64B_REG] = si->regs[reg];
+        start_si_dma(si, reg == SI_PIF_ADDR_RD64B_REG);
         break;
 
     case SI_STATUS_REG:
@@ -1345,15 +1337,24 @@ void si_end_of_dma_event(void* opaque)
 
     /* DRAM -> PIF : start the PIF processing */
     if (si->dma_dir == SI_DMA_WRITE) {
-        if (!(si->regs[SI_STATUS_REG] & SI_STATUS_IO_BUSY))
+        if (si->regs[SI_STATUS_REG] & SI_STATUS_IO_BUSY) {
+            process_pif_ram(si->pif);
+        } else {
             copy_pif_rdram(si);
-        process_pif_ram(si->pif);
+            if ((si->regs[SI_PIF_ADDR_WR64B_REG] & SI_PIF_ADDR_MASK) >= PIF_ROM_SIZE)
+                process_pif_ram(si->pif);
+        }
     }
     /* PIF -> DRAM : copy to RDRAM */
     else if (si->dma_dir == SI_DMA_READ) {
-        update_pif_ram(si->pif);
+        if ((si->regs[SI_PIF_ADDR_RD64B_REG] & SI_PIF_ADDR_MASK) + PIF_RAM_SIZE > PIF_ROM_SIZE)
+            update_pif_ram(si->pif);
         copy_pif_rdram(si);
     }
+
+    /* SI_CONTROL increments between beats, leaving the last beat's address. */
+    if (si->dma_dir != SI_NO_DMA && !(si->regs[SI_STATUS_REG] & SI_STATUS_IO_BUSY))
+        si->regs[SI_DRAM_ADDR_REG] = (si->regs[SI_DRAM_ADDR_REG] + PIF_RAM_SIZE - 8) & SI_DRAM_ADDR_MASK;
 
     /* end DMA */
     si->dma_dir = SI_NO_DMA;
@@ -1394,6 +1395,67 @@ unsigned int vi_expected_refresh_rate_from_tv_standard(core_system_type tv_stand
 static unsigned int vi_v_total(const struct vi_controller* vi)
 {
     return (vi->regs[VI_V_SYNC_REG] & UINT32_C(0x3ff)) + 1u;
+}
+
+enum { VI_LINE_IRQ_SYNC_TICKS = 4 };
+
+static int64_t vi_halfline_start(const struct vi_controller* vi, unsigned halfline)
+{
+    const unsigned total = vi_v_total(vi);
+    return vi->field_start_count_clock +
+        (int64_t)(((uint64_t)halfline * vi->field_ticks + total - 1) / total);
+}
+
+static void vi_queue_line_interrupt(struct vi_controller* vi, int64_t match)
+{
+    struct cp0* cp0 = &vi->mi->r4300->cp0;
+    const int64_t due = match + VI_LINE_IRQ_SYNC_TICKS;
+    add_interrupt_event_count(cp0, VI_LINE_EVT, cp0->regs[CP0_COUNT_REG] +
+        (uint32_t)(due - cp0->count_clock));
+}
+
+/* VI_SYNC compares the raw half-line. VI_CONTROLLER synchronizes the rising
+ * edge into the RCP domain. VI_INT is the separate host field boundary. */
+static void vi_schedule_line_interrupt(struct vi_controller* vi, int64_t earliest,
+                                       bool allow_current_line)
+{
+    const unsigned line = vi->regs[VI_V_INTR_REG] & 0x3ffu;
+    if (!(vi->regs[VI_STATUS_REG] & 3u) || line >= vi_v_total(vi) || !vi->field_ticks ||
+        get_event(&vi->mi->r4300->cp0.q, VI_LINE_EVT)) return;
+
+    int64_t match = vi_halfline_start(vi, line);
+    if (match < earliest) {
+        if (!allow_current_line || earliest >= vi_halfline_start(vi, line + 1)) return;
+        match = earliest;
+    }
+    vi_queue_line_interrupt(vi, match);
+}
+
+static void vi_cancel_timed_event(struct cp0* cp0, int type)
+{
+    if (get_next_event_type(&cp0->q) == type) remove_interrupt_event(cp0);
+    else remove_event(&cp0->q, type);
+}
+
+static void vi_reprogram_line_interrupt(struct vi_controller* vi, bool match_current)
+{
+    struct r4300_core* cpu = vi->mi->r4300;
+    struct cp0* cp0 = &cpu->cp0;
+    cp0_update_count(cpu);
+    const unsigned* old = get_event(&cp0->q, VI_LINE_EVT);
+    if (old && (int32_t)(*old - cp0->regs[CP0_COUNT_REG]) <= 0)
+        signal_rcp_interrupt(vi->mi, MI_INTR_VI);
+    if (old) vi_cancel_timed_event(cp0, VI_LINE_EVT);
+    if (match_current && !(vi->regs[VI_STATUS_REG] & 3u) && !vi->regs[VI_V_INTR_REG])
+        vi_queue_line_interrupt(vi, cp0->count_clock);
+    else vi_schedule_line_interrupt(vi, cp0->count_clock, match_current);
+}
+
+void vi_restore_line_interrupt(struct vi_controller* vi)
+{
+    struct cp0* cp0 = &vi->mi->r4300->cp0;
+    if (get_event(&cp0->q, VI_INT))
+        vi_schedule_line_interrupt(vi, cp0->count_clock + 1, false);
 }
 
 /* VI periods are video-clock cycles; interrupt deadlines are COUNT ticks.
@@ -1508,6 +1570,7 @@ void vi_schedule_vertical_interrupt(struct vi_controller* vi)
     vi->field_start_count_clock = cp0->count_clock;
     ticks = vi_next_field_ticks(vi);
     add_interrupt_event(cp0, VI_INT, ticks);
+    vi_schedule_line_interrupt(vi, vi->field_start_count_clock, false);
 }
 
 void set_vi_vertical_interrupt(struct vi_controller* vi)
@@ -1531,6 +1594,7 @@ void init_vi(struct vi_controller* vi, unsigned int clock, unsigned int expected
 void poweron_vi(struct vi_controller* vi)
 {
     memset(vi->regs, 0, VI_REGS_COUNT*sizeof(uint32_t));
+    vi->regs[VI_V_INTR_REG] = 0x3ff;
     vi->field = 0;
     vi->field_tick_phase = 0;
     vi->field_start_count_clock = 0;
@@ -1554,6 +1618,10 @@ void read_vi_regs(void* opaque, uint32_t address, uint32_t* value)
 
     if (reg == VI_CURRENT_REG)
     {
+        if (!(vi->regs[VI_STATUS_REG] & 3u)) {
+            *value = 0;
+            return;
+        }
         struct cp0* cp0 = &vi->mi->r4300->cp0;
         uint64_t elapsed;
         uint64_t halfline;
@@ -1597,7 +1665,20 @@ void write_vi_regs(void* opaque, uint32_t address, uint32_t value, uint32_t mask
     case VI_STATUS_REG:
         if ((vi->regs[VI_STATUS_REG] & mask) != (value & mask))
         {
+            const bool was_active = (vi->regs[VI_STATUS_REG] & 3u) != 0;
             masked_write(&vi->regs[VI_STATUS_REG], value, mask);
+            const bool active = (vi->regs[VI_STATUS_REG] & 3u) != 0;
+            if (active && !was_active && vi->regs[VI_V_SYNC_REG]) {
+                /* VI_SYNC_FSM restarts its counters when video unblanks. */
+                struct cp0* cp0 = &vi->mi->r4300->cp0;
+                vi_cancel_timed_event(cp0, VI_INT);
+                vi_cancel_timed_event(cp0, VI_LINE_EVT);
+                vi->field = 0;
+                vi->field_tick_phase = 0;
+                vi_schedule_vertical_interrupt(vi);
+            } else if (was_active && !active) {
+                vi_reprogram_line_interrupt(vi, vi->regs[VI_V_INTR_REG] == 0);
+            }
             renderer_vi_status_changed();
         }
         return;
@@ -1622,11 +1703,15 @@ void write_vi_regs(void* opaque, uint32_t address, uint32_t value, uint32_t mask
             /* Keep the queued boundary; subsequent fields use the new period. */
             vi->field_tick_phase = 0;
             set_vi_vertical_interrupt(vi);
+            if (reg == VI_V_SYNC_REG) vi_reprogram_line_interrupt(vi, false);
         }
         return;
 
     case VI_V_INTR_REG:
-        masked_write(&vi->regs[VI_V_INTR_REG], value, mask);
+        if ((vi->regs[reg] & mask) != (value & mask)) {
+            masked_write(&vi->regs[reg], value, mask);
+            vi_reprogram_line_interrupt(vi, true);
+        }
         set_vi_vertical_interrupt(vi);
         return;
     }
@@ -1661,8 +1746,11 @@ void vi_vertical_interrupt_event(void* opaque)
     add_interrupt_event_count(cp0, VI_INT, cp0->regs[CP0_COUNT_REG] +
         (uint32_t)(boundary + ticks - cp0->count_clock));
 
-    /* Disabling the line comparator must not stop the video oscillator or
-     * VI_CURRENT polling (libdragon polls it before enabling interrupts). */
-    if ((vi->regs[VI_V_INTR_REG]&0x3ffu) < vi_v_total(vi))
-        raise_rcp_interrupt(vi->mi, MI_INTR_VI);
+    vi_schedule_line_interrupt(vi, boundary, false);
+}
+
+void vi_line_interrupt_event(void* opaque)
+{
+    struct vi_controller* vi = (struct vi_controller*)opaque;
+    raise_rcp_interrupt(vi->mi, MI_INTR_VI);
 }

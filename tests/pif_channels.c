@@ -13,6 +13,12 @@ static const struct joybus_device_interface joy={.process=process,.post_setup=bo
 int main(void)
 {
     unit_headless();uint8_t guarded[66];struct pif p={0};p.ram=guarded+1;ram_start=p.ram;
+    uint8_t pif_mem[PIF_ROM_SIZE + PIF_RAM_SIZE] = {0};
+    p.base = pif_mem;
+    memcpy(pif_mem + PIF_ROM_SIZE, "\x12\x34\x56\x78", 4);
+    uint32_t mirrored;
+    read_pif_mem(&p, 0x1fc00fc0, &mirrored);
+    assert(mirrored == 0x12345678);
     for(unsigned k=0;k<5;++k)p.channels[k].ijbd=&joy;
     memset(guarded,0xa5,sizeof(guarded));memset(p.ram,0,64);
     const uint8_t command[]={0xff,0,1,3,0,0,0,0,0xfe};memcpy(p.ram,command,sizeof(command));

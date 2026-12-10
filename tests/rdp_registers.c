@@ -313,6 +313,26 @@ static void check_command_dma(void)
     cpu.cp0.count_clock = cpu.cp0.regs[CP0_COUNT_REG] = 1100;
     read_dpc_regs(&dp, DPC_CURRENT_REG * 4, &value);
     assert(value == 0x500 && !command_dma_count);
+
+    /* A partial packet keeps the shuffler busy while it waits for payload. */
+    commands[0x500 / 4] = 0x24000000;
+    write_dpc_regs(&dp, DPC_END_REG * 4, 0x508, UINT32_MAX);
+    cpu.cp0.count_clock = cpu.cp0.regs[CP0_COUNT_REG] = 1101;
+    read_dpc_regs(&dp, DPC_STATUS_REG * 4, &value);
+    assert((value & (DPC_STATUS_CMD_BUSY | DPC_STATUS_DMA_BUSY)) == DPC_STATUS_CMD_BUSY);
+    write_dpc_regs(&dp, DPC_END_REG * 4, 0x510, UINT32_MAX);
+    cpu.cp0.count_clock = cpu.cp0.regs[CP0_COUNT_REG] = 1102;
+    read_dpc_regs(&dp, DPC_STATUS_REG * 4, &value);
+    assert(!(value & DPC_STATUS_CMD_BUSY));
+
+    int64_t load_start = cpu.cp0.count_clock * 4;
+    rdp_counters_work(&dp.counters, load_start, load_start + 12, 4);
+    read_dpc_regs(&dp, DPC_STATUS_REG * 4, &value);
+    assert(value & DPC_STATUS_TMEM_BUSY);
+    cpu.cp0.count_clock = cpu.cp0.regs[CP0_COUNT_REG] = 1105;
+    read_dpc_regs(&dp, DPC_STATUS_REG * 4, &value);
+    assert(!(value & DPC_STATUS_TMEM_BUSY));
+    poweron_rdp(&dp);
     renderer_signals = 1;
     submitting_dp = NULL;
 }
@@ -339,7 +359,10 @@ int main(void)
     read_rsp_dpc_regs(&dp, DPC_STATUS_REG * 4, &value);
     assert(value == 0 && dp.pipe_sync_deadline == 0 && dp.pipe_sync_overhang == 0);
     for(unsigned bit=0;bit<3;++bit){
+        write_dpc_regs(&dp,DPC_STATUS_REG*4,3u<<(2*bit),UINT32_MAX);
+        assert(!(dp.dpc_regs[DPC_STATUS_REG]&(1u<<bit)));
         write_dpc_regs(&dp,DPC_STATUS_REG*4,2u<<(2*bit),UINT32_MAX);
+        write_dpc_regs(&dp,DPC_STATUS_REG*4,3u<<(2*bit),UINT32_MAX);
         assert(dp.dpc_regs[DPC_STATUS_REG]&(1u<<bit));
         write_dpc_regs(&dp,DPC_STATUS_REG*4,1u<<(2*bit),UINT32_MAX);
         assert(!(dp.dpc_regs[DPC_STATUS_REG]&(1u<<bit)));

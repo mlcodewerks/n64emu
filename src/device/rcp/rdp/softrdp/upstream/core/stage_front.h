@@ -127,8 +127,14 @@ static SR_ALWAYS_INLINE int32_t stage_perspective_clamp(int32_t divided)
     return divided < -0x10000 ? -0x10000 : divided > 0xffff ? 0xffff : divided;
 }
 
-/* Returns true when the result is unusable for LOD: W was not positive or a
- * coordinate clamped. */
+/* TC_LOD keeps 17 bits for the LOD differences, but saturates each coordinate
+ * to signed 16 bits on the path to tile addressing. */
+static SR_ALWAYS_INLINE int32_t stage_texture_coordinate(int32_t divided)
+{
+    return divided < INT16_MIN ? INT16_MIN : divided > INT16_MAX ? INT16_MAX : divided;
+}
+
+/* Returns true when the divider flags W underflow or a 17-bit overflow. */
 static SR_ALWAYS_INLINE bool stage_perspective_divide(int32_t s, int32_t t, int32_t w,
                                                       int32_t *out_s, int32_t *out_t)
 {

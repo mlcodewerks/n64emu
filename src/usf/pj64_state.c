@@ -115,6 +115,7 @@ int n64emu_usf_load_pj64(const uint8_t *data, size_t size) {
     uint32_t events[] = {VI_INT, r->cp0.regs[CP0_COUNT_REG] + vi_timer, 0xffffffff};
     load_eventqueue_infos(&r->cp0, (const char *)events);
     vi_rebase_timing(&g_dev.vi, vi_timer ? vi_timer : 781250);
+    vi_restore_line_interrupt(&g_dev.vi);
     g_dev.ai.regs[AI_STATUS_REG] = 0;
     /* The saved DMA is discarded; its latched AI interrupt must be too. */
     g_dev.mi.regs[MI_INTR_REG] &= ~MI_INTR_AI;

@@ -1,4 +1,4 @@
-project('n64emu-standalone', 'c', 'cpp', version: '0.1.0', license: 'BSD-3-Clause', default_options: ['cpp_std=c++17', 'c_std=gnu11', 'buildtype=release', 'warning_level=2'])
+project('n64emu-standalone', 'c', 'cpp', version: files('../VERSION'), license: 'BSD-3-Clause', default_options: ['cpp_std=c++17', 'c_std=gnu11', 'buildtype=release', 'warning_level=2'])
 if host_machine.system() != 'windows' or host_machine.cpu_family() != 'x86_64'
   error('winweg supports Windows x64 only.')
 endif
@@ -41,7 +41,10 @@ if strip_release
   endif
   app_link_args += ['-Wl,--strip-all']
 endif
-app = executable('n64emu', ['src/main.cpp', 'src/core.cpp'], include_directories: [inc, core_inc],
+git_commit = vcs_tag(input: 'src/git_commit.h.in', output: 'git_commit.h',
+  command: ['git', 'rev-parse', 'HEAD'], fallback: 'unknown')
+app = executable('n64emu', ['src/main.cpp', 'src/core.cpp', git_commit], include_directories: [inc, core_inc],
+  cpp_args: ['-DN64EMU_VERSION="' + meson.project_version() + '"'],
   link_with: platform, dependencies: deps, link_args: app_link_args,
   link_depends: core_archive, win_subsystem: 'windows', install: true)
 font_tests = executable('font-tests', 'tests/font_tests.cpp', include_directories: inc, link_with: platform, dependencies: deps)

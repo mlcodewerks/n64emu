@@ -189,6 +189,7 @@ static void process_dpc_commands_at(struct rdp_core* dp, int from_rsp,
         if (dp->sample_bus) dp->sample_bus(dp->bus_context, &bus);
         dp->timing.bus = bus.active ? &bus : NULL;
         dp->timing.rdram_commands = !(dp->dpc_regs[DPC_STATUS_REG] & DPC_STATUS_XBUS_DMEM_DMA);
+        dp->timing.flush_spans = (dp->dpc_regs[DPC_STATUS_REG] & DPC_STATUS_FLUSH) != 0;
         uint32_t begin = dp->dpc_regs[DPC_CURRENT_REG] & 0xfffff8;
         uint32_t end = dp->dpc_regs[DPC_END_REG] & 0xfffff8;
         const uint32_t ram_size = dp->timing.rdram_bytes;
@@ -213,6 +214,7 @@ static void process_dpc_commands_at(struct rdp_core* dp, int from_rsp,
             at += count * 4;
         }
         dp->timing.bus = NULL;
+        dp->timing.flush_spans = 0;
     }
     retire_counters(dp, dp->mi->r4300->cp0.count_clock * 4);
     framebuffer_prepare_gpu(&dp->fb);
@@ -482,9 +484,13 @@ static void dpc_dma_submit(struct rdp_core* dp, int from_rsp, int64_t now)
 
 static void update_dpc_status(struct rdp_core* dp, uint32_t w, int from_rsp)
 {
-    /* clear / set xbus_dmem_dma */
-    if (w & DPC_CLR_XBUS_DMEM_DMA) dp->dpc_regs[DPC_STATUS_REG] &= ~DPC_STATUS_XBUS_DMEM_DMA;
-    if (w & DPC_SET_XBUS_DMEM_DMA) dp->dpc_regs[DPC_STATUS_REG] |= DPC_STATUS_XBUS_DMEM_DMA;
+    const uint32_t xbus = w & (DPC_CLR_XBUS_DMEM_DMA | DPC_SET_XBUS_DMEM_DMA);
+    if (xbus == DPC_CLR_XBUS_DMEM_DMA) dp->dpc_regs[DPC_STATUS_REG] &= ~DPC_STATUS_XBUS_DMEM_DMA;
+    if (xbus == DPC_SET_XBUS_DMEM_DMA) dp->dpc_regs[DPC_STATUS_REG] |= DPC_STATUS_XBUS_DMEM_DMA;
+
+    const uint32_t flush = w & (DPC_CLR_FLUSH | DPC_SET_FLUSH);
+    if (flush == DPC_CLR_FLUSH) dp->dpc_regs[DPC_STATUS_REG] &= ~DPC_STATUS_FLUSH;
+    if (flush == DPC_SET_FLUSH) dp->dpc_regs[DPC_STATUS_REG] |= DPC_STATUS_FLUSH;
 
     /* clear / set freeze */
     if ((w & (DPC_CLR_FREEZE | DPC_SET_FREEZE)) == DPC_CLR_FREEZE)
@@ -497,8 +503,6 @@ static void update_dpc_status(struct rdp_core* dp, uint32_t w, int from_rsp)
         if (dp->do_on_unfreeze & DELAY_UPDATESCREEN)
             renderer_present();
         dp->do_on_unfreeze = 0;
-#ifdef __LIBRETRO__
-#endif
         if (dp->fb.rdram) {
             int64_t now = busy_now(dp, from_rsp);
             if (dp->dpc_regs[DPC_STATUS_REG] & DPC_STATUS_DMA_BUSY) {
@@ -512,10 +516,6 @@ static void update_dpc_status(struct rdp_core* dp, uint32_t w, int from_rsp)
         dp->dpc_regs[DPC_STATUS_REG] |= DPC_STATUS_FREEZE;
         if (dp->fb.rdram) remove_event(&dp->mi->r4300->cp0.q, DP_DMA_EVT);
     }
-
-    /* clear / set flush */
-    if (w & DPC_CLR_FLUSH) dp->dpc_regs[DPC_STATUS_REG] &= ~DPC_STATUS_FLUSH;
-    if (w & DPC_SET_FLUSH) dp->dpc_regs[DPC_STATUS_REG] |= DPC_STATUS_FLUSH;
 
     if (dp->instruction_timing && (w & (DPC_CLR_TMEM_CTR | DPC_CLR_PIPE_CTR | DPC_CLR_CMD_CTR))) {
         int64_t now = busy_now(dp, from_rsp);
@@ -600,6 +600,20 @@ static uint32_t read_dpc(struct rdp_core* dp, unsigned reg, int from_rsp)
         now = busy_now(dp, from_rsp);
         dpc_dma_advance(dp, now);
         dpc_fifo_retire(dp, now);
+        if (reg == DPC_STATUS_REG && dp->instruction_timing) {
+            /* CS exposes FIFO occupancy. TC's load-valid signal drives the
+             * TMEM status bit and the same counter's busy interval. */
+            uint32_t live = dp->command_count ? DPC_STATUS_CMD_BUSY : 0;
+            for (size_t i = 0; i < dp->counters.work_count; i++) {
+                const struct rdp_counter_interval* work = &dp->counters.work[i];
+                if (work->begin > now) break;
+                if (work->end > now && (work->mask & 4u)) {
+                    live |= DPC_STATUS_TMEM_BUSY;
+                    break;
+                }
+            }
+            dp->dpc_regs[reg] = (dp->dpc_regs[reg] & ~(DPC_STATUS_CMD_BUSY | DPC_STATUS_TMEM_BUSY)) | live;
+        }
     }
     if (reg == DPC_CLOCK_REG) dp->dpc_regs[reg] = dpc_clock_now(dp, from_rsp);
     read_busy(dp, reg, from_rsp);

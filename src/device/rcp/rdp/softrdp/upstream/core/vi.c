@@ -602,13 +602,13 @@ static void vi_dither_row(const vi_aa_texel *const rows[3], int32_t first,
             vi_clamp_unit((below[i - step] >> 3) - base) +
             vi_clamp_unit((below[i] >> 3) - base) +
             vi_clamp_unit((below[i + step] >> 3) - base);
-        out[i] = (uint8_t)((mid[i] & 0xf8u) + sum);
+        out[i] = (uint8_t)(mid[i] + sum);
     }
 }
 
-/* AA applies to partial coverage and dither reconstruction to full coverage.
- * The divot pass needs the original coverage, which travels in the alpha byte
- * of its temporary row. */
+/* VI_PIPE forces centre coverage to seven with AA off. Otherwise AA handles
+ * partial coverage and dither reconstruction handles full coverage. The divot
+ * pass receives the effective coverage in the alpha byte of its input row. */
 static void vi_filter_row(const vi_scanout_plan *plan,
                            const vi_aa_texel *const rows[3],
                            int32_t first, int32_t end, bool fetch_bug,
@@ -619,11 +619,13 @@ static void vi_filter_row(const vi_scanout_plan *plan,
 #ifdef SR_PACKED
     const __m128i alpha = _mm_set1_epi32((int)0xff000000u);
     const __m128i opaque = keep_coverage ? _mm_setzero_si128() : alpha;
+    const __m128i full_coverage = _mm_set1_epi32(7 << 24);
     for (; end - x >= 4; x += 4) {
         const uint8_t *above = (const uint8_t *)(rows[0] + x);
         const uint8_t *mid = (const uint8_t *)(rows[1] + x);
         const uint8_t *below = (const uint8_t *)(rows[2] + x);
-        const __m128i center = sr_vi_load4(mid);
+        const __m128i center = _mm_or_si128(sr_vi_load4(mid),
+            apply_aa ? _mm_setzero_si128() : full_coverage);
         const __m128i full = sr_vi_full_coverage(center);
         __m128i result = center;
         if (apply_aa && !sr_all_mask32(full))
@@ -644,16 +646,17 @@ static void vi_filter_row(const vi_scanout_plan *plan,
         vi_dither_row(rows, x, end - 1, fetch_bug, dither);
     const int32_t tail = x;
     for (; x < end; x++) {
-        const vi_aa_texel source = rows[1][x];
+        vi_aa_texel source = rows[1][x];
+        if (!apply_aa) source.coverage = 7u;
         sr_rgba8 color = { source.r, source.g, source.b, keep_coverage ? source.coverage : 0xffu };
-        if (apply_aa && source.coverage != 7u) {
+        if (source.coverage != 7u) {
             vi_aa_texel taps[6];
             for (uint32_t i = 0; i < 6u; i++) {
                 const uint32_t tap = fetch_bug && i >= 4u ? i - 2u : i;
                 taps[i] = rows[1 + vi_aa_tap_y[tap]][x + vi_aa_tap_x[tap]];
             }
             vi_aa_resolve(taps, source.coverage, &color);
-        } else if (plan->dither_filter_enable && source.coverage == 7u) {
+        } else if (plan->dither_filter_enable) {
             const uint8_t *d = dither + (x - tail) * sizeof(vi_aa_texel);
             color.r = d[0];
             color.g = d[1];
