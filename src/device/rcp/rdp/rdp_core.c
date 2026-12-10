@@ -154,6 +154,32 @@ uint32_t rdp_sync_full_delay(const struct rdp_core* dp)
 }
 
 #ifndef N64EMU_USF
+static uint32_t rdp_next_vi_retrace(const struct rdp_core *dp, uint32_t field_ticks)
+{
+    const struct cp0 *cp0 = &dp->mi->r4300->cp0;
+    const uint32_t count = cp0->regs[CP0_COUNT_REG];
+    const unsigned *event = get_event(&cp0->q, VI_LINE_EVT);
+    if (event) return *event - count;
+
+    event = get_event(&cp0->q, VI_INT);
+    if (!event) return UINT32_MAX;
+    const uint32_t until_boundary = *event - count;
+    const uint32_t *vi = dp->vi_regs;
+    if (until_boundary > field_ticks || !vi || !(vi[VI_STATUS_REG] & 3u))
+        return until_boundary;
+
+    const unsigned line = vi[VI_V_INTR_REG] & 0x3ffu;
+    const unsigned total = (vi[VI_V_SYNC_REG] & 0x3ffu) + 1u;
+    if (line >= total) return until_boundary;
+
+    /* The host boundary queues the next comparator edge. Project that phase
+     * for fences submitted after this field's edge has already been serviced. */
+    uint64_t next = (uint64_t)until_boundary +
+        vi_halfline_count_offset(line, total, field_ticks) + VI_LINE_IRQ_SYNC_TICKS;
+    if (next > field_ticks) next -= field_ticks;
+    return (uint32_t)next;
+}
+
 static uint32_t rdp_retrace_service_margin(const uint32_t *vi,
     uint32_t field_ticks, uint32_t until_vi)
 {
@@ -297,32 +323,28 @@ static void process_dpc_commands_at(struct rdp_core* dp, int from_rsp,
                         /* For work within two fields, keep the estimated allowance
                          * from moving an on-time raster fence past a retrace. */
                         if (estimated_delay > delay && delay <= (uint64_t)field_ticks * 2) {
-                            const struct cp0* cp0 = &dp->mi->r4300->cp0;
-                            const unsigned int* vi_event = get_event(&cp0->q, VI_INT);
-                            if (vi_event) {
-                                uint32_t next_vi = *vi_event - cp0->regs[CP0_COUNT_REG];
-                                if (next_vi <= field_ticks) {
-                                    /* A sync pulse can carry an otherwise on-time
-                                     * raster across retrace. Avoid granting a full
-                                     * new field of allowance on that transition. */
-                                    if (sync.seen && delay >= next_vi) {
-                                        uint64_t previous_retrace = delay - (delay - next_vi) % field_ticks;
-                                        int64_t drain = sync.drain_deadline - cp0->count_clock;
-                                        if (drain <= 0 || (uint64_t)drain < previous_retrace)
-                                            estimated_delay = delay;
-                                    }
-                                    uint32_t until_vi = delay < next_vi ? next_vi - delay :
-                                        field_ticks - (delay - next_vi) % field_ticks;
-                                    /* Leave time to service longer RSP fences when
-                                     * the adjusted deadline nears retrace. */
-                                    int long_rsp_fence = decoded_rsp_fence &&
-                                        (uint64_t)delay * 2 >= (uint64_t)field_ticks * 3;
-                                    uint32_t margin = long_rsp_fence ?
-                                        rdp_retrace_service_margin(dp->vi_regs, field_ticks, until_vi) : 1;
-                                    uint32_t allowance = until_vi > margin ? until_vi - margin : 0;
-                                    if (estimated_delay - delay > allowance)
-                                        estimated_delay = (uint64_t)delay + allowance;
+                            const uint32_t next_vi = rdp_next_vi_retrace(dp, field_ticks);
+                            if (next_vi <= field_ticks) {
+                                /* A sync pulse can carry an otherwise on-time
+                                 * raster across retrace. Avoid granting a full
+                                 * new field of allowance on that transition. */
+                                if (sync.seen && delay >= next_vi) {
+                                    uint64_t previous_retrace = delay - (delay - next_vi) % field_ticks;
+                                    int64_t drain = sync.drain_deadline - dp->mi->r4300->cp0.count_clock;
+                                    if (drain <= 0 || (uint64_t)drain < previous_retrace)
+                                        estimated_delay = delay;
                                 }
+                                uint32_t until_vi = delay < next_vi ? next_vi - delay :
+                                    field_ticks - (delay - next_vi) % field_ticks;
+                                /* Leave time to service longer RSP fences when
+                                 * the adjusted deadline nears retrace. */
+                                int long_rsp_fence = decoded_rsp_fence &&
+                                    (uint64_t)delay * 2 >= (uint64_t)field_ticks * 3;
+                                uint32_t margin = long_rsp_fence ?
+                                    rdp_retrace_service_margin(dp->vi_regs, field_ticks, until_vi) : 1;
+                                uint32_t allowance = until_vi > margin ? until_vi - margin : 0;
+                                if (estimated_delay - delay > allowance)
+                                    estimated_delay = (uint64_t)delay + allowance;
                             }
                         }
                     }

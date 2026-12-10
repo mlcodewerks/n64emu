@@ -1397,13 +1397,10 @@ static unsigned int vi_v_total(const struct vi_controller* vi)
     return (vi->regs[VI_V_SYNC_REG] & UINT32_C(0x3ff)) + 1u;
 }
 
-enum { VI_LINE_IRQ_SYNC_TICKS = 4 };
-
 static int64_t vi_halfline_start(const struct vi_controller* vi, unsigned halfline)
 {
-    const unsigned total = vi_v_total(vi);
     return vi->field_start_count_clock +
-        (int64_t)(((uint64_t)halfline * vi->field_ticks + total - 1) / total);
+        vi_halfline_count_offset(halfline, vi_v_total(vi), vi->field_ticks);
 }
 
 static void vi_queue_line_interrupt(struct vi_controller* vi, int64_t match)

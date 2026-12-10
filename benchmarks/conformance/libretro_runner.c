@@ -7,6 +7,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#ifdef CONFORMANCE_DK64_VINES
+#include "../../rdp_timing/tests/dk64_vines.h"
+#endif
 #if defined(_WIN32)
 #include <windows.h>
 #elif !defined(CONFORMANCE_STATIC_CORE)
@@ -221,6 +224,14 @@ int main(int argc,char **argv) {
    return 2;
   }
  }
+#ifdef CONFORMANCE_DK64_VINES
+ const char *eeprom = NULL;
+ bool vines_crossed = false;
+ if (argc > first && !strcmp(argv[first], "--eeprom")) {
+  if (++first == argc) return 2;
+  eeprom = argv[first++];
+ }
+#endif
 #ifdef CONFORMANCE_STATIC_CORE
 #define LOAD(name) core.name=retro_##name;
  CORE_FUNCTIONS(LOAD)
@@ -266,6 +277,19 @@ int main(int argc,char **argv) {
    core.set_controller_port_device(port, RETRO_DEVICE_NONE);
  }
  struct retro_game_info game={path,rom,(size_t)length,NULL};if(!core.load_game(&game)){fputs("load_game failed\n",stderr);return 2;}
+#ifdef CONFORMANCE_DK64_VINES
+ if (eeprom) {
+  void *save = core.get_memory_data(RETRO_MEMORY_SAVE_RAM);
+  file = fopen(eeprom, "rb");
+  if (!file || !save || core.get_memory_size(RETRO_MEMORY_SAVE_RAM) < DK64_EEPROM_SIZE ||
+      fread(save, 1, DK64_EEPROM_SIZE, file) != DK64_EEPROM_SIZE ||
+      fgetc(file) != EOF || ferror(file)) {
+   fputs("Expected a readable 2048-byte DK64 EEPROM\n", stderr);
+   return 2;
+  }
+  fclose(file);
+ }
+#endif
  if (capture_scan) {
   if (vi_rate <= 0) {
    struct retro_system_av_info av;
@@ -279,6 +303,13 @@ int main(int argc,char **argv) {
  unsigned reset_frame=reset?strtoul(reset,NULL,10):0;
  while(frames<limit && !done){
   core.run();++frames;
+#ifdef CONFORMANCE_DK64_VINES
+  if (dk64_crossed_vines(core.get_memory_data(RETRO_MEMORY_SYSTEM_RAM),
+                        core.get_memory_size(RETRO_MEMORY_SYSTEM_RAM), frames)) {
+   vines_crossed = true;
+   break;
+  }
+#endif
   if (scan_file && fwrite(scanout, 1, sizeof(scanout), scan_file) != sizeof(scanout))
    capture_failed = true;
   if (capture_av) {
@@ -312,6 +343,13 @@ int main(int argc,char **argv) {
   capture_failed |= fclose(audio_file) != 0;
   capture_failed |= fclose(timing_file) != 0;
  }
+#ifdef CONFORMANCE_DK64_VINES
+ if (!vines_crossed) {
+  fprintf(stderr, "DK64 missed the far bank after %u fields (%u of 3 vines grabbed)\n",
+          frames, dk64_vines_grabbed);
+  capture_failed = true;
+ }
+#endif
 #if defined(_WIN32) && !defined(CONFORMANCE_STATIC_CORE)
  FreeLibrary(module);
 #elif !defined(CONFORMANCE_STATIC_CORE)

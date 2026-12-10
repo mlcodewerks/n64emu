@@ -4,7 +4,7 @@
 #include "device/rcp/rsp/p_rsp/dpc_bridge.h"
 static unsigned presentations;
 static struct rdp_core* submitting_dp;
-static unsigned rsp_cycles, queued_events, queued_delay, next_vi, pending_dp_count;
+static unsigned rsp_cycles, queued_events, queued_delay, next_vi, next_vi_line, pending_dp_count;
 static unsigned command_dma_count;
 static int renderer_signals = 1;
 void cp0_update_count(struct r4300_core* r){(void)r;}
@@ -15,6 +15,7 @@ unsigned* get_event(const struct interrupt_queue* q,int type)
     (void)q;
     if (!submitting_dp) return NULL;
     if (type == VI_INT && next_vi) return &next_vi;
+    if (type == VI_LINE_EVT && next_vi_line) return &next_vi_line;
     if (type == DP_INT && pending_dp_count) return &pending_dp_count;
     if (type == DP_DMA_EVT && command_dma_count) return &command_dma_count;
     return NULL;
@@ -123,6 +124,7 @@ static void check_fullsync_scheduling(void)
     uint32_t commands[6] = {0};
     uint32_t vi_regs[VI_REGS_COUNT] = {
         [VI_STATUS_REG] = 2,
+        [VI_V_INTR_REG] = 0x3ff,
         [VI_WIDTH_REG] = 10,
         [VI_V_START_REG] = 8,
         [VI_Y_SCALE_REG] = 1024,
@@ -164,12 +166,16 @@ static void check_fullsync_scheduling(void)
 
     /* A close long Off-mode fence can leave one halfline to service DP.
      * If the strobe crosses retrace, it must get no extra allowance. */
-    static const struct { unsigned backlog, retrace, delay; } margin_cases[] = {
-        {19060, 9000, 18995},
-        {19090, 9000, 19025},
-        {18098, 9000, 18999},
-        {15758, 5700, 15693},
-        { 1000,  940,   935},
+    static const struct { unsigned backlog, retrace, line, queued_line, delay; } margin_cases[] = {
+        {19060, 9000, 0x3ff,    0, 18995},
+        {19090, 9000, 0x3ff,    0, 19025},
+        {18098, 9000, 0x3ff,    0, 18999},
+        {15758, 5700, 0x3ff,    0, 15693},
+        { 1000,  940, 0x3ff,    0,   935},
+        /* Use the queued comparator, then project its phase between events. */
+        {18098, 9000,     5, 8950, 18949},
+        {18098, 9000,     5,    0, 19099},
+        {18098, 9950,     5,    0, 20049},
     };
     vi_regs[VI_V_SYNC_REG] = 524;
     vi_regs[VI_V_START_REG] = (34u << 16) | 514u;
@@ -182,6 +188,8 @@ static void check_fullsync_scheduling(void)
         dp.timing.deadline = margin_cases[i].backlog;
         dp.dpc_regs[DPC_STATUS_REG] |= DPC_STATUS_XBUS_DMEM_DMA;
         next_vi = 100 + margin_cases[i].retrace;
+        next_vi_line = margin_cases[i].queued_line ? 100 + margin_cases[i].queued_line : 0;
+        vi_regs[VI_V_INTR_REG] = margin_cases[i].line;
         mi.regs[MI_INTR_REG] = 0;
         queued_events = 0;
         write_rsp_dpc_regs(&dp, DPC_END_REG * 4, 4 * sizeof(commands[0]), UINT32_MAX);

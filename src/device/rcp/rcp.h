@@ -370,6 +370,14 @@ static osal_inline uint32_t vi_reg(uint32_t address)
     return (address & 0xffff) >> 2;
 }
 
+enum { VI_LINE_IRQ_SYNC_TICKS = 4 };
+
+static osal_inline uint32_t vi_halfline_count_offset(unsigned halfline, unsigned total,
+                                                     uint32_t field_ticks)
+{
+    return ((uint64_t)halfline * field_ticks + total - 1) / total;
+}
+
 
 unsigned int vi_clock_from_tv_standard(core_system_type tv_standard);
 unsigned int vi_expected_refresh_rate_from_tv_standard(core_system_type tv_standard);
