@@ -1776,6 +1776,10 @@ void vi_vertical_interrupt_event(void* opaque)
     struct vi_controller* vi = (struct vi_controller*)opaque;
     struct cp0* cp0 = &vi->mi->r4300->cp0;
 
+    /* The renderer samples VI_CURRENT directly. Latch the completed field
+     * even when the CPU hasn't read the scanline counter this frame. */
+    masked_write(&vi->regs[VI_CURRENT_REG], vi->field, 1u);
+
     if (vi->dp->do_on_unfreeze & DELAY_DP_INT)
         vi->dp->do_on_unfreeze |= DELAY_UPDATESCREEN;
     else

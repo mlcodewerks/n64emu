@@ -140,6 +140,34 @@ static void check_write_buffer_capacity(void)
     assert(!get_event(&cpu.cp0.q, CPU_WRITE_EVT));
 }
 
+static void sample_refresh(void* opaque, struct rdp_timing_bus* bus)
+{
+    bus->active = 1u << RDP_BUS_REFRESH;
+    bus->client[RDP_BUS_REFRESH] = *(const struct rdp_timing_bus_window*)opaque;
+}
+
+static void check_uncached_refresh(void)
+{
+    struct vi_controller vi = {0};
+    struct rdp_core dp = {0};
+    /* Quarter COUNT ticks. At clock 1000 refresh has 12 quarters left. */
+    struct rdp_timing_bus_window window = {3896, 4200, 100, 16};
+    vi.dp = &dp;
+    dp.sample_bus = sample_refresh;
+    dp.bus_context = &window;
+    for (unsigned shift = 0; shift <= 2; ++shift) {
+        fresh(1, 0);
+        cpu.vi = &vi; /* VI_STATUS is blank, horizontal sync continues. */
+        cpu.cp0.overclock_shift = shift;
+        uint64_t before = r4300_cpu_clock(&cpu);
+        r4300_data_access_cycles_explicit(&cpu, 0xa0000100, 0x100, 0, 0);
+        assert(r4300_cpu_clock(&cpu) - before == ((32 + 6) << shift));
+        before = r4300_cpu_clock(&cpu);
+        r4300_data_access_cycles_explicit(&cpu, 0xa0000100, 0x100, 0, 0);
+        assert(r4300_cpu_clock(&cpu) - before == (32u << shift));
+    }
+}
+
 static void check_dirty_victim(void)
 {
     static uint32_t words[4096];
@@ -178,14 +206,21 @@ int main(void)
     ++cases;
     check_dirty_victim();
     ++cases;
+    check_uncached_refresh();
+    ++cases;
     const struct {uint32_t op;unsigned clocks;} ops[]={
         {0,1},{0x00220018,5},{0x0022001a,37},{0x0022001c,8},{0x0022001e,69},
+        /* CACHE operations on invalid lines, without any bus transfers. */
+        {0xbc800000,6},{0xbc810000,5},{0xbc840000,7},{0xbc850000,6},
+        {0xbc880000,7},{0xbc890000,6},{0xbc8d0000,7},{0xbc900000,6},
+        {0xbc910000,5},{0xbc950000,5},{0xbc980000,6},{0xbc990000,5},
         {0x40816000,2},{0x44810000,1},{0x460208c0,3},{0x460208c2,5},
         {0x462208c2,8},{0x460208c3,29},{0x462208c3,58},{0x460008c4,29},{0x462008c4,58}
     };
     for(unsigned accurate=0;accurate<2;++accurate)for(unsigned phase=0;phase<2;++phase)
     for(unsigned i=0;i<sizeof(ops)/sizeof(ops[0]);++i){
         fresh(accurate,phase);cpu.regs[1]=9;cpu.regs[2]=3;
+        cpu.regs[4]=(int64_t)(int32_t)0x80000200;
         if(ops[i].op==0x40816000)cpu.regs[1]=cpu.cp0.regs[CP0_STATUS_REG];
         if(((ops[i].op>>21)&31)==17){cpu.cp1.regs[1].float64=4.25;cpu.cp1.regs[2].float64=2.25;}
         else{cpu.cp1.regs[1].float32[0]=4.25;cpu.cp1.regs[2].float32[0]=2.25;}

@@ -195,6 +195,7 @@ void init_cic_using_ipl3(struct cic* cic, const void* ipl3)
         default:
             core_log(CORE_LOG_WARNING, "Unknown CIC type (%016" PRIX64 ")! using CIC 6102.", crc);
             /* fall through */
+        case UINT64_C(0x0000007C56242373):               /* libdragon production IPL3 (nust64 0.4.1) */
         case UINT64_C(0x000000D057C85244): i = 2; break; /* CIC_X102 */
         case UINT64_C(0x000000D0027FDF31):               /* CIC_X101 */
         case UINT64_C(0x000000CFFB631223): i = 1; break; /* CIC_X101 */

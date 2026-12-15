@@ -42,6 +42,84 @@ static void fresh(unsigned timing)
     cpu.cache_timing=timing;cpu.compat_issue_clock=!timing;
     cpu.cp0.regs[CP0_STATUS_REG]=0;cpu.cp0.cycle_count=-100000;
 }
+
+static unsigned check_kuseg_upper_bits(unsigned native, unsigned store)
+{
+    /* A canonical LUT hit for 0x2200 must not hide a different region or
+     * VPN2. An address in region 2 still uses the TLB when KX is clear. */
+    static const struct {
+        uint32_t upper, entry_hi;
+        int miss;
+    } probes[] = {
+        {0x00000100, 0, 0}, {1, 0, 1}, {1, 1, 0},
+        {0x80000000, 0, 1}, {0x80000000, 0x80000000, 0},
+        {0xffffffff, 0xc00000ff, 0}
+    };
+    for (unsigned i = 0; i < sizeof(probes) / sizeof(probes[0]); ++i) {
+        setup(native);
+        cpu.cache_timing = 1;
+        cpu.cp0.regs[CP0_STATUS_REG] = CP0_STATUS_UX;
+        cpu.cp0.regs[CP0_CAUSE_REG] = 0;
+        cpu.cp0.cycle_count = -100000;
+        cpu.instruction_pc.addr = 0x80000040;
+        cpu.icache_tags[2] = 1;
+        struct tlb_entry* e = &cpu.cp0.tlb.entries[0];
+        e->vpn2 = 1;
+        e->start_even = 0x2000;
+        e->end_even = 0x2fff;
+        e->v_even = e->d_even = 1;
+        e->c_even = 2;
+        cpu.cp0.tlb_entryhi_hi[0] = probes[i].entry_hi;
+        if (!probes[i].entry_hi) tlb_map(&cpu.cp0.tlb, 0);
+        code[16] = store ? 0xac230000 : 0x8c230000;
+        code[0x200 / 4] = 0x1234;
+        cpu.regs[1] = ((uint64_t)probes[i].upper << 32) | 0x2200;
+        cpu.regs[3] = 0x5678;
+        cpu.execute_one(&cpu);
+        if (probes[i].miss) {
+            assert((cpu.cp0.regs[CP0_CAUSE_REG] & CP0_CAUSE_EXCCODE_MASK) ==
+                (store ? CP0_CAUSE_EXCCODE_TLBS : CP0_CAUSE_EXCCODE_TLBL));
+            assert(cpu.cp0.regs[CP0_BADVADDR_REG] == 0x2200);
+            assert(cpu.cp0.regs_hi[CP0_BADVADDR_REG] == probes[i].upper);
+            assert(cpu.cp0.regs[CP0_EPC_REG] == 0x80000040);
+            assert(cpu.instruction_pc.addr == 0x80000000 && r4300_cpu_clock(&cpu) == 5);
+            assert(cpu.regs[3] == 0x5678 && code[0x200 / 4] == 0x1234);
+        } else {
+            assert(cpu.instruction_pc.addr == 0x80000044);
+            assert(cpu.regs[3] == (store ? 0x5678 : 0x1234));
+            assert(code[0x200 / 4] == cpu.regs[3]);
+        }
+    }
+    return sizeof(probes) / sizeof(probes[0]);
+}
+
+static void check_tlb_vectors(void)
+{
+    /* The same noncanonical data address chooses the refill vector by KX,
+     * including when a taken branch has to cancel its pending jump. */
+    for (unsigned extended = 0; extended < 2; ++extended) {
+        fresh(1);
+        cpu.cp0.regs[CP0_STATUS_REG] = extended ? CP0_STATUS_KX : 0;
+        cpu.regs[1] = INT64_C(0x100002200);
+        cpu.instruction_pc.addr = 0x80000040;
+        code[16] = 0x10000007; /* BEQ zero, zero, +7 */
+        code[17] = 0x8c230000; /* LW r3, 0(r1) */
+        cpu.execute_one(&cpu);
+        assert(cpu.instruction_pc.addr == (extended ? 0x80000080 : 0x80000000));
+        assert(cpu.cp0.regs[CP0_CAUSE_REG] & CP0_CAUSE_BD);
+        assert(cpu.cp0.regs[CP0_EPC_REG] == 0x80000040);
+    }
+
+    fresh(1);
+    cpu.cp0.regs[CP0_STATUS_REG] = CP0_STATUS_BEV | CP0_STATUS_EXL;
+    cpu.cp0.regs[CP0_EPC_REG] = 0x80001234;
+    cpu.regs[1] = INT64_C(0x100002200);
+    code[0] = 0xac230000;
+    cpu.execute_one(&cpu);
+    assert(cpu.instruction_pc.addr == 0xbfc00380);
+    assert(cpu.cp0.regs[CP0_EPC_REG] == 0x80001234);
+}
+
 int main(void)
 {
     unit_headless();
@@ -120,5 +198,10 @@ int main(void)
         }
     }
     IgnoreTLBExceptions = 0;
+    for (unsigned native = 0; native < 2; ++native)
+        for (unsigned store = 0; store < 2; ++store)
+            cases += check_kuseg_upper_bits(native, store);
+    check_tlb_vectors();
+    cases += 3;
     r4300_jit_destroy(&cpu);printf("CPU operations: %u independent timing-mode vectors passed.\n",cases);return 0;
 }

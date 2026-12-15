@@ -19,8 +19,17 @@ static osal_force_inline unsigned int r4300_base_cycles(uint32_t op, uint32_t st
     /* MTC0/DMTC0 occupy two CPU clocks (Nemu's hardware timing table). */
     if ((op >> 26) == 0x10 && (fmt == 4 || fmt == 5)) return 2;
     if ((op >> 26) == 0x10 && fmt>=16 && fn==24) return 2; /* ERET */
-    /* Data Index Load Tag serializes the cache/tag path (six CPU clocks). */
-    if ((op >> 26) == 0x2f && ((op >> 16) & 31) == 5) return 6;
+    /* Nemu's CACHE measurements exclude the bus service for a fill or
+     * dirty writeback. Those transfers are charged by r4300_cache_operation. */
+    if ((op >> 26) == 0x2f) {
+        switch ((op >> 16) & 31) {
+        case 0x01: case 0x11: case 0x15: case 0x19: return 5; /* D invalidate/writeback */
+        case 0x00: case 0x10: case 0x18: return 6; /* I invalidate/writeback */
+        case 0x05: case 0x09: return 6; /* D index load/store tag */
+        case 0x04: case 0x08: return 7; /* I index load/store tag */
+        case 0x0d: return 7; /* D create dirty exclusive */
+        }
+    }
     if ((op >> 26) == 0) {
         switch (fn) {
         case 0x18: case 0x19: return 5;  /* MULT/U */

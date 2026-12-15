@@ -186,6 +186,19 @@ struct cp0
     struct tlb tlb;
 };
 
+/* EXL/ERL select kernel addressing even if KSU specifies a lower mode. */
+static inline unsigned cp0_address_mode(uint32_t status)
+{
+    return status & (CP0_STATUS_EXL | CP0_STATUS_ERL) ? 0 : (status >> 3) & 3;
+}
+
+static inline int cp0_extended_addressing(uint32_t status)
+{
+    unsigned mode = cp0_address_mode(status);
+    uint32_t x = mode == 0 ? CP0_STATUS_KX : mode == 1 ? CP0_STATUS_SX : CP0_STATUS_UX;
+    return (status & x) != 0;
+}
+
 static inline unsigned cp0_cpu_clock_shift(const struct cp0* cp0)
 {
 #ifdef N64EMU_USF
@@ -222,6 +235,7 @@ int check_instruction_mode(struct r4300_core* r4300, uint32_t op);
 void cp0_update_count(struct r4300_core* r4300);
 
 void TLB_refill_exception(struct r4300_core* r4300, uint32_t address, int w);
+void cp0_tlb_exception(struct r4300_core* r, uint64_t address, int w, int matched, int modified);
 void exception_general(struct r4300_core* r4300);
 
 #endif /* N64EMU_DEVICE_R4300_CP0_H */

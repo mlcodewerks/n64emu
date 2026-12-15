@@ -162,6 +162,8 @@ static int interp_simple_poll_advance(struct r4300_core* r,const struct interp_s
     unsigned size=major==32 || major==36?1:major==33 || major==37?2:4;
     if(address&(size-1))return 0;
     int cached=r->cache_timing && (r->cp0.regs[CP0_CONFIG_REG]&7)!=2;
+    /* Uncached loads may wait for refresh or scanout on each iteration. */
+    if (r->cache_timing && !cached && !r->compat_issue_clock && r->vi) return 0;
     uint32_t word;
     if(cached) {
         if(!interp_ram_poll_fetch_hits(r,p->pc,p->count) || !interp_ram_poll_read(r,address,&word))return 0;

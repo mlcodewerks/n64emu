@@ -227,88 +227,57 @@ void cp0_set_fault_address(struct r4300_core *r,uint64_t address)
         ((address>>9)&UINT64_C(0x7ffffff0));
     cp->regs[CP0_XCONTEXT_REG]=(uint32_t)x;cp->regs_hi[CP0_XCONTEXT_REG]=(uint32_t)(x>>32);
 }
-void TLB_refill_exception(struct r4300_core* r4300, uint32_t address, int w)
+void cp0_tlb_exception(struct r4300_core* r, uint64_t address, int w, int matched, int modified)
 {
-    uint32_t* cp0_regs = r4300_cp0_regs(&r4300->cp0);
-    int usual_handler = 0, i;
-    int modified=0;
-    const int nested=(cp0_regs[CP0_STATUS_REG]&CP0_STATUS_EXL)!=0;
-    if(!r4300->compat_issue_clock)cp0_step_cycles(&r4300->cp0,w==2?3:4);
-    for(i=0;w==1 && i<32;++i) {
-        const struct tlb_entry *e=&r4300->cp0.tlb.entries[i];
-        if(r4300->cp0.tlb_entryhi_hi[i] != ((int32_t)address < 0 ? UINT32_C(0xc00000ff) : 0))continue;
-        if(!e->g && e->asid!=(cp0_regs[CP0_ENTRYHI_REG]&255))continue;
-        if(address>=e->start_even && address<=e->end_even) {modified=e->v_even&&!e->d_even;break;}
-        if(address>=e->start_odd && address<=e->end_odd) {modified=e->v_odd&&!e->d_odd;break;}
-    }
+    struct cp0* cp = &r->cp0;
+    uint32_t status = cp->regs[CP0_STATUS_REG];
+    uint32_t vector = (status & CP0_STATUS_BEV) ? UINT32_C(0xbfc00200) : UINT32_C(0x80000000);
+    if (!r->compat_issue_clock) cp0_step_cycles(cp, w == 2 ? 3 : 4);
 
-    if (w != 2) {
-        cp0_update_count(r4300);
-    }
+    cp->regs[CP0_CAUSE_REG] = (cp->regs[CP0_CAUSE_REG] & ~UINT32_C(0x3000007c)) |
+        (modified ? CP0_CAUSE_EXCCODE_MOD : w == 1 ? CP0_CAUSE_EXCCODE_TLBS : CP0_CAUSE_EXCCODE_TLBL);
+    cp0_set_fault_address(r, address);
 
-    cp0_regs[CP0_CAUSE_REG] = (cp0_regs[CP0_CAUSE_REG]&~UINT32_C(0x3000007c)) |
-        (modified ? CP0_CAUSE_EXCCODE_MOD : w==1 ? CP0_CAUSE_EXCCODE_TLBS : CP0_CAUSE_EXCCODE_TLBL);
+    /* Only a first-level miss uses a refill vector. The address mode at
+     * the fault selects the vector, independent of the upper address bits. */
+    if (matched || (status & CP0_STATUS_EXL)) vector += 0x180;
+    else if (cp0_extended_addressing(status)) vector += 0x80;
 
-    cp0_set_fault_address(r4300,(uint64_t)(int64_t)(int32_t)address);
-    r4300->cp0.regs_hi[CP0_ENTRYHI_REG] = (int32_t)address < 0 ? 0xc00000ff : 0;
-    cp0_regs[CP0_ENTRYHI_REG] = (address & UINT32_C(0xFFFFE000)) | (cp0_regs[CP0_ENTRYHI_REG]&255);
-
-    if (cp0_regs[CP0_STATUS_REG] & CP0_STATUS_EXL)
-    {
-        generic_jump_to(r4300, UINT32_C(0x80000180));
-
-
-    }
-    else
-    {
-       
-        cp0_regs[CP0_EPC_REG] = *r4300_pc(r4300);
-        r4300->cp0.regs_hi[CP0_EPC_REG] = (uint32_t)(r4300_pc64(r4300) >> 32);
-
-        cp0_regs[CP0_CAUSE_REG] &= ~CP0_CAUSE_BD;
-        cp0_regs[CP0_STATUS_REG] |= CP0_STATUS_EXL;
-
-        if (address >= UINT32_C(0x80000000) && address < UINT32_C(0xc0000000)) {
-            usual_handler = 1;
+    if (!(status & CP0_STATUS_EXL)) {
+        /* Data helpers have advanced the PC. Fetches fault at the current PC. */
+        uint64_t epc = r4300_pc64(r) - (w == 2 ? 0 : 4);
+        cp->regs[CP0_CAUSE_REG] &= ~CP0_CAUSE_BD;
+        if (r->delay_slot == 1 || r->delay_slot == 3) {
+            cp->regs[CP0_CAUSE_REG] |= CP0_CAUSE_BD;
+            epc -= 4;
         }
-
-        for (i = 0; i < 32; i++)
-        {
-            if(r4300->cp0.tlb_entryhi_hi[i] != ((int32_t)address < 0 ? UINT32_C(0xc00000ff) : 0))continue;
-            if(!r4300->cp0.tlb.entries[i].g && r4300->cp0.tlb.entries[i].asid!=(cp0_regs[CP0_ENTRYHI_REG]&255))continue;
-            if (/*r4300->cp0.tlb.entries[i].v_even &&*/ address >= r4300->cp0.tlb.entries[i].start_even &&
-                    address <= r4300->cp0.tlb.entries[i].end_even) {
-                usual_handler = 1;
-            }
-            if (/*r4300->cp0.tlb.entries[i].v_odd &&*/ address >= r4300->cp0.tlb.entries[i].start_odd &&
-                    address <= r4300->cp0.tlb.entries[i].end_odd) {
-                usual_handler = 1;
-            }
-        }
-
-        generic_jump_to(r4300, (usual_handler)
-                ? UINT32_C(0x80000180)
-                : (cp0_regs[CP0_STATUS_REG]&CP0_STATUS_KX) ? UINT32_C(0x80000080) : UINT32_C(0x80000000));
+        cp->regs[CP0_EPC_REG] = (uint32_t)epc;
+        cp->regs_hi[CP0_EPC_REG] = (uint32_t)(epc >> 32);
+        cp->regs[CP0_STATUS_REG] |= CP0_STATUS_EXL;
     }
+    generic_jump_to(r, vector);
+    cp->last_addr = vector;
+    exception_epilog(r);
+}
 
-    if (!nested) {
-    if (r4300->delay_slot == 1 || r4300->delay_slot == 3)
-    {
-        cp0_regs[CP0_CAUSE_REG] |= CP0_CAUSE_BD;
-        cp0_regs[CP0_EPC_REG] -= 4;
+void TLB_refill_exception(struct r4300_core* r, uint32_t address, int w)
+{
+    const uint32_t high = (int32_t)address < 0 ? UINT32_C(0xc00000ff) : 0;
+    unsigned asid = r->cp0.regs[CP0_ENTRYHI_REG] & 255;
+    int matched = address >= UINT32_C(0x80000000) && address < UINT32_C(0xc0000000);
+    int modified = 0;
+    for (unsigned i = 0; i < 32; ++i) {
+        const struct tlb_entry* e = &r->cp0.tlb.entries[i];
+        if (r->cp0.tlb_entryhi_hi[i] != high || (!e->g && e->asid != asid)) continue;
+        if (address >= e->start_even && address <= e->end_even)
+            modified = w == 1 && e->v_even && !e->d_even;
+        else if (address >= e->start_odd && address <= e->end_odd)
+            modified = w == 1 && e->v_odd && !e->d_odd;
+        else continue;
+        matched = 1;
+        break;
     }
-    else
-    {
-        cp0_regs[CP0_CAUSE_REG] &= ~CP0_CAUSE_BD;
-    }
-    if (w != 2) {
-        cp0_regs[CP0_EPC_REG] -= 4;
-    }
-    }
-
-    r4300->cp0.last_addr = *r4300_pc(r4300);
-
-    exception_epilog(r4300);
+    cp0_tlb_exception(r, (uint64_t)(int64_t)(int32_t)address, w, matched, modified);
 }
 
 void exception_general(struct r4300_core* r4300)

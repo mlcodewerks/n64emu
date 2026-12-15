@@ -418,7 +418,9 @@ static void check_vi_line_interrupt(void)
     struct node boundary = {.data = {.type = VI_INT, .deadline = 1000}};
     cpu.cp0.q.first = &boundary;
     cpu.cp0.count_clock = cpu.cp0.regs[CP0_COUNT_REG] = 1003; /* Late host service. */
+    vi.regs[VI_CURRENT_REG] = 1; /* Stale parity from a previous CPU read. */
     vi_vertical_interrupt_event(&vi);
+    assert((vi.regs[VI_CURRENT_REG] & 1u) == 0);
     assert(vi.field == 1 && vi.field_start_count_clock == 1000);
     assert(vi_presentations == 1 && vi_callbacks == 1 && event_delay == 997);
     assert(vi_line_pending && vi_line_count == 1204 && !(mi.regs[MI_INTR_REG] & MI_INTR_VI));
@@ -427,12 +429,17 @@ static void check_vi_line_interrupt(void)
     assert(vi_line_pending && vi_line_count == 1204);
     write_vi_regs(&vi, VI_V_INTR_REG * 4, 0x3ff, UINT32_MAX);
     assert(!vi_line_pending && event_type == VI_INT);
+    /* The renderer must receive the other field without a VI_CURRENT read. */
+    boundary.data.deadline = 2000;
+    cpu.cp0.count_clock = cpu.cp0.regs[CP0_COUNT_REG] = 2003;
+    vi_vertical_interrupt_event(&vi);
+    assert((vi.regs[VI_CURRENT_REG] & 1u) == 1 && vi.field == 0);
     write_vi_regs(&vi, VI_STATUS_REG * 4, 0, UINT32_MAX);
     uint32_t current;
     read_vi_regs(&vi, VI_CURRENT_REG * 4, &current);
     assert(current == 0);
     write_vi_regs(&vi, VI_V_INTR_REG * 4, 0, UINT32_MAX);
-    assert(vi_line_pending && vi_line_count == 1007);
+    assert(vi_line_pending && vi_line_count == 2007);
     vi_line_pending = false;
     event_type = 0;
     status_changes = 0;

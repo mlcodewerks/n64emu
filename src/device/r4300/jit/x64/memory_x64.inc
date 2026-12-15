@@ -696,10 +696,8 @@ static void emit_memory_native(uint32_t instruction, unsigned index,
                 emit_mem_imm(0x81,0,7,R12,-1,0,offsetof(struct r4300_core,write_buffer_count),0);memory_guard(exit,5);
                 emit_mem_imm(0x81,0,7,R12,-1,0,offsetof(struct r4300_core,icache_fill_index),0);memory_guard(exit,5);
                 emit_mem(0x8b,1,RAX,R12,-1,0,offsetof(struct r4300_core,vi));
-                emit_reg_op(0x85,RAX,RAX,1);auto *no_vi=emit_jump(4);
-                emit_mem(0x8b,0,RAX,RAX,-1,0,offsetof(struct vi_controller,regs)+VI_STATUS_REG*4);
-                emit_imm_op(4,RAX,3,0);emit_imm_op(7,RAX,2,0);memory_guard(exit,3);
-                patch_jump(no_vi,out);
+                /* RI refresh follows VI sync even when scanout is blank. */
+                emit_reg_op(0x85,RAX,RAX,1);memory_guard(exit,5);
             }
         }
         if (!write) {

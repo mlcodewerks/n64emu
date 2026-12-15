@@ -155,6 +155,27 @@ static inline unsigned r4300_vi_bus_latency(const struct r4300_core* r,uint32_t 
     uint32_t address=(vi->regs[VI_ORIGIN_REG]&0xffffff)+row*vi->regs[VI_WIDTH_REG]*((vi->regs[VI_STATUS_REG]&3)==3?4:2);
     return ((address^pa)&0x700000)?0:R4300_VI_BANK_CYCLES;
 }
+/* An uncached read can reach RI during refresh even with scanout disabled.
+ * Sample the same bus window as RDP, in quarter COUNT ticks. The CPU sees
+ * only the part of the refresh still outstanding when it requests RAM. */
+static inline unsigned r4300_refresh_latency(const struct r4300_core* r)
+{
+    const struct rdp_core* dp = r->vi ? r->vi->dp : NULL;
+    if (r->compat_issue_clock || !dp || !dp->sample_bus) return 0;
+    struct rdp_timing_bus bus = {0};
+    dp->sample_bus(dp->bus_context, &bus);
+    if (!(bus.active & (1u << RDP_BUS_REFRESH))) return 0;
+    const struct rdp_timing_bus_window* window = &bus.client[RDP_BUS_REFRESH];
+    uint64_t now = (uint64_t)r->cp0.count_clock * 4 +
+        ((r->cp0.count_phase * 4) >> cp0_cpu_clock_shift(&r->cp0));
+    if (!window->period || now < window->begin || now >= window->end) return 0;
+    unsigned phase = (unsigned)((now - window->begin) % window->period);
+    if (phase >= window->busy) return 0;
+    uint64_t wait = window->busy - phase;
+    if (wait > window->end - now) wait = window->end - now;
+    return (unsigned)((wait + 1) / 2);
+}
+
 static inline void r4300_icache_fill_wait(struct r4300_core* r)
 {
     if(r->compat_issue_clock||!r->icache_fill_index)return;
@@ -267,14 +288,15 @@ static osal_force_inline int r4300_data_access_cycles_explicit(struct r4300_core
         /* CEN64 fault.h: distinguish RCP's posted handoff from RAM reads. */
         uint32_t physical = pa & 0x1fffffff;
         unsigned cycles = R4300_UNCACHED_DATA_CYCLES;
-        if (physical >= 0x04000000 && physical < 0x05000000)
-            cycles = write ? R4300_RCP_WRITE_CYCLES : R4300_RCP_READ_CYCLES;
-        else if (!write && physical < 0x00800000) cycles = R4300_UNCACHED_READ_CYCLES+r4300_vi_bus_latency(r,physical,0);
-        cycles = r4300_bus_cycles(r, cycles);
         /* RCP register transactions use SysAD without occupying RDRAM. */
         if(physical<0x00800000)r4300_icache_fill_wait(r);
         r4300_write_buffer_drain(r);
-        cp0_step_cycles(&r->cp0, cycles);
+        if (physical >= 0x04000000 && physical < 0x05000000)
+            cycles = write ? R4300_RCP_WRITE_CYCLES : R4300_RCP_READ_CYCLES;
+        else if (!write && physical < 0x00800000)
+            cycles = R4300_UNCACHED_READ_CYCLES + r4300_refresh_latency(r) +
+                r4300_vi_bus_latency(r, physical, 0);
+        cp0_step_cycles(&r->cp0, r4300_bus_cycles(r, cycles));
         return 0;
     }
     tag = &r->dcache_tags[(va >> 4) & 511];
