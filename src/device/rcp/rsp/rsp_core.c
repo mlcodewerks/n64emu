@@ -305,6 +305,7 @@ void poweron_rsp(struct rsp_core* sp)
     memset(sp->mem, 0, SP_MEM_SIZE);
     memset(sp->regs, 0, SP_REGS_COUNT*sizeof(uint32_t));
     memset(sp->regs2, 0, SP_REGS2_COUNT*sizeof(uint32_t));
+    memset(&sp->imem_test, 0, sizeof(sp->imem_test));
     memset(sp->fifo, 0, SP_DMA_FIFO_SIZE*sizeof(struct sp_dma));
 
     sp->rsp_task_locked = 0;
@@ -394,6 +395,10 @@ void read_rsp_regs2(void* opaque, uint32_t address, uint32_t* value)
     struct rsp_core* sp = (struct rsp_core*)opaque;
     uint32_t reg = rsp_reg2(address);
 
+    if (reg == SP_IBIST_REG) {
+        cp0_update_count(sp->mi->r4300);
+        rcp_bist_update(&sp->imem_test, &sp->regs2[reg], sp->mi->r4300->cp0.count_clock);
+    }
     *value = reg < SP_REGS2_COUNT ? sp->regs2[reg] : 0;
 
     if (reg == SP_PC_REG)
@@ -406,6 +411,12 @@ void write_rsp_regs2(void* opaque, uint32_t address, uint32_t value, uint32_t ma
     uint32_t reg = rsp_reg2(address);
 
     if (reg >= SP_REGS2_COUNT) return;
+    if (reg == SP_IBIST_REG) {
+        cp0_update_count(sp->mi->r4300);
+        rcp_bist_write(&sp->imem_test, &sp->regs2[reg], sp->mi->r4300->cp0.count_clock,
+            4, value, mask);
+        return;
+    }
     if (reg == SP_PC_REG)
         mask &= 0xffc;
     masked_write(&sp->regs2[reg], value, mask);

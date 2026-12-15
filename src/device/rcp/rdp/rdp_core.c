@@ -154,6 +154,11 @@ uint32_t rdp_sync_full_delay(const struct rdp_core* dp)
 }
 
 #ifndef N64EMU_USF
+static uint32_t rdp_until_field_edge(uint32_t delay, uint32_t next, uint32_t field_ticks)
+{
+    return delay < next ? next - delay : field_ticks - (delay - next) % field_ticks;
+}
+
 static uint32_t rdp_next_vi_retrace(const struct rdp_core *dp, uint32_t field_ticks)
 {
     const struct cp0 *cp0 = &dp->mi->r4300->cp0;
@@ -178,6 +183,28 @@ static uint32_t rdp_next_vi_retrace(const struct rdp_core *dp, uint32_t field_ti
         vi_halfline_count_offset(line, total, field_ticks) + VI_LINE_IRQ_SYNC_TICKS;
     if (next > field_ticks) next -= field_ticks;
     return (uint32_t)next;
+}
+
+static uint32_t rdp_progressive_scanout_allowance(const struct rdp_core *dp,
+    uint32_t field_ticks, uint32_t delay)
+{
+    const uint32_t *vi = dp->vi_regs;
+    if (!vi || (vi[VI_STATUS_REG] & 3u) < 2u || (vi[VI_STATUS_REG] & 0x40u))
+        return UINT32_MAX;
+
+    const struct cp0 *cp0 = &dp->mi->r4300->cp0;
+    const unsigned *event = get_event(&cp0->q, VI_INT);
+    if (!event) return UINT32_MAX;
+    const uint32_t next = *event - cp0->regs[CP0_COUNT_REG];
+    if (next > field_ticks) return UINT32_MAX;
+
+    /* The VI comparator can fire after the field boundary. An estimated DP
+     * extension up to that comparator would miss the earlier scanout.
+     * Leave a halfline for DP service and keep the decoded fence as a floor. */
+    const uint32_t halflines = (vi[VI_V_SYNC_REG] & 1023u) + 1u;
+    const uint32_t margin = ((uint64_t)field_ticks + halflines - 1u) / halflines;
+    const uint32_t until_field = rdp_until_field_edge(delay, next, field_ticks);
+    return until_field > margin ? until_field - margin : 0;
 }
 
 static uint32_t rdp_retrace_service_margin(const uint32_t *vi,
@@ -320,6 +347,8 @@ static void process_dpc_commands_at(struct rdp_core* dp, int from_rsp,
                             estimated_delay = ramped_delay;
                         if (estimated_delay > field_limit)
                             estimated_delay = delay > field_limit ? delay : field_limit;
+                        const int long_rsp_fence = decoded_rsp_fence &&
+                            (uint64_t)delay * 2 >= (uint64_t)field_ticks * 3;
                         /* For work within two fields, keep the estimated allowance
                          * from moving an on-time raster fence past a retrace. */
                         if (estimated_delay > delay && delay <= (uint64_t)field_ticks * 2) {
@@ -334,18 +363,20 @@ static void process_dpc_commands_at(struct rdp_core* dp, int from_rsp,
                                     if (drain <= 0 || (uint64_t)drain < previous_retrace)
                                         estimated_delay = delay;
                                 }
-                                uint32_t until_vi = delay < next_vi ? next_vi - delay :
-                                    field_ticks - (delay - next_vi) % field_ticks;
+                                uint32_t until_vi = rdp_until_field_edge(delay, next_vi, field_ticks);
                                 /* Leave time to service longer RSP fences when
                                  * the adjusted deadline nears retrace. */
-                                int long_rsp_fence = decoded_rsp_fence &&
-                                    (uint64_t)delay * 2 >= (uint64_t)field_ticks * 3;
                                 uint32_t margin = long_rsp_fence ?
                                     rdp_retrace_service_margin(dp->vi_regs, field_ticks, until_vi) : 1;
                                 uint32_t allowance = until_vi > margin ? until_vi - margin : 0;
                                 if (estimated_delay - delay > allowance)
                                     estimated_delay = (uint64_t)delay + allowance;
                             }
+                        }
+                        if (long_rsp_fence && estimated_delay > delay) {
+                            uint32_t allowance = rdp_progressive_scanout_allowance(dp, field_ticks, delay);
+                            if (estimated_delay - delay > allowance)
+                                estimated_delay = (uint64_t)delay + allowance;
                         }
                     }
                     /* Calibrate the additional allowance for progressive scanout
@@ -596,6 +627,8 @@ void poweron_rdp(struct rdp_core* dp)
 {
     memset(dp->dpc_regs, 0, DPC_REGS_COUNT*sizeof(uint32_t));
     memset(dp->dps_regs, 0, DPS_REGS_COUNT*sizeof(uint32_t));
+    memset(&dp->tmem_test, 0, sizeof(dp->tmem_test));
+    memset(&dp->span_test, 0, sizeof(dp->span_test));
     dp->dpc_regs[DPC_STATUS_REG] |= DPC_STATUS_START_GCLK;
 
     dp->do_on_unfreeze = 0;
@@ -727,7 +760,14 @@ void read_dps_regs(void* opaque, uint32_t address, uint32_t* value)
     struct rdp_core* dp = (struct rdp_core*)opaque;
     uint32_t reg = dps_reg(address);
 
-    *value = dp->dps_regs[reg];
+    if (reg == DPS_TBIST_REG) {
+        cp0_update_count(dp->mi->r4300);
+        rcp_bist_update(&dp->tmem_test, &dp->dps_regs[reg], dp->mi->r4300->cp0.count_clock);
+    }
+    if (reg == DPS_BUFTEST_DATA_REG)
+        *value = rcp_span_read(&dp->span_test, dp->dps_regs[DPS_BUFTEST_ADDR_REG]);
+    else
+        *value = dp->dps_regs[reg];
 }
 
 void write_dps_regs(void* opaque, uint32_t address, uint32_t value, uint32_t mask)
@@ -735,7 +775,23 @@ void write_dps_regs(void* opaque, uint32_t address, uint32_t value, uint32_t mas
     struct rdp_core* dp = (struct rdp_core*)opaque;
     uint32_t reg = dps_reg(address);
 
-    masked_write(&dp->dps_regs[reg], value, mask);
+    switch (reg) {
+    case DPS_TBIST_REG:
+        cp0_update_count(dp->mi->r4300);
+        rcp_bist_write(&dp->tmem_test, &dp->dps_regs[reg], dp->mi->r4300->cp0.count_clock,
+            8, value, mask);
+        break;
+    case DPS_TEST_MODE_REG:
+        masked_write(&dp->dps_regs[reg], value, mask & 3);
+        break;
+    case DPS_BUFTEST_ADDR_REG:
+        masked_write(&dp->dps_regs[reg], value, mask & 0x7f);
+        break;
+    case DPS_BUFTEST_DATA_REG:
+        rcp_span_write(&dp->span_test, dp->dps_regs[DPS_BUFTEST_ADDR_REG],
+            value, mask, dp->dps_regs[DPS_TEST_MODE_REG] & 1);
+        break;
+    }
 }
 
 void rdp_interrupt_event(void* opaque)

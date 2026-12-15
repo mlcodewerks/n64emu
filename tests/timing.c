@@ -83,6 +83,40 @@ static void check_posted_writes(unsigned accurate, unsigned native)
     assert(!cpu.write_buffer_count && !get_event(&cpu.cp0.q, CPU_WRITE_EVT));
 }
 
+static void check_instruction_store_order(void)
+{
+    const uint32_t va = 0x80000200, pa = 0x200;
+    setup(0);
+    cpu.cache_timing = 1;
+    cpu.cp0.regs[CP0_CONFIG_REG] = 3;
+    code[pa / 4] = 0x12345678;
+    cpu.icache_tags[pa / 32] = 1;
+    r4300_write_buffer_post(&cpu, 6, pa, UINT64_C(0xabcdef0100000000),
+        UINT64_C(0xffffffff00000000));
+    /* A resident instruction survives a pending uncached store. */
+    assert(*fast_mem_access(&cpu, va) == 0x12345678);
+    assert(cpu.write_buffer_count == 1 && code[pa / 4] == 0x12345678);
+    r4300_cache_operation(&cpu, 0x14, va, pa);
+    assert(!cpu.write_buffer_count && *fast_mem_access(&cpu, va) == 0xabcdef01);
+
+    /* Prefetch sees older writes in order, without retiring them early. */
+    r4300_cache_operation(&cpu, 0x10, va, pa);
+    code[pa / 4 + 2] = 0x01020304;
+    r4300_write_buffer_post(&cpu, 6, pa, UINT64_C(0x0011220033445566),
+        UINT64_C(0x00ffff00ffffffff));
+    r4300_write_buffer_post(&cpu, 6, pa, UINT64_C(0x0000770000000000),
+        UINT64_C(0x0000ff0000000000));
+    const uint64_t start = r4300_cpu_clock(&cpu);
+    r4300_prefetch_access_cycles(&cpu, va);
+    assert(*fast_mem_access(&cpu, va) == 0xab117701);
+    assert(*fast_mem_access(&cpu, va + 4) == 0x33445566);
+    assert(*fast_mem_access(&cpu, va + 8) == 0x01020304);
+    assert(cpu.write_buffer_count == 2 && r4300_cpu_clock(&cpu) == start);
+    assert(code[pa / 4] == 0xabcdef01 && code[pa / 4 + 1] == 0);
+    r4300_write_buffer_wait(&cpu);
+    assert(code[pa / 4] == 0xab117701 && code[pa / 4 + 1] == 0x33445566);
+}
+
 static void check_write_buffer_capacity(void)
 {
     setup(0);
@@ -138,6 +172,8 @@ int main(void)
             check_posted_writes(accurate, native);
             ++cases;
         }
+    check_instruction_store_order();
+    ++cases;
     check_write_buffer_capacity();
     ++cases;
     check_dirty_victim();

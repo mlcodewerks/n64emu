@@ -51,6 +51,17 @@ enum sinc_window
  * of sinc taps, the AVX code is clearly faster than SSE1.
  */
 
+/* The filter table only needs a few phase bits. Keep the input position
+ * at higher precision so rounding the step does not bias playback speed
+ * over millions of output samples. The high 16 bits allow downsampling. */
+#define SINC_TIME_BITS 48
+#define SINC_TIME_UNIT (UINT64_C(1) << SINC_TIME_BITS)
+
+static INLINE uint64_t sinc_step(double ratio)
+{
+   return (uint64_t)(SINC_TIME_UNIT / ratio + 0.5);
+}
+
 typedef struct rarch_sinc_resampler
 {
    /* A buffer for phase_table, buffer_l and buffer_r
@@ -62,10 +73,10 @@ typedef struct rarch_sinc_resampler
    float *buffer_r;
    unsigned phase_bits;
    unsigned subphase_bits;
-   unsigned subphase_mask;
+   uint64_t subphase_mask;
    unsigned taps;
    unsigned ptr;
-   uint32_t time;
+   uint64_t time;
    float subphase_mod;
    float kaiser_beta;
 } rarch_sinc_resampler_t;
@@ -83,8 +94,8 @@ void process_sinc_neon_asm(float *out, const float *left,
 static void resampler_sinc_process_neon(void *re_, struct resampler_data *data)
 {
    rarch_sinc_resampler_t *resamp = (rarch_sinc_resampler_t*)re_;
-   unsigned phases                = 1 << (resamp->phase_bits + resamp->subphase_bits);
-   uint32_t ratio                 = phases / data->ratio;
+   const uint64_t phases          = SINC_TIME_UNIT;
+   const uint64_t ratio           = sinc_step(data->ratio);
    const float *input             = data->data_in;
    float *output                  = data->data_out;
    size_t frames                  = data->input_frames;
@@ -154,9 +165,9 @@ static void resampler_sinc_process_neon(void *re_, struct resampler_data *data)
 static void resampler_sinc_process_avx_kaiser(void *re_, struct resampler_data *data)
 {
    rarch_sinc_resampler_t *resamp = (rarch_sinc_resampler_t*)re_;
-   unsigned phases                = 1 << (resamp->phase_bits + resamp->subphase_bits);
+   const uint64_t phases          = SINC_TIME_UNIT;
 
-   uint32_t ratio                 = phases / data->ratio;
+   const uint64_t ratio           = sinc_step(data->ratio);
    const float *input             = data->data_in;
    float *output                  = data->data_out;
    size_t frames                  = data->input_frames;
@@ -239,9 +250,9 @@ static void resampler_sinc_process_avx_kaiser(void *re_, struct resampler_data *
 static void resampler_sinc_process_avx(void *re_, struct resampler_data *data)
 {
    rarch_sinc_resampler_t *resamp = (rarch_sinc_resampler_t*)re_;
-   unsigned phases                = 1 << (resamp->phase_bits + resamp->subphase_bits);
+   const uint64_t phases          = SINC_TIME_UNIT;
 
-   uint32_t ratio                 = phases / data->ratio;
+   const uint64_t ratio           = sinc_step(data->ratio);
    const float *input             = data->data_in;
    float *output                  = data->data_out;
    size_t frames                  = data->input_frames;
@@ -321,9 +332,9 @@ static void resampler_sinc_process_avx(void *re_, struct resampler_data *data)
 static void resampler_sinc_process_sse_kaiser(void *re_, struct resampler_data *data)
 {
    rarch_sinc_resampler_t *resamp = (rarch_sinc_resampler_t*)re_;
-   unsigned phases                = 1 << (resamp->phase_bits + resamp->subphase_bits);
+   const uint64_t phases          = SINC_TIME_UNIT;
 
-   uint32_t ratio                 = phases / data->ratio;
+   const uint64_t ratio           = sinc_step(data->ratio);
    const float *input             = data->data_in;
    float *output                  = data->data_out;
    size_t frames                  = data->input_frames;
@@ -416,9 +427,9 @@ static void resampler_sinc_process_sse_kaiser(void *re_, struct resampler_data *
 static void resampler_sinc_process_sse(void *re_, struct resampler_data *data)
 {
    rarch_sinc_resampler_t *resamp = (rarch_sinc_resampler_t*)re_;
-   unsigned phases                = 1 << (resamp->phase_bits + resamp->subphase_bits);
+   const uint64_t phases          = SINC_TIME_UNIT;
 
-   uint32_t ratio                 = phases / data->ratio;
+   const uint64_t ratio           = sinc_step(data->ratio);
    const float *input             = data->data_in;
    float *output                  = data->data_out;
    size_t frames                  = data->input_frames;
@@ -507,9 +518,9 @@ static void resampler_sinc_process_sse(void *re_, struct resampler_data *data)
 static void resampler_sinc_process_c_kaiser(void *re_, struct resampler_data *data)
 {
    rarch_sinc_resampler_t *resamp = (rarch_sinc_resampler_t*)re_;
-   unsigned phases                = 1 << (resamp->phase_bits + resamp->subphase_bits);
+   const uint64_t phases          = SINC_TIME_UNIT;
 
-   uint32_t ratio                 = phases / data->ratio;
+   const uint64_t ratio           = sinc_step(data->ratio);
    const float *input             = data->data_in;
    float *output                  = data->data_out;
    size_t frames                  = data->input_frames;
@@ -576,9 +587,9 @@ static void resampler_sinc_process_c_kaiser(void *re_, struct resampler_data *da
 static void resampler_sinc_process_c(void *re_, struct resampler_data *data)
 {
    rarch_sinc_resampler_t *resamp = (rarch_sinc_resampler_t*)re_;
-   unsigned phases                = 1 << (resamp->phase_bits + resamp->subphase_bits);
+   const uint64_t phases          = SINC_TIME_UNIT;
 
-   uint32_t ratio                 = phases / data->ratio;
+   const uint64_t ratio           = sinc_step(data->ratio);
    const float *input             = data->data_in;
    float *output                  = data->data_out;
    size_t frames                  = data->input_frames;
@@ -785,21 +796,18 @@ static void *resampler_sinc_new(const struct resampler_config *config,
          cutoff            = 0.98;
          sidelobes         = 2;
          re->phase_bits    = 12;
-         re->subphase_bits = 10;
          window_type       = SINC_WINDOW_LANCZOS;
          break;
       case RESAMPLER_QUALITY_LOWER:
          cutoff            = 0.98;
          sidelobes         = 4;
          re->phase_bits    = 12;
-         re->subphase_bits = 10;
          window_type       = SINC_WINDOW_LANCZOS;
          break;
       case RESAMPLER_QUALITY_HIGHER:
          cutoff            = 0.90;
          sidelobes         = 32;
          re->phase_bits    = 10;
-         re->subphase_bits = 14;
          window_type       = SINC_WINDOW_KAISER;
          re->kaiser_beta   = 10.5;
          enable_avx        = 1;
@@ -808,7 +816,6 @@ static void *resampler_sinc_new(const struct resampler_config *config,
          cutoff            = 0.962;
          sidelobes         = 128;
          re->phase_bits    = 10;
-         re->subphase_bits = 14;
          window_type       = SINC_WINDOW_KAISER;
          re->kaiser_beta   = 14.5;
          enable_avx        = 1;
@@ -818,14 +825,14 @@ static void *resampler_sinc_new(const struct resampler_config *config,
          cutoff            = 0.825;
          sidelobes         = 8;
          re->phase_bits    = 8;
-         re->subphase_bits = 16;
          window_type       = SINC_WINDOW_KAISER;
          re->kaiser_beta   = 5.5;
          break;
    }
 
-   re->subphase_mask = (1 << re->subphase_bits) - 1;
-   re->subphase_mod  = 1.0f / (1 << re->subphase_bits);
+   re->subphase_bits = SINC_TIME_BITS - re->phase_bits;
+   re->subphase_mask = (UINT64_C(1) << re->subphase_bits) - 1;
+   re->subphase_mod  = 1.0f / (UINT64_C(1) << re->subphase_bits);
    re->taps          = sidelobes * 2;
 
    /* Downsampling, must lower cutoff, and extend number of

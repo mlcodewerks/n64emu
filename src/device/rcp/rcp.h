@@ -6,6 +6,7 @@
 #include <stdint.h>
 #include "core/types.h"
 #include "osal/preproc.h"
+#include "diagnostics.h"
 
 struct mi_controller;
 struct ri_controller;
@@ -111,9 +112,10 @@ struct mi_controller
     struct r4300_core* r4300;
 };
 
-static osal_inline uint32_t mi_reg(uint32_t address)
+static osal_inline uint32_t mi_reg(const struct mi_controller* mi, uint32_t address)
 {
-    return (address & 0xffff) >> 2;
+    /* The N64 decodes two register bits. The iQue has an extended map. */
+    return (address & (mi->ique ? 0xffff : 0xf)) >> 2;
 }
 
 void init_mi(struct mi_controller* mi, struct r4300_core* r4300);
@@ -275,10 +277,10 @@ enum si_registers
 {
     SI_DRAM_ADDR_REG,
     SI_PIF_ADDR_RD64B_REG,
-    SI_R2_REG, /* reserved */
+    SI_IO_WRITE_REG,
     SI_R3_REG, /* reserved */
     SI_PIF_ADDR_WR64B_REG,
-    SI_R5_REG, /* reserved */
+    SI_IO_READ_REG,
     SI_STATUS_REG,
     SI_REGS_COUNT
 };
@@ -309,6 +311,13 @@ struct si_controller
 static osal_inline uint32_t si_reg(uint32_t address)
 {
     return (address & 0x1f) >> 2;
+}
+
+static osal_inline void si_latch_pif_io(struct si_controller* si, uint32_t addr, uint32_t data)
+{
+    /* CPU PIF accesses use the same address and data latches as SI DMA. */
+    si->regs[SI_PIF_ADDR_RD64B_REG] = si->regs[SI_PIF_ADDR_WR64B_REG] = addr;
+    si->regs[SI_IO_WRITE_REG] = data;
 }
 
 
@@ -345,7 +354,10 @@ enum vi_registers
     VI_V_BURST_REG,
     VI_X_SCALE_REG,
     VI_Y_SCALE_REG,
-    VI_REGS_COUNT
+    VI_REGS_COUNT,
+    /* Keep the public VI snapshot at 14 words. */
+    VI_TEST_ADDR_REG = VI_REGS_COUNT,
+    VI_TEST_DATA_REG
 };
 
 struct vi_controller
@@ -363,11 +375,13 @@ struct vi_controller
 
     struct mi_controller* mi;
     struct rdp_core* dp;
+    uint32_t test_addr;
+    struct rcp_span_buffer span_test;
 };
 
 static osal_inline uint32_t vi_reg(uint32_t address)
 {
-    return (address & 0xffff) >> 2;
+    return (address & 0x3f) >> 2;
 }
 
 enum { VI_LINE_IRQ_SYNC_TICKS = 4 };

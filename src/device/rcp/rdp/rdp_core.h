@@ -6,6 +6,7 @@
 #include <stdint.h>
 
 #include "fb.h"
+#include "../diagnostics.h"
 #include "osal/preproc.h"
 
 struct mi_controller;
@@ -106,7 +107,8 @@ struct rdp_core
     struct rdp_timing timing;
     struct rdp_counters counters;
     int instruction_timing;
-
+    struct rcp_bist tmem_test;
+    struct rcp_span_buffer span_test;
 };
 
 static osal_inline uint32_t dpc_reg(uint32_t address)

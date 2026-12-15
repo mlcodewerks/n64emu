@@ -9,6 +9,7 @@ include benchmarks/accurate-perf/checks.mk
 UNIT_CPU_OBJECTS := $(filter-out $(OUT)/benchmarks/accurate-perf/cpu_cache_checks.o,$(CPU_OBJECTS)) $(CPU_JIT_OBJECTS)
 UNIT_EXES := $(OUT)/cpu-operations$(EXE) $(OUT)/interrupts$(EXE) $(OUT)/off-poll$(EXE) $(OUT)/storage-devices$(EXE) $(OUT)/controllers$(EXE) $(OUT)/gb-clock$(EXE)
 UNIT_EXES += $(OUT)/timing$(EXE) $(OUT)/off-profiles$(EXE)
+UNIT_EXES += $(OUT)/audio-timing$(EXE)
 UNIT_EXES += $(OUT)/compatible-caches$(EXE)
 ifneq (,$(FPU_PREPARE_CHECK))
 UNIT_EXES += $(OUT)/compatible-fpu-prepare$(EXE) $(OUT)/compatible-fpu-mixed$(EXE)
@@ -27,6 +28,10 @@ $(OUT)/overscan-vi-s$(1)$(EXE): tests/overscan_vi.c $$(wildcard src/device/rcp/r
 endef
 $(foreach s,1 2 4,$(eval $(call overscan_vi_rule,$(s))))
 UNIT_EXES += $(OUT)/input$(EXE)
+$(OUT)/audio-timing$(EXE): tests/audio_timing.c src/core/audio.c src/core/audio.h src/device/rcp/rcp.h \
+    deps/libretro-common/audio/resampler/drivers/sinc_resampler.c deps/libretro-common/memmap/memalign.c \
+    deps/libretro-common/audio/conversion/float_to_s16.c deps/libretro-common/audio/conversion/s16_to_float.c | $(OUT)
+	$(CC) $(CFLAGS) $(INCLUDES) -O2 -std=gnu99 -DM64P_AUDIO_SYNC_TRACE $(filter %.c,$^) -lm -o $@
 UNIT_EXES += $(OUT)/renderer-options$(EXE) $(OUT)/usf-renderer-options$(EXE)
 $(OUT)/input$(EXE): tests/input.c src/core/input.c src/core/input.h src/core/backend.h deps/libretro-common/include/libretro.h | $(OUT)
 	$(CC) $(CFLAGS) $(INCLUDES) -O2 -std=gnu99 $(filter %.c,$^) -lm -o $@
@@ -38,7 +43,7 @@ $(OUT)/usf-timing-policy$(EXE): tests/timing_policy.c src/device/r4300/memory_ti
 	$(CC) $(CFLAGS) $(INCLUDES) -DN64EMU_USF -O2 -std=gnu99 $< -o $@
 $(OUT)/rdp-registers$(EXE): tests/rdp_registers.c tests/support.c src/device/rcp/rdp/rdp_core.c $(wildcard src/device/rcp/rdp/*.h) src/device/rcp/rsp/p_rsp/dpc_bridge.h tests/support.h tests/headless.h | $(OUT)
 	$(CC) $(CFLAGS) $(INCLUDES) -DHAVE_PARALLEL_RSP -O2 -std=gnu99 -flto -fwhole-program $(filter %.c,$^) -lm -o $@
-UNIT_DEVICE_HEADERS := $(wildcard src/device/*.h) src/device/rcp/rcp.h $(wildcard src/device/r4300/*.h) $(wildcard src/core/*.h)
+UNIT_DEVICE_HEADERS := $(wildcard src/device/*.h) $(wildcard src/device/rcp/*.h) $(wildcard src/device/r4300/*.h) $(wildcard src/core/*.h)
 $(OUT)/cheats$(EXE): tests/cheats.c src/core/cheats.c $(UNIT_DEVICE_HEADERS) src/device/rcp/rdp/fb.h | $(OUT)
 	$(CC) $(CFLAGS) $(INCLUDES) -O2 -std=gnu99 $(filter %.c,$^) -o $@
 $(OUT)/rdp-registers$(EXE) $(OUT)/rcp-devices$(EXE) $(OUT)/memory-mapping$(EXE) $(OUT)/pif-channels$(EXE) $(OUT)/disk-geometry$(EXE) $(OUT)/storage-devices$(EXE): $(UNIT_DEVICE_HEADERS)
@@ -82,6 +87,7 @@ extra-build:
 	$(MAKE) -f tests/extras.mk OUT=$(OUT)/extra all
 check-unit: all $(UNIT_EXES) extra-build
 	$(PYTHON) tests/check_rdp_header.py
+	$(PYTHON) -m unittest discover -s tests -p test_recording_timing.py
 	$(PYTHON) tests/run.py --out $(OUT) --jobs $(TEST_JOBS) $(BASE_EXES) $(UNIT_EXES) $(EXTRA_EXES)
 -include $(wildcard $(OUT)/tests/*.d) $(wildcard $(OUT)/src/device/*.d)
 -include $(OUT)/benchmarks/fast-timing-study/off_poll_checks.d

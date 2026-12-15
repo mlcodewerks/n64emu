@@ -247,16 +247,16 @@ uint32_t *fast_mem_access(struct r4300_core* r4300, uint32_t address)
     if ((status & (CP0_STATUS_RE | CP0_STATUS_MODE_MASK | CP0_STATUS_EXL | CP0_STATUS_ERL)) ==
         (CP0_STATUS_RE | UINT32_C(0x10))) address ^= 4;
 
-    if (r4300->cache_timing && (r4300->pc_extension ? cached : r4300_access_cached(r4300,virtual_address))) {
-        unsigned index=(virtual_address>>5)&511;
-        uint32_t key=(address&0x1ffff000u)|1;
-        if(r4300->icache_tags[index]==key && r4300->icache_shadow_tags[index]==key)
-            return &r4300->icache_shadow_words[index][(address>>2)&7];
-    }
-
-    /* A fetch that observes backing RAM must see any older write to that
-     * instruction. Resident I-cache shadows above retain their old bytes. */
-    if (r4300->write_buffer_pending) {
+    const unsigned index = (virtual_address >> 5) & 511;
+    const uint32_t key = (address & 0x1ffff000u) | 1;
+    const int resident = r4300->cache_timing && r4300->icache_tags[index] == key &&
+        (r4300->pc_extension ? cached : r4300_access_cached(r4300, virtual_address));
+    /* A hit sees the existing instruction even when a posted store is
+     * about to overwrite RAM. Only a miss must wait for the older store. */
+    if (resident) {
+        if (r4300->icache_shadow_tags[index] == key)
+            return &r4300->icache_shadow_words[index][(address >> 2) & 7];
+    } else if (r4300->write_buffer_pending) {
         unsigned count = r4300->write_buffer_count;
         for (unsigned i = 0; i < count; i++) {
             const struct r4300_buffered_write* write = &r4300->write_buffer_data[i];

@@ -6,6 +6,7 @@
 #include <stdint.h>
 
 #include "osal/preproc.h"
+#include "../diagnostics.h"
 
 struct mi_controller;
 struct rdp_core;
@@ -98,6 +99,7 @@ struct rsp_core
      * slice ownership. This fits the existing serialized pending word. */
     uint32_t rsp_completion_status;
     int cycle_timing;
+    struct rcp_bist imem_test;
 };
 
 #define RSP_PENDING_SIGNALS UINT32_C(0x7f80)

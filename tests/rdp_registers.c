@@ -169,13 +169,18 @@ static void check_fullsync_scheduling(void)
     static const struct { unsigned backlog, retrace, line, queued_line, delay; } margin_cases[] = {
         {19060, 9000, 0x3ff,    0, 18995},
         {19090, 9000, 0x3ff,    0, 19025},
-        {18098, 9000, 0x3ff,    0, 18999},
+        {18098, 9000, 0x3ff,    0, 18980},
         {15758, 5700, 0x3ff,    0, 15693},
         { 1000,  940, 0x3ff,    0,   935},
-        /* Use the queued comparator, then project its phase between events. */
+        /* A comparator before scanout can still set the tighter limit. */
         {18098, 9000,     5, 8950, 18949},
-        {18098, 9000,     5,    0, 19099},
-        {18098, 9950,     5,    0, 20049},
+        /* A later comparator cannot move the fence past scanout. */
+        {18098, 9000,     5,    0, 18980},
+        {18098, 9950,     5,    0, 19930},
+        /* The cap also applies after two field periods and preserves the
+         * decoded deadline when it falls inside the service margin. */
+        {22300, 2850,     5,    0, 22830},
+        {22910, 2850,     5,    0, 22845},
     };
     vi_regs[VI_V_SYNC_REG] = 524;
     vi_regs[VI_V_START_REG] = (34u << 16) | 514u;
@@ -345,6 +350,62 @@ static void check_command_dma(void)
     submitting_dp = NULL;
 }
 
+static void check_dps(struct rdp_core* dp)
+{
+    struct cp0* cpu = &dp->mi->r4300->cp0;
+    uint32_t value;
+    /* CHECK triggers on both edges, GO only on a rising edge. */
+    write_dps_regs(dp, DPS_TBIST_REG * 4, 4, UINT32_MAX);
+    write_dps_regs(dp, DPS_TBIST_REG * 4, 1, UINT32_MAX);
+    cpu->count_clock += 12287;
+    read_dps_regs(dp, DPS_TBIST_REG * 4, &value);
+    assert(value == 1);
+    ++cpu->count_clock;
+    read_dps_regs(dp, DPS_TBIST_REG * 4, &value);
+    assert(value == 0x7fd);
+    write_dps_regs(dp, DPS_TBIST_REG * 4, 4, UINT32_MAX);
+    cpu->count_clock += 12288;
+    read_dps_regs(dp, DPS_TBIST_REG * 4, &value);
+    assert(value == 0x7fc);
+    write_dps_regs(dp, DPS_TBIST_REG * 4, 4, UINT32_MAX);
+    read_dps_regs(dp, DPS_TBIST_REG * 4, &value);
+    assert(!value);
+    write_dps_regs(dp, DPS_TBIST_REG * 4, 2, UINT32_MAX);
+    cpu->count_clock += 92160;
+    read_dps_regs(dp, DPS_TBIST_REG * 4, &value);
+    assert(value == 6);
+    write_dps_regs(dp, DPS_TBIST_REG * 4, 4, 4);
+    cpu->count_clock += 92160;
+    read_dps_regs(dp, DPS_TBIST_REG * 4, &value);
+    assert(value == 2);
+
+    write_dps_regs(dp, DPS_TEST_MODE_REG * 4, UINT32_MAX, UINT32_MAX);
+    read_dps_regs(dp, DPS_TEST_MODE_REG * 4, &value);
+    assert(value == 3);
+    for (unsigned row = 0; row < 32; ++row) {
+        for (unsigned i = 0; i < 4; ++i) {
+            const unsigned addr = row * 4 + i;
+            write_dps_regs(dp, DPS_BUFTEST_ADDR_REG * 4, 0xffffff80 | addr, UINT32_MAX);
+            read_dps_regs(dp, DPS_BUFTEST_ADDR_REG * 4, &value);
+            assert(value == addr);
+            write_dps_regs(dp, DPS_BUFTEST_DATA_REG * 4, 0x12340000 | addr, UINT32_MAX);
+            if (i == 0) write_dps_regs(dp, DPS_BUFTEST_DATA_REG * 4, 0xab000000, 0xff000000);
+            read_dps_regs(dp, DPS_BUFTEST_DATA_REG * 4, &value);
+            assert(!value); /* Staging alone does not change the row. */
+        }
+    }
+    write_dps_regs(dp, DPS_TEST_MODE_REG * 4, 0, 1);
+    write_dps_regs(dp, DPS_BUFTEST_ADDR_REG * 4, 3, UINT32_MAX);
+    write_dps_regs(dp, DPS_BUFTEST_DATA_REG * 4, 0, UINT32_MAX);
+    write_dps_regs(dp, DPS_TEST_MODE_REG * 4, 1, UINT32_MAX);
+    for (unsigned addr = 0; addr < 128; ++addr) {
+        write_dps_regs(dp, DPS_BUFTEST_ADDR_REG * 4, addr, UINT32_MAX);
+        read_dps_regs(dp, DPS_BUFTEST_DATA_REG * 4, &value);
+        const unsigned expected[] = {0xab340000 | addr, 0x12340000 | addr, addr, 0};
+        assert(value == expected[addr & 3]);
+    }
+}
+
 int main(void)
 {
     unit_headless();static struct r4300_core cpu;static struct rsp_core sp;
@@ -390,7 +451,7 @@ int main(void)
     write_dpc_regs(&dp,DPC_STATUS_REG*4,DPC_CLR_CLOCK_CTR,UINT32_MAX);
     cpu.cp0.regs[CP0_COUNT_REG]=3;read_dpc_regs(&dp,DPC_CLOCK_REG*4,&value);assert(value==8);
     dp.dpc_regs[DPC_CLOCK_REG]=0xabc;rdp_restore_dpc_clock(&dp,3);assert(rdp_dpc_clock_value(&dp,6)==0xac0);
-    for(unsigned reg=0;reg<4;++reg){write_dps_regs(&dp,reg*4,0x12345678,UINT32_MAX);write_dps_regs(&dp,reg*4,0xab000000,0xff000000);read_dps_regs(&dp,reg*4,&value);assert(value==0xab345678);}
+    check_dps(&dp);
     dp.dpc_regs[DPC_BUFBUSY_REG]=dp.dpc_regs[DPC_PIPEBUSY_REG]=dp.dpc_regs[DPC_TMEM_REG]=99;
     write_dpc_regs(&dp,DPC_STATUS_REG*4,DPC_CLR_CMD_CTR|DPC_CLR_PIPE_CTR|DPC_CLR_TMEM_CTR,UINT32_MAX);
     assert(!dp.dpc_regs[DPC_BUFBUSY_REG] && !dp.dpc_regs[DPC_PIPEBUSY_REG] && !dp.dpc_regs[DPC_TMEM_REG]);

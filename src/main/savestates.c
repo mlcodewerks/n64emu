@@ -56,7 +56,8 @@ enum { SP_DMA_PROGRESS_OFFSET = AI_PREFETCH_STATE_OFFSET + 24, SP_DMA_PROGRESS_T
 enum { DP_DMA_PROGRESS_OFFSET = SP_DMA_PROGRESS_OFFSET + 36, DP_DMA_PROGRESS_TAG = 0x4450444d };
 enum { VI_LINE_STATE_OFFSET = DP_DMA_PROGRESS_OFFSET + 36 + 32 * sizeof(int64_t),
        VI_LINE_STATE_TAG = 0x56494c4e };
-_Static_assert(VI_LINE_STATE_OFFSET + 12 <= 20480,
+enum { RCP_TEST_STATE_OFFSET = VI_LINE_STATE_OFFSET + 12, RCP_TEST_STATE_TAG = 0x52435453 };
+_Static_assert(RCP_TEST_STATE_OFFSET + 36 + 2 * sizeof(struct rcp_span_buffer) <= 20480,
     "RCP state exceeds its reserved area");
 enum { RDP_ALPHA_STATE_TAG = 0x5244414cu };
 
@@ -925,6 +926,28 @@ int core_state_load(struct device* dev, const void *data)
         const uint32_t count = GETDATA(curr, uint32_t);
         if (pending) add_interrupt_event_count(&dev->r4300.cp0, VI_LINE_EVT, count);
     } else vi_restore_line_interrupt(&dev->vi);
+    /* Older states have only the original MMIO words. Do not carry a
+     * pending test or staged diagnostic data across a state load. */
+    memset(&dev->sp.imem_test, 0, sizeof(dev->sp.imem_test));
+    memset(&dev->dp.tmem_test, 0, sizeof(dev->dp.tmem_test));
+    memset(&dev->dp.span_test, 0, sizeof(dev->dp.span_test));
+    memset(&dev->vi.span_test, 0, sizeof(dev->vi.span_test));
+    dev->vi.test_addr = dev->si.regs[SI_IO_WRITE_REG] = 0;
+    dev->sp.regs2[SP_IBIST_REG] &= 0x7f;
+    dev->dp.dps_regs[DPS_TBIST_REG] &= 0x7ff;
+    dev->dp.dps_regs[DPS_TEST_MODE_REG] &= 3;
+    dev->dp.dps_regs[DPS_BUFTEST_ADDR_REG] &= 0x7f;
+    curr = data_0001_0200 + RCP_TEST_STATE_OFFSET;
+    if (version >= 0x00011a00 && GETDATA(curr, uint32_t) == RCP_TEST_STATE_TAG) {
+        dev->si.regs[SI_IO_WRITE_REG] = GETDATA(curr, uint32_t);
+        dev->vi.test_addr = GETDATA(curr, uint32_t) & 0x7f;
+        COPYARRAY(&dev->sp.imem_test.deadline, curr, int64_t, 1);
+        dev->sp.imem_test.pending = GETDATA(curr, uint32_t) & 0x7c;
+        COPYARRAY(&dev->dp.tmem_test.deadline, curr, int64_t, 1);
+        dev->dp.tmem_test.pending = GETDATA(curr, uint32_t) & 0x7fc;
+        COPYARRAY(&dev->dp.span_test, curr, uint32_t, sizeof(dev->dp.span_test) / sizeof(uint32_t));
+        COPYARRAY(&dev->vi.span_test, curr, uint32_t, sizeof(dev->vi.span_test) / sizeof(uint32_t));
+    }
 #ifdef __LIBRETRO__
     n64video_load_noise(data_0001_0200 + 20480);
 #endif
@@ -1723,6 +1746,16 @@ int core_state_save(const struct device* dev, void *data)
     PUTDATA(curr, uint32_t, VI_LINE_STATE_TAG);
     PUTDATA(curr, uint32_t, vi_line != NULL);
     PUTDATA(curr, uint32_t, vi_line ? *vi_line : 0);
+    curr = save->data + 16788288 + sizeof(queue) + 4 + RCP_TEST_STATE_OFFSET;
+    PUTDATA(curr, uint32_t, RCP_TEST_STATE_TAG);
+    PUTDATA(curr, uint32_t, dev->si.regs[SI_IO_WRITE_REG]);
+    PUTDATA(curr, uint32_t, dev->vi.test_addr);
+    PUTDATA(curr, int64_t, dev->sp.imem_test.deadline);
+    PUTDATA(curr, uint32_t, dev->sp.imem_test.pending);
+    PUTDATA(curr, int64_t, dev->dp.tmem_test.deadline);
+    PUTDATA(curr, uint32_t, dev->dp.tmem_test.pending);
+    PUTARRAY(&dev->dp.span_test, curr, uint32_t, sizeof(dev->dp.span_test) / sizeof(uint32_t));
+    PUTARRAY(&dev->vi.span_test, curr, uint32_t, sizeof(dev->vi.span_test) / sizeof(uint32_t));
     if (!rdp_counters_save(&dev->dp.counters,
             save->data + 16788288 + sizeof(queue) + 4 + RDP_COUNTER_STATE_OFFSET,
             RDP_COUNTER_STATE_BYTES)) { free(save->data); free(save); return 0; }

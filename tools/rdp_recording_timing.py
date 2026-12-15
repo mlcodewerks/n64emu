@@ -147,10 +147,11 @@ def capture(args, runner, core, rom, mode, directory):
 
 def expected_time(args, reference_s):
     if not args.expect:
-        return reference_s
+        return reference_s * args.reference_time_scale
     if len(args.expect) == 1:
         reference, guest = args.expect[0]
-        return reference_s + guest - reference
+        return guest + (reference_s - reference) * args.reference_time_scale
+    # Explicit pairs guide the search across edits. They never calibrate the clock.
     index = min(max(bisect_right(args.expect, (reference_s, math.inf)), 1), len(args.expect) - 1)
     left, right = args.expect[index - 1:index + 1]
     fraction = (reference_s - left[0]) / (right[0] - left[0])
@@ -217,7 +218,7 @@ def match(args, source, guest, times, reference_s):
     if active < SIGNATURE_BITS // 5 or motion < 8:
         return None
     predicted = expected_time(args, reference_s)
-    span = step / args.fps
+    span = step / args.fps * args.reference_time_scale
     low = bisect_left(times, max(span, predicted - args.radius))
     high = bisect_right(times, min(times[-1] - span, predicted + args.radius))
     if high - low < 3:
@@ -240,26 +241,37 @@ def match(args, source, guest, times, reference_s):
     return dict(zip(SCORE_FIELDS, (reference_s, times[best], best, score, separation, accepted)))
 
 
-def metrics(matches, anchors):
+def metrics(matches, anchors, time_scale=1.0):
     if len(anchors) < 2:
         return None
-    offsets = [matches[t]['guest_s'] - t for t in anchors]
+    offsets = [matches[t]['guest_s'] - t * time_scale for t in anchors]
     middle = median(offsets)
+    # Long baselines reduce the effect of field quantization. Bound the pair
+    # count for very dense scans and avoid depending on two noisy endpoints.
+    sample = anchors
+    if len(sample) > 201:
+        sample = [anchors[round(i * (len(anchors) - 1) / 200)] for i in range(201)]
+    min_span = (anchors[-1] - anchors[0]) / 4
+    rate = median((matches[b]['guest_s'] - matches[a]['guest_s']) / ((b - a) * time_scale)
+                  for i, a in enumerate(sample) for b in sample[i + 1:] if b - a >= min_span)
     return {'anchors': len(offsets), 'reference_range_s': [anchors[0], anchors[-1]],
             'median_offset_s': middle, 'mean_absolute_residual_s': mean(abs(t - middle) for t in offsets),
-            'endpoint_drift_s': offsets[-1] - offsets[0]}
+            'endpoint_drift_s': offsets[-1] - offsets[0], 'median_rate_error_percent': (rate - 1) * 100}
 
 
-def write_intervals(output, matches, anchors):
+def write_intervals(output, matches, anchors, time_scale=1.0):
     with (output / 'intervals.csv').open('w', newline='', encoding='utf-8') as stream:
         writer = csv.writer(stream)
+        extra = ('scaled_reference_duration_s', 'guest_minus_scaled_reference_s') if time_scale != 1 else ()
         writer.writerow(('replay', 'reference_start_s', 'reference_end_s', 'reference_duration_s',
-                         'guest_duration_s', 'guest_minus_reference_s'))
+                         'guest_duration_s', 'guest_minus_reference_s', *extra))
         for name, hits in matches.items():
             for left, right in zip(anchors, anchors[1:]):
                 ref_duration = right - left
                 guest_duration = hits[right]['guest_s'] - hits[left]['guest_s']
-                writer.writerow((name, left, right, ref_duration, guest_duration, guest_duration - ref_duration))
+                scaled = ref_duration * time_scale
+                row = (name, left, right, ref_duration, guest_duration, guest_duration - ref_duration)
+                writer.writerow((*row, scaled, guest_duration - scaled) if extra else row)
 
 
 def trace_metrics(path, first, last):
@@ -313,7 +325,8 @@ def analyze(args, ref, replays, output):
                     previous_field = row['guest_field']
             all_matches[name] = accepted
     common = sorted(set.intersection(*(set(hits) for hits in all_matches.values())))
-    write_intervals(output, all_matches, common)
+    scale = args.reference_time_scale
+    write_intervals(output, all_matches, common, scale)
     trace = {}
     if len(common) >= 2:
         for name, directory in replays.items():
@@ -326,13 +339,20 @@ def analyze(args, ref, replays, output):
               'candidate': str(args.candidate) if args.candidate else None,
               'input': str(args.input) if args.input else None,
               'analysis_fps': args.fps, 'accepted_per_replay': {k: len(v) for k, v in all_matches.items()},
-              'shared_reference_seconds': common,
-              'metrics_on_shared_landmarks': {k: metrics(v, common) for k, v in all_matches.items()},
+              'reference_time_scale': scale, 'shared_reference_seconds': common,
+              'metrics_on_shared_landmarks': {k: metrics(v, common, scale) for k, v in all_matches.items()},
               'dp_trace_on_shared_window': trace}
+    if scale != 1:
+        result['raw_metrics_on_shared_landmarks'] = {k: metrics(v, common) for k, v in all_matches.items()}
     (output / 'summary.json').write_text(json.dumps(result, indent=2) + '\n', encoding='utf-8')
     for name, stat in result['metrics_on_shared_landmarks'].items():
         if stat:
+            raw = ''
+            if scale != 1:
+                original = result['raw_metrics_on_shared_landmarks'][name]
+                raw = f' (raw {original["median_rate_error_percent"]:+.3f}%, scale {scale:g})'
             print(f'{name}: {len(common)} shared landmarks, drift {stat["endpoint_drift_s"]:+.3f} s, '
+                  f'rate error {stat["median_rate_error_percent"]:+.3f}%{raw}, '
                   f'mean absolute residual {stat["mean_absolute_residual_s"]:.3f} s')
         else:
             print(f'{name}: {len(all_matches[name])} accepted landmarks, {len(common)} shared')
@@ -354,6 +374,9 @@ def main():
     parser.add_argument('--fields', type=int, help='Override number of VI fields to replay from boot')
     parser.add_argument('--trace', action='store_true', help='Capture per-field DP/VI timing CSV and audio with a HEADLESS_BENCHMARK=1 core')
     parser.add_argument('--reference-start', type=time_value, default=0.0)
+    parser.add_argument('--reference-time-scale', type=time_value, default=1.0,
+                        help='Real seconds per recording second, measured independently. '
+                             'All source timestamps and clip bounds stay in recording seconds.')
     parser.add_argument('--duration', type=time_value, default=90.0)
     parser.add_argument('--fps', type=int, default=30, choices=range(6, 121), metavar='6..120')
     parser.add_argument('--crop', type=crop, help='Crop capture borders before scaling (WIDTH:HEIGHT:X:Y)')
@@ -368,6 +391,8 @@ def main():
     parser.add_argument('--ffmpeg', default='ffmpeg')
     parser.add_argument('--yt-dlp', default='yt-dlp')
     args = parser.parse_args()
+    if args.reference_time_scale <= 0:
+        parser.error('--reference-time-scale must be positive')
     if args.core and not args.rom:
         parser.error('--core requires --rom')
     if args.replay and (args.candidate or args.input or args.trace or args.fields is not None):

@@ -30,7 +30,7 @@ static double GameFreq = 33600.0;
 #define AUDIO_PREROLL_FRAMES 32
 static int16_t audio_queue[AUDIO_QUEUE_FRAMES * 2];
 static size_t audio_read, audio_count, audio_due;
-static double audio_fraction;
+static uint32_t audio_remainder;
 static float dac_left, dac_right;
 static int dac_valid;
 static int audio_frame_started;
@@ -77,7 +77,7 @@ void reset_audio_timeline_libretro(const struct ai_controller *ai)
    /* Cover resampler startup and sample quantization, below 1 ms at 44.1 kHz. */
    audio_count = AUDIO_PREROLL_FRAMES;
    memset(audio_queue, 0, audio_count * 2 * sizeof(*audio_queue));
-   audio_fraction = 0;
+   audio_remainder = 0;
    dac_left = dac_right = 0;
    dac_valid = 0;
    audio_frame_started = ai != NULL;
@@ -175,13 +175,17 @@ static void push_audio_idle_samples_via_libretro(void *user_data, size_t frames)
    }
 }
 
-void audio_end_frame_libretro(double seconds)
+void audio_end_frame_libretro(uint64_t count_ticks)
 {
-   double elapsed = seconds * 44100.0 + audio_fraction;
-   size_t frames = (size_t)elapsed;
-   audio_fraction = elapsed - frames;
-   audio_due += frames;
-   if (audio_due > AUDIO_QUEUE_FRAMES) audio_due = AUDIO_QUEUE_FRAMES;
+   /* Keep the exact remainder across fields, including changes of VI mode. */
+   const uint32_t count_hz = 46875000;
+   uint64_t scaled = (count_ticks % count_hz) * 44100 + audio_remainder;
+   uint64_t frames = (count_ticks / count_hz) * 44100 + scaled / count_hz;
+   audio_remainder = (uint32_t)(scaled % count_hz);
+   if (frames > AUDIO_QUEUE_FRAMES - audio_due)
+      audio_due = AUDIO_QUEUE_FRAMES;
+   else
+      audio_due += (size_t)frames;
    if (!dac_valid) {
       static const int16_t silence[512] = {0};
       size_t target = audio_due + AUDIO_PREROLL_FRAMES;

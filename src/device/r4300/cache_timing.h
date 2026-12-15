@@ -306,6 +306,25 @@ static inline void r4300_icache_materialize(struct r4300_core *r,unsigned index)
     memcpy(r->icache_shadow_words[index],mem_base_u32(r->mem->base,address),32);
     r->icache_shadow_tags[index]=tag|1;
 }
+
+/* A speculative fill is scheduled behind older writes, but its tag is
+ * installed immediately. Build that line from RAM plus the preceding FIFO
+ * entries, without advancing the CPU or making the stores visible to DMA. */
+static inline void r4300_icache_forward_writes(struct r4300_core* r, unsigned index, uint32_t pa)
+{
+    const uint32_t line = pa & 0x1fffffe0u;
+    for (unsigned i = 0; i < r->write_buffer_count; ++i) {
+        for (unsigned j = 0; j < 2; ++j) {
+            const uint32_t addr = r->write_buffer_data[i].address + j * 4;
+            const uint32_t mask = r->write_buffer_data[i].mask[j];
+            if (!mask || (addr & ~31u) != line) continue;
+            r4300_icache_materialize(r, index);
+            const unsigned word = (addr >> 2) & 7;
+            masked_write(&r->icache_shadow_words[index][word], r->write_buffer_data[i].data[j], mask);
+        }
+    }
+}
+
 static osal_force_inline unsigned int r4300_fetch_cycles_internal(struct r4300_core* r, uint32_t va,int future)
 {
     uint32_t pa = va;
@@ -343,6 +362,8 @@ static osal_force_inline unsigned int r4300_fetch_cycles_internal(struct r4300_c
         r4300_icache_materialize(r, (va >> 5) & 511);
 #endif
         if(future&&!r->compat_issue_clock){
+            if (r->write_buffer_pending)
+                r4300_icache_forward_writes(r, (va >> 5) & 511, pa);
             uint64_t start=r4300_cpu_clock(r);
             if(r->write_buffer_count&&start<r->write_buffer_end[r->write_buffer_count-1])start=r->write_buffer_end[r->write_buffer_count-1];
             r->icache_fill_end=start+r4300_icache_fill_cycles(r);r->icache_fill_index=((va>>5)&511)+1;
@@ -374,6 +395,11 @@ static inline void r4300_cache_operation(struct r4300_core* r, unsigned op,
     uint32_t key = (pa & 0x1ffff000) | 1;
     int hit = (*tag & ~2u) == key;
     if (!r->cache_timing) return;
+    if (op == 0x14) {
+        /* Explicit fills read RAM after all older posted stores. */
+        r4300_icache_fill_wait(r);
+        r4300_write_buffer_drain(r);
+    }
     if (!(op&1) && (op==0 || op==8 || (op==0x10 && hit) || op==0x14)) {
         unsigned index=(va>>5)&511;
         r4300_icache_materialize(r,index);

@@ -10,6 +10,7 @@ static unsigned pi_event_count;
 static unsigned vi_line_count, vi_presentations, vi_callbacks;
 static bool vi_line_pending;
 void cp0_update_count(struct r4300_core* r){(void)r;}
+void native_rsp_set_pc(uint32_t pc){(void)pc;assert(!"unexpected SP PC write");}
 int64_t* r4300_cp0_cycle_count(struct cp0* c){return &c->cycle_count;}
 void dd_update_bm(void* p){(void)p;assert(!"unexpected DD block manager");}
 void r4300_check_interrupt(struct r4300_core* r,uint32_t mask,int set){if(set)r->cp0.regs[CP0_CAUSE_REG]|=mask;else r->cp0.regs[CP0_CAUSE_REG]&=~mask;}
@@ -138,6 +139,7 @@ static void check_ai_divider(struct mi_controller *mi, struct ri_controller *ri)
     cp0->count_clock = 0;
     init_ai(&ai, mi, ri, &vi, &capture, &backend);
     poweron_ai(&ai);
+    write_ai_regs(&ai, AI_BITRATE_REG * 4, 15, UINT32_MAX);
     write_ai_regs(&ai, AI_CONTROL_REG * 4, 1, UINT32_MAX);
     write_ai_regs(&ai, AI_DACRATE_REG * 4, 999, UINT32_MAX);
     write_ai_regs(&ai, AI_LEN_REG * 4, 40, UINT32_MAX);
@@ -174,6 +176,20 @@ static void check_ai_control(struct mi_controller *mi, struct ri_controller *ri)
     cp0->count_clock = 0;
     init_ai(&ai, mi, ri, &vi, &capture, &backend);
     poweron_ai(&ai);
+    /* Some boot routines submit two buffers before programming the
+     * divider. Both requests are acknowledged without filling the FIFO. */
+    for (unsigned i = 0; i < 2; ++i) {
+        write_ai_regs(&ai, AI_STATUS_REG * 4, 0, UINT32_MAX);
+        assert(!(mi->regs[MI_INTR_REG] & MI_INTR_AI));
+        write_ai_regs(&ai, AI_LEN_REG * 4, 0x2000, UINT32_MAX);
+        assert(mi->regs[MI_INTR_REG] & MI_INTR_AI);
+        uint32_t status, length;
+        read_ai_regs(&ai, AI_STATUS_REG * 4, &status);
+        read_ai_regs(&ai, AI_LEN_REG * 4, &length);
+        assert(status == 0x01100000 && !length && !event_type && !fetch_delay);
+    }
+    write_ai_regs(&ai, AI_STATUS_REG * 4, 0, UINT32_MAX);
+    write_ai_regs(&ai, AI_BITRATE_REG * 4, 15, UINT32_MAX);
     write_ai_regs(&ai, AI_DACRATE_REG * 4, 0xffffc3e7, UINT32_MAX);
     write_ai_regs(&ai, AI_LEN_REG * 4, 0xfffc0007, UINT32_MAX);
     assert(event_type == 0 && !(ai.regs[AI_STATUS_REG] & 0x40000000u));
@@ -183,7 +199,7 @@ static void check_ai_control(struct mi_controller *mi, struct ri_controller *ri)
     assert(event_type == 0 && capture.rate == 46875);
     uint32_t value;
     read_ai_regs(&ai, AI_STATUS_REG * 4, &value);
-    assert(value == 0xc0000001u);
+    assert(value == 0xc1100001u);
     cp0->count_clock = 3000;
     ai_flush_samples(&ai);
     read_ai_regs(&ai, AI_LEN_REG * 4, &value);
@@ -222,6 +238,8 @@ static void check_ai_fetch_visibility(struct mi_controller *mi, struct ri_contro
     cp0->count_clock = 0;
     init_ai(&ai, mi, ri, &vi, &capture, &backend);
     poweron_ai(&ai);
+    write_ai_regs(&ai, AI_BITRATE_REG * 4, 0xfffffff1, UINT32_MAX);
+    assert(ai.regs[AI_BITRATE_REG] == 1);
     write_ai_regs(&ai, AI_CONTROL_REG * 4, 1, UINT32_MAX);
     write_ai_regs(&ai, AI_DACRATE_REG * 4, 999, UINT32_MAX);
     write_ai_regs(&ai, AI_DRAM_ADDR_REG * 4, 0x100, UINT32_MAX);
@@ -231,11 +249,15 @@ static void check_ai_fetch_visibility(struct mi_controller *mi, struct ri_contro
     uint32_t remaining;
     read_ai_regs(&ai, AI_LEN_REG * 4, &remaining);
     assert(remaining == 32 && ai.fetched == 16);
+    read_ai_regs(&ai, AI_STATUS_REG * 4, &remaining);
+    assert(remaining == 0x43f00000);
     ri->rdram->dram[0x100 / 4] = 0x55667788;
     ri->rdram->dram[0x110 / 4] = 0xaabbccdd;
     cp0->count_clock = 1000;
     ai_fetch_event(&ai);
     assert(ai.last_read == 28 && capture.bytes == 0);
+    read_ai_regs(&ai, AI_STATUS_REG * 4, &remaining);
+    assert(remaining == 0x43d00000);
     read_ai_regs(&ai, AI_LEN_REG * 4, &remaining);
     assert(remaining == 24 && ai.last_read == 28 && ai.fetched == 16);
     cp0->count_clock = 2000;
@@ -247,6 +269,25 @@ static void check_ai_fetch_visibility(struct mi_controller *mi, struct ri_contro
     ai_flush_samples(&ai);
     assert(capture.bytes == 20 && capture.output[0] == 0x11223344 &&
            capture.output[4] == 0xaabbccdd);
+
+    write_ai_regs(&ai, AI_LEN_REG * 4, 16, UINT32_MAX);
+    write_ai_regs(&ai, AI_STATUS_REG * 4, 0, UINT32_MAX);
+    write_ai_regs(&ai, AI_BITRATE_REG * 4, 0x10, UINT32_MAX);
+    read_ai_regs(&ai, AI_STATUS_REG * 4, &remaining);
+    assert(remaining == 0x03100000 && (mi->regs[MI_INTR_REG] & MI_INTR_AI));
+    read_ai_regs(&ai, AI_LEN_REG * 4, &remaining);
+    assert(!remaining && !fetch_delay && event_type != AI_INT);
+    cp0->count_clock += 10000;
+    ai_flush_samples(&ai);
+    assert(capture.bytes == 20);
+    write_ai_regs(&ai, AI_BITRATE_REG * 4, 1, UINT32_MAX);
+    write_ai_regs(&ai, AI_LEN_REG * 4, 8, UINT32_MAX);
+    assert(event_type == AI_INT && event_delay == 2000);
+    write_ai_regs(&ai, AI_CONTROL_REG * 4, 0, UINT32_MAX);
+    write_ai_regs(&ai, AI_BITRATE_REG * 4, 0, UINT32_MAX);
+    read_ai_regs(&ai, AI_STATUS_REG * 4, &remaining);
+    assert(remaining == 0x01100000);
+    write_ai_regs(&ai, AI_STATUS_REG * 4, 0, UINT32_MAX);
 }
 
 static void check_shared_sp_dma(struct mi_controller *mi, struct ri_controller *ri, struct rdp_core *dp)
@@ -282,6 +323,64 @@ static void check_shared_sp_dma(struct mi_controller *mi, struct ri_controller *
     ri->rdram->dram[0x180 / 4] = 0x99aabbcc;
     assert(!rsp_sync_native_dma(&sp, 26));
     assert(spmem[0x100 / 4] == 0x99aabbcc && !sp.regs[SP_DMA_BUSY_REG]);
+
+    write_rsp_regs2(&sp, SP_IBIST_REG * 4, 4, UINT32_MAX);
+    write_rsp_regs2(&sp, SP_IBIST_REG * 4, 1, UINT32_MAX);
+    mi->r4300->cp0.count_clock += 24575;
+    read_rsp_regs2(&sp, SP_IBIST_REG * 4, &value);
+    assert(value == 1);
+    ++mi->r4300->cp0.count_clock;
+    read_rsp_regs2(&sp, SP_IBIST_REG * 4, &value);
+    assert(value == 0x7d);
+    write_rsp_regs2(&sp, SP_IBIST_REG * 4, 4, UINT32_MAX);
+    mi->r4300->cp0.count_clock += 24576;
+    read_rsp_regs2(&sp, SP_IBIST_REG * 4, &value);
+    assert(value == 0x7c);
+    write_rsp_regs2(&sp, SP_IBIST_REG * 4, 6, UINT32_MAX);
+    mi->r4300->cp0.count_clock += 184320;
+    read_rsp_regs2(&sp, SP_IBIST_REG * 4, &value);
+    assert(value == 6);
+}
+
+static void check_rcp_registers(struct mi_controller* mi, struct ri_controller* ri)
+{
+    uint32_t value;
+    read_mi_regs(mi, 0x0430fff4, &value);
+    assert(value == 0x02020102);
+    mi->ique = 1;
+    read_mi_regs(mi, 0x04300038, &value);
+    assert(value == (mi->regs[MI_INTR_REG] | 0x02000000));
+    mi->ique = 0;
+
+    assert(ri->regs[RI_MODE_REG] == 14 && ri->regs[RI_LATENCY_REG] == 15);
+    static const unsigned expected[] = {15, 127, 30, 255, 0x7fffff, 15, 0, 0xff00};
+    for (unsigned i = 0; i < RI_REGS_COUNT; ++i)
+        write_ri_regs(ri, i * 4, UINT32_MAX, UINT32_MAX);
+    for (unsigned i = 0; i < RI_REGS_COUNT; ++i) {
+        read_ri_regs(ri, 0x04700020 + i * 4, &value);
+        assert(value == expected[i]);
+    }
+    write_ri_regs(ri, RI_CONFIG_REG * 4, 0, 0x0f);
+    assert(ri->regs[RI_CONFIG_REG] == 0x70 && !ri->regs[RI_CURRENT_LOAD_REG]);
+
+    struct vi_controller vi = {0};
+    init_vi(&vi, 48681812, 60, mi, NULL);
+    poweron_vi(&vi);
+    write_vi_regs(&vi, 0x04400044, 0xfeedbeef, UINT32_MAX);
+    read_vi_regs(&vi, VI_ORIGIN_REG * 4, &value);
+    assert(value == 0xedbeef);
+    vi.regs[VI_STATUS_REG] = 0x80;
+    for (unsigned i = 0; i < 4; ++i) {
+        write_vi_regs(&vi, VI_TEST_ADDR_REG * 4, 0xfffffffc + i, UINT32_MAX);
+        assert(vi.test_addr == 124 + i);
+        write_vi_regs(&vi, VI_TEST_DATA_REG * 4, 0xabc00012 + i, UINT32_MAX);
+    }
+    static const uint32_t words[] = {0xabc00012, 0xabc00013, 0x14, 0};
+    for (unsigned i = 0; i < 4; ++i) {
+        write_vi_regs(&vi, VI_TEST_ADDR_REG * 4, 124 + i, UINT32_MAX);
+        read_vi_regs(&vi, VI_TEST_DATA_REG * 4, &value);
+        assert(value == words[i]);
+    }
 }
 
 static void check_vi_line_interrupt(void)
@@ -356,6 +455,7 @@ int main(void)
     write_mi_regs(&mi,MI_INIT_MODE_REG*4,0x083,UINT32_MAX);
     assert(mi.regs[MI_INIT_MODE_REG]==0x0f);
     uint32_t dram[256]={0};struct rdram ram={0};ram.dram=dram;ram.dram_size=sizeof(dram);struct ri_controller ri;init_ri(&ri,&ram);poweron_ri(&ri);
+    check_rcp_registers(&mi, &ri);
     check_ai_divider(&mi, &ri);
     event_type = 0;
     check_ai_control(&mi, &ri);
@@ -407,6 +507,7 @@ int main(void)
     si_end_of_dma_event(&si);assert(pif_processes==1 && (mi.regs[MI_INTR_REG]&MI_INTR_SI));for(unsigned i=0;i<16;++i)assert(pif_words[i]==fromhl(dram[64+i]));
     read_si_regs(&si, SI_DRAM_ADDR_REG * 4, &value);assert(value == 0x138);
     read_si_regs(&si, SI_PIF_ADDR_RD64B_REG * 4, &value);assert(value == 0x7c0);
+    read_si_regs(&si, SI_IO_READ_REG * 4, &value);assert(value == 0x1020300f);
     write_si_regs(&si,SI_STATUS_REG*4,0,UINT32_MAX);assert(!(mi.regs[MI_INTR_REG]&MI_INTR_SI));
     memset(dram+64,0,64);
     write_si_regs(&si,SI_DRAM_ADDR_REG*4,0x100,UINT32_MAX);
@@ -423,6 +524,7 @@ int main(void)
     assert(dram[64] == 0x89abcdef);
     for (unsigned i=1; i<16; ++i) assert(dram[64+i] == 0x10203000+i-1);
     read_si_regs(&si, SI_DRAM_ADDR_REG * 4, &value);assert(value == 0x13c);
+    read_si_regs(&si, SI_IO_WRITE_REG * 4, &value);assert(value == 0x1020300e);
     check_shared_sp_dma(&mi, &ri, &dp);
     puts("RCP: MI IRQ masks, RI status, AI FIFO, VI field and half-line timing, PI and SI DMA passed.");return 0;
 }

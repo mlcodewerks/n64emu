@@ -2,6 +2,7 @@
 #define N64EMU_AUDIO_H
 
 #include <stddef.h>
+#include <stdint.h>
 
 struct ai_controller;
 
@@ -25,6 +26,7 @@ extern "C" {
 void init_audio_libretro(unsigned max_frames);
 void deinit_audio_libretro(void);
 void reset_audio_timeline_libretro(const struct ai_controller *ai);
+void audio_end_frame_libretro(uint64_t count_ticks);
 
 extern const struct audio_out_backend_interface g_libretro_audio_backend;
 

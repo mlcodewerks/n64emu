@@ -34,6 +34,7 @@
 #define AI_CONTROL_ENABLE UINT32_C(1)
 #define AI_LENGTH_MASK UINT32_C(0x0003fff8)
 #define AI_DACRATE_MASK UINT32_C(0x00003fff)
+#define AI_BITRATE_MASK UINT32_C(0xf)
 
 static bool ai_dma_enabled(const struct ai_controller* ai)
 {
@@ -470,6 +471,17 @@ void read_ai_regs(void* opaque, uint32_t address, uint32_t* value)
     {
         *value = ai->regs[reg] | (ai->regs[reg] >> 31);
 #ifndef N64EMU_USF
+        /* AI_STATUS also exposes the DMA enable and the sample FIFO.
+         * Bits 24 and 20 are tied high, including when idle. */
+        *value |= 0x01100000u | (ai_dma_enabled(ai) ? 0x02000000u : 0);
+        if (ai->regs[reg] & AI_STATUS_BUSY) {
+            const unsigned played = ai->fifo[0].length - ai->last_read;
+            if (ai->fetched > played) {
+                *value |= 1u << 22; /* current beat valid */
+                if (!(played & 4)) *value |= 1u << 21;
+                if (ai->fetched - (played & ~7u) > 8) *value |= 1u << 23;
+            }
+        }
         if (ai->fetched == ai->fifo[0].length)
             *value &= ~AI_STATUS_BUSY;
 #endif
@@ -497,15 +509,37 @@ void write_ai_regs(void* opaque, uint32_t address, uint32_t value, uint32_t mask
     case AI_LEN_REG:
         if (ai->regs[AI_STATUS_REG] & AI_STATUS_FULL) return;
         masked_write(&ai->regs[AI_LEN_REG], value, mask & AI_LENGTH_MASK);
-        if (ai->regs[AI_LEN_REG] != 0) {
-            fifo_push(ai);
+        if (!ai->regs[AI_LEN_REG]) return;
+#ifndef N64EMU_USF
+        if (!ai->regs[AI_BITRATE_REG]) {
+            /* While the serial clock is held in reset the length latch
+             * still acknowledges the descriptor, then clears immediately. */
+            signal_rcp_interrupt(ai->mi, MI_INTR_AI);
+            return;
         }
-        else {
-            /* stop sound */
-        }
+#endif
+        fifo_push(ai);
         return;
 
 #ifndef N64EMU_USF
+    case AI_BITRATE_REG:
+        if (!(mask & AI_BITRATE_MASK)) return;
+        masked_write(&ai->regs[reg], value, mask & AI_BITRATE_MASK);
+        if (!(ai->regs[reg] & AI_BITRATE_MASK) && (ai->regs[AI_STATUS_REG] & AI_STATUS_BUSY)) {
+            /* A zero bit divider resets the serial output and flushes
+             * the length counter even when DMA is paused. */
+            ai_flush_samples(ai);
+            remove_event(&ai->mi->r4300->cp0.q, AI_FETCH_EVT);
+            remove_event(&ai->mi->r4300->cp0.q, AI_INT);
+            if (ai->regs[AI_STATUS_REG] & AI_STATUS_FULL)
+                signal_rcp_interrupt(ai->mi, MI_INTR_AI);
+            ai->regs[AI_STATUS_REG] &= ~(AI_STATUS_BUSY | AI_STATUS_FULL);
+            ai->last_read = ai->fetched = ai->delayed_carry = 0;
+            ai->idle_clock = ai_clock(ai);
+            ai->idle_phase = 0;
+        }
+        return;
+
     case AI_CONTROL_REG:
         if (mask & AI_CONTROL_ENABLE) ai_write_control(ai, value & AI_CONTROL_ENABLE);
         return;
@@ -598,7 +632,7 @@ void poweron_mi(struct mi_controller* mi)
 void read_mi_regs(void* opaque, uint32_t address, uint32_t* value)
 {
     struct mi_controller* mi = (struct mi_controller*)opaque;
-    uint32_t reg = mi_reg(address);
+    uint32_t reg = mi_reg(mi, address);
 
     if (reg < MI_REGS_COUNT) {
         *value = mi->regs[reg];
@@ -627,7 +661,7 @@ void read_mi_regs(void* opaque, uint32_t address, uint32_t* value)
 void write_mi_regs(void* opaque, uint32_t address, uint32_t value, uint32_t mask)
 {
     struct mi_controller* mi = (struct mi_controller*)opaque;
-    uint32_t reg = mi_reg(address);
+    uint32_t reg = mi_reg(mi, address);
 
     if (mi->ique && reg == 0x3c / 4) {
         const uint32_t commands = value & mask;
@@ -1038,9 +1072,17 @@ void init_ri(struct ri_controller* ri, struct rdram* rdram)
     ri->rdram = rdram;
 }
 
+/* CURRENT_LOAD is a strobe. Its readback comes from the other latches. */
+static const uint32_t ri_reg_mask[RI_REGS_COUNT] = {
+    0xf, 0x7f, 0, 0xff, 0x7fffff, 0xf, 0x7, 0xffff
+};
+
 void poweron_ri(struct ri_controller* ri)
 {
     memset(ri->regs, 0, RI_REGS_COUNT*sizeof(uint32_t));
+    ri->regs[RI_MODE_REG] = 0xe; /* standby, both stop bits set */
+    ri->regs[RI_LATENCY_REG] = 0xf;
+    ri->regs[RI_WERROR_REG] = 0xff00; /* all banks dirty, none valid */
 }
 
 
@@ -1049,7 +1091,7 @@ void read_ri_regs(void* opaque, uint32_t address, uint32_t* value)
     struct ri_controller* ri = (struct ri_controller*)opaque;
     uint32_t reg = ri_reg(address);
 
-    *value = ri->regs[reg];
+    *value = ri->regs[reg] & ri_reg_mask[reg];
     if (reg == RI_CURRENT_LOAD_REG)
         *value = (ri->regs[RI_ERROR_REG] & 1) | 6 |
             (ri->regs[RI_MODE_REG] & 8) | (ri->regs[RI_SELECT_REG] & 16);
@@ -1063,9 +1105,9 @@ void write_ri_regs(void* opaque, uint32_t address, uint32_t value, uint32_t mask
     if (reg == RI_ERROR_REG)
         ri->regs[reg] = 0;
     else if (reg == RI_WERROR_REG)
-        ri->regs[reg] = 0xff; 
+        ri->regs[reg] = 0xff00;
     else
-        masked_write(&ri->regs[reg], value, mask);
+        masked_write(&ri->regs[reg], value, mask & ri_reg_mask[reg]);
 }
 
 #ifndef N64EMU_USF
@@ -1194,33 +1236,34 @@ static void copy_pif_rdram(struct si_controller* si)
         if (valid > span)
             valid = span;
 
-        if (to_rdram) {
-            if (valid) {
+        if (valid) {
+            if (to_rdram)
                 invalidate_r4300_cached_code(si->mi->r4300, address, valid);
-                for (uint32_t i = 0; i < valid; i += 4) {
-                    const uint32_t pif_addr = pif_base + offset + i;
-                    uint32_t word = 0;
-                    if (pif_addr < PIF_ROM_SIZE)
-                        memcpy(&word, si->pif->base + pif_addr, sizeof(word));
-                    else if (pif_addr < PIF_ROM_SIZE + PIF_RAM_SIZE) {
-                        memcpy(&word, si->pif->ram + pif_addr - PIF_ROM_SIZE, sizeof(word));
-                        word = tohl(word);
-                    }
-                    ram->dram[(address + i) / 4] = word;
-                }
-                post_framebuffer_write(&si->dp->fb, address, valid);
-            }
-        } else {
-            if (valid)
+            else
                 pre_framebuffer_read_range(&si->dp->fb, address, valid);
-            for (uint32_t i = 0; i < span; i += 4) {
-                const uint32_t pif_addr = pif_base + offset + i;
+        }
+        for (uint32_t i = 0; i < span; i += 4) {
+            const uint32_t pif_addr = pif_base + offset + i;
+            uint32_t word = 0;
+            if (to_rdram) {
+                if (pif_addr < PIF_ROM_SIZE)
+                    memcpy(&word, si->pif->base + pif_addr, sizeof(word));
+                else if (pif_addr < PIF_ROM_SIZE + PIF_RAM_SIZE) {
+                    memcpy(&word, si->pif->ram + pif_addr - PIF_ROM_SIZE, sizeof(word));
+                    word = tohl(word);
+                }
+                if (i < valid) ram->dram[(address + i) / 4] = word;
+            } else {
+                if (i < valid) word = ram->dram[(address + i) / 4];
                 if (pif_addr >= PIF_ROM_SIZE && pif_addr < PIF_ROM_SIZE + PIF_RAM_SIZE) {
-                    const uint32_t word = i < valid ? fromhl(ram->dram[(address + i) / 4]) : 0;
-                    memcpy(si->pif->ram + pif_addr - PIF_ROM_SIZE, &word, sizeof(word));
+                    const uint32_t data = fromhl(word);
+                    memcpy(si->pif->ram + pif_addr - PIF_ROM_SIZE, &data, sizeof(data));
                 }
             }
+            /* The low half of the final 64-bit beat remains readable. */
+            if (offset + i == PIF_RAM_SIZE - 4) si->regs[SI_IO_WRITE_REG] = word;
         }
+        if (to_rdram && valid) post_framebuffer_write(&si->dp->fb, address, valid);
         offset += span;
     }
 }
@@ -1290,6 +1333,7 @@ void read_si_regs(void* opaque, uint32_t address, uint32_t* value)
     struct si_controller* si = (struct si_controller*)opaque;
     uint32_t reg = si_reg(address);
 
+    if (reg == SI_IO_READ_REG) reg = SI_IO_WRITE_REG;
     *value = reg < SI_REGS_COUNT ? si->regs[reg] : 0;
     if (reg == SI_PIF_ADDR_RD64B_REG || reg == SI_PIF_ADDR_WR64B_REG)
         *value &= SI_PIF_ADDR_MASK;
@@ -1302,7 +1346,8 @@ void write_si_regs(void* opaque, uint32_t address, uint32_t value, uint32_t mask
     uint32_t reg = si_reg(address);
 
     if ((si->regs[SI_STATUS_REG] & SI_STATUS_DMA_BUSY) &&
-        (reg == SI_DRAM_ADDR_REG || reg == SI_PIF_ADDR_RD64B_REG || reg == SI_PIF_ADDR_WR64B_REG)) {
+        (reg == SI_DRAM_ADDR_REG || reg == SI_PIF_ADDR_RD64B_REG ||
+         reg == SI_PIF_ADDR_WR64B_REG || reg == SI_IO_WRITE_REG)) {
         si->regs[SI_STATUS_REG] |= SI_STATUS_DMA_ERROR;
         return;
     }
@@ -1591,6 +1636,8 @@ void init_vi(struct vi_controller* vi, unsigned int clock, unsigned int expected
 void poweron_vi(struct vi_controller* vi)
 {
     memset(vi->regs, 0, VI_REGS_COUNT*sizeof(uint32_t));
+    vi->test_addr = 0;
+    memset(&vi->span_test, 0, sizeof(vi->span_test));
     vi->regs[VI_V_INTR_REG] = 0x3ff;
     vi->field = 0;
     vi->field_tick_phase = 0;
@@ -1609,7 +1656,8 @@ void read_vi_regs(void* opaque, uint32_t address, uint32_t* value)
     struct vi_controller* vi = (struct vi_controller*)opaque;
     uint32_t reg = vi_reg(address);
     if (reg >= VI_REGS_COUNT) {
-        *value = 0;
+        *value = reg == VI_TEST_ADDR_REG ? vi->test_addr :
+            rcp_span_read(&vi->span_test, vi->test_addr);
         return;
     }
 
@@ -1654,7 +1702,14 @@ void write_vi_regs(void* opaque, uint32_t address, uint32_t value, uint32_t mask
 {
     struct vi_controller* vi = (struct vi_controller*)opaque;
     uint32_t reg = vi_reg(address);
-    if (reg >= VI_REGS_COUNT) return;
+    if (reg == VI_TEST_ADDR_REG) {
+        masked_write(&vi->test_addr, value, mask & 0x7f);
+        return;
+    }
+    if (reg == VI_TEST_DATA_REG) {
+        rcp_span_write(&vi->span_test, vi->test_addr, value, mask, vi->regs[VI_STATUS_REG] & 0x80);
+        return;
+    }
     mask &= vi_reg_mask[reg];
 
     switch(reg)

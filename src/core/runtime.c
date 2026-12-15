@@ -118,9 +118,6 @@ int pad_present[4] = {1, 1, 1, 1};
 
 extern core_rom_header ROM_HEADER;
 void update_variables(bool startup);
-extern void deinit_audio_libretro(void);
-extern void init_audio_libretro(unsigned max_audio_frames);
-extern void audio_end_frame_libretro(double seconds);
 
 static void setup_variables(void)
 {
@@ -750,7 +747,7 @@ void core_runtime_run(void)
     int64_t audio_ticks = g_dev.r4300.cp0.count_clock - audio_start_clock;
     if (first_frame || audio_ticks < 0)
         audio_ticks = g_dev.vi.field_ticks;
-    audio_end_frame_libretro(audio_ticks / 46875000.0);
+    audio_end_frame_libretro(audio_ticks);
     sync_end();
     performance_core_leave(&emulation_affinity);
 

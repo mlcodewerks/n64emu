@@ -49,14 +49,15 @@ make -f tests/unit.mk check-new -j6
 | --- | --- |
 | CPU integer operations | Independent result vectors in Accurate and Off; shifts, arithmetic, branches/annulled delay slots, links, multiply/divide, zero register, overflow, alignment and privilege exceptions |
 | CP0 and interrupts | Queue ordering, Count wrap, save/restore, duplicate events, IE/EXL/ERL and masks, EPC/BD, deferred interrupts and delay slots |
-| CPU timing | Instruction and FPU latency, cacheless RAM estimates, half-clock phase, monotonic clock, Count writes/wrap, MMIO, pipeline hazards and SDK poll shortcut versus ordinary execution; separate game/USF policy builds |
+| CPU timing | Instruction and FPU latency, cacheless RAM estimates, half-clock phase, monotonic clock, Count writes/wrap, MMIO, pipeline hazards, instruction fetch and prefetch across posted stores, SDK poll shortcut versus ordinary execution, separate game/USF policy builds |
 | Caches, TLB and JIT | Existing precise/native state and clock comparisons, cache/write-buffer/coherence, mapped/uncached memory, protection faults, event exits, arena and resume guards |
 | Floating point | Existing native/precise value, FCR31, exception, rounding and host FP environment tests; mapped execution and branch/delay-slot paths |
 | RDRAM and memory map | RDRAM register/data tests; inclusive region dispatch, masked writes, live remapping and fastmem invalidation |
-| MI/RI | Each interrupt source's mask/set/clear commands; derived RI status |
-| PI/SI | Actual register/DMA orchestration, transfer data, busy rejection, scheduled completion, IRQ and acknowledgement; CPU/renderer/Joybus boundaries mocked |
-| VI | 1,000 exact fractional field periods, Count-register independence, current half-line and renderer change notifications |
-| AI | Existing two-entry FIFO, sample/deadline, register and monotonic clock conformance checks |
+| MI/RI | Interrupt masks and commands, MI address mirrors, RI reset values, writable bits and derived status |
+| PI/SI | DMA orchestration, transfer data, PIF address and data latches, busy rejection, scheduled completion, IRQ and acknowledgement with mocked CPU, renderer and Joybus boundaries |
+| VI | 1,000 exact fractional field periods, Count-register independence, current half-line, register mirrors, diagnostic buffer access and renderer change notifications |
+| AI | Two-entry FIFO, sample fetch visibility, status bits, bit-rate reset, deadlines and monotonic clock |
+| RCP diagnostics | IMEM and TMEM self-test controls, completion timing and bank flags, staged span-buffer writes and hidden bits |
 | PIF/Joybus | Valid command processing, channel skipping/termination and 2,262 malformed packet/bounds/stale-channel cases |
 | Controllers/paks | Input/status/error handling, independent pak CRC oracle, final pak block, rumble and Transfer Pak control |
 | Libretro input | ares stick vectors, all four ports, bitmask and individual buttons, exhaustive axis sweep and octagonal gate bounds |

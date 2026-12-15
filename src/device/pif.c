@@ -509,6 +509,8 @@ void read_pif_mem(void* opaque, uint32_t address, uint32_t* value)
     memcpy(value, pif->base + addr, sizeof(*value));
     if (addr >= PIF_ROM_SIZE)
         *value = tohl(*value);
+    if (pif->si && !(pif->si->regs[SI_STATUS_REG] & SI_STATUS_DMA_BUSY))
+        si_latch_pif_io(pif->si, addr, *value);
 }
 
 void write_pif_mem(void* opaque, uint32_t address, uint32_t value, uint32_t mask)
@@ -528,6 +530,7 @@ void write_pif_mem(void* opaque, uint32_t address, uint32_t value, uint32_t mask
     }
     /* PIF RAM receives the complete shifted CPU bus word, including SB/SH. */
     *(uint32_t*)(&pif->base[addr]) = fromhl(value);
+    si_latch_pif_io(pif->si, addr, value);
 
     /* CPU word writes share one outstanding PIF processing event. Keep every
      * word of a command while avoiding duplicate SI completion events. */
