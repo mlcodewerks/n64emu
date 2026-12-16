@@ -23,6 +23,78 @@ static void fresh(unsigned accurate,unsigned phase)
     cpu.icache_fill_index=cpu.write_buffer_count=0;r4300_pipeline_reset(&cpu);
 }
 
+static void rcp_progress(void *opaque)
+{
+    unsigned *events = opaque;
+    const unsigned tick = ++(*events);
+    assert(cpu.cp0.count_clock == tick);
+    assert(cpu.regs[1] == 2 * tick);
+    assert(cpu.instruction_pc.addr == 0x80000000u + 8 * tick);
+}
+
+static void replace_instruction(void *opaque)
+{
+    rcp_progress(opaque);
+    invalidate_r4300_cached_code(&cpu, 8, 4);
+    code[2] = 0x24210007; /* ADDIU r1, r1, 7 */
+}
+
+static void signal_sp_irq(void *opaque)
+{
+    rcp_progress(opaque);
+    raise_maskable_interrupt(&cpu, CP0_CAUSE_IP2);
+}
+
+static void check_jit_rcp_progress(void)
+{
+    unsigned events = 0;
+    uint64_t stats[4];
+    setup(1);
+    cpu.cache_timing = 1;
+    cpu.icache_tags[0] = 1;
+    for (unsigned i = 0; i < 8; ++i) code[i] = 0x24210001; /* ADDIU r1, r1, 1 */
+    const struct interrupt_handler progress = { .callback = rcp_progress, .opaque = &events };
+    cpu.cp0.interrupt_handlers[6] = progress;
+    cpu.cp0.interrupt_handlers[11] = progress;
+    cpu.cp0.interrupt_handlers[13] = progress;
+    cpu.cp0.interrupt_handlers[4].callback = stop_event;
+    add_interrupt_event(&cpu.cp0, SP_INT, 1);
+    add_interrupt_event(&cpu.cp0, RSP_DMA_EVT, 2);
+    add_interrupt_event(&cpu.cp0, DP_DMA_EVT, 3);
+    add_interrupt_event(&cpu.cp0, PI_INT, 4);
+    r4300_jit_run(&cpu);
+    assert(events == 3 && cpu.regs[1] == 8 && cpu.cp0.count_clock == 4);
+    r4300_jit_stats(&cpu, stats);
+    assert(stats[0] == 1); /* No separate compilation at each event boundary. */
+
+    /* A DMA write to uncached instructions must still force a new lookup. */
+    setup(1);
+    events = 0;
+    for (unsigned i = 0; i < 4; ++i) code[i] = 0x24210001;
+    cpu.cp0.interrupt_handlers[11].callback = replace_instruction;
+    cpu.cp0.interrupt_handlers[11].opaque = &events;
+    cpu.cp0.interrupt_handlers[4].callback = stop_event;
+    add_interrupt_event(&cpu.cp0, RSP_DMA_EVT, 1);
+    add_interrupt_event(&cpu.cp0, PI_INT, 2);
+    r4300_jit_run(&cpu);
+    assert(events == 1 && cpu.regs[1] == 10 && cpu.cp0.count_clock == 2);
+
+    /* An unmasked SP interrupt redirects execution to the exception vector. */
+    setup(1);
+    events = 0;
+    cpu.cp0.regs[CP0_STATUS_REG] = CP0_STATUS_IE | CP0_CAUSE_IP2;
+    for (unsigned i = 0; i < 4; ++i) code[i] = 0x24210001;
+    code[0x180 / 4] = 0x24210007;
+    cpu.cp0.interrupt_handlers[6].callback = signal_sp_irq;
+    cpu.cp0.interrupt_handlers[6].opaque = &events;
+    cpu.cp0.interrupt_handlers[4].callback = stop_event;
+    add_interrupt_event(&cpu.cp0, SP_INT, 1);
+    add_interrupt_event(&cpu.cp0, PI_INT, 2);
+    r4300_jit_run(&cpu);
+    assert(events == 1 && cpu.regs[1] == 9 && cpu.cp0.regs[CP0_EPC_REG] == 0x80000008u);
+    assert(cpu.instruction_pc.addr == 0x80000188u);
+}
+
 static void check_scaled_jit(unsigned accurate, unsigned shift)
 {
     uint64_t result[7];
@@ -219,6 +291,8 @@ static void check_dirty_victim(void)
 int main(void)
 {
     unit_headless();unsigned cases=0;
+    check_jit_rcp_progress();
+    ++cases;
     for (unsigned accurate = 0; accurate <= 1; ++accurate)
         for (unsigned native = 0; native <= 1; ++native) {
             check_posted_writes(accurate, native);

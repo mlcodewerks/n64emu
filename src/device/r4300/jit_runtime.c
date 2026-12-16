@@ -1521,8 +1521,15 @@ static CI_FORCE_INLINE int ci_jit_step_finished(struct r4300_core* r, struct cac
     const bool mmio_changed_gpr = r->mmio_changed_gpr;
     r->mmio_changed_gpr = false;
     if (!r->delay_slot && r->cp0.cycle_count >= 0) {
+        /* Short RSP slices and DMA beats often fall inside a CPU block.
+         * Service each event on time, then reuse the existing continuation
+         * if the PC, mapping and code are still valid. Dispatching at every
+         * beat would compile a separate block for each remaining suffix. */
+        const int event = get_next_event_type(&r->cp0.q);
+        const bool resume = !r->reset_hard_job && !r->skip_jump &&
+            (event == SP_INT || event == RSP_DMA_EVT || event == DP_DMA_EVT);
         gen_interrupt(r);
-        return 0;
+        if (!resume || r->stop || r->pc_extension) return 0;
     }
     if (mmio_changed_gpr || breakloop || r->prefetch_valid || r->irq_writeback_pending ||
         (r->cp0.regs[CP0_WATCHLO_REG] & 3) || r->watch_pending ||

@@ -51,6 +51,33 @@ void poweron_fb(struct fb* f){(void)f;}
 void protect_framebuffers(struct fb* f){assert(submitting_dp && f == &submitting_dp->fb);}
 void unprotect_framebuffers(struct fb* f){assert(submitting_dp && f == &submitting_dp->fb);}
 
+static void check_counter_backlog(void)
+{
+    struct rdp_counters c = {0};
+    /* Queue future work first, then overlapping command and pipe intervals
+     * that start together but retire in a different order. */
+    rdp_counters_work(&c, 30, 42, 4);
+    rdp_counters_work(&c, 12, 24, 3);
+    rdp_counters_work(&c, 3, 18, 1);
+    rdp_counters_work(&c, 3, 9, 2);
+    rdp_counters_clear(&c, 21, 2);
+    rdp_counters_advance(&c, 12);
+    assert(c.work_count == 3 && c.work[0].begin == 12 && c.work[0].end == 18);
+    assert(c.work[1].begin == 12 && c.work[2].begin == 30);
+    assert(rdp_counter_value(&c, 0, 12) == 3);
+    assert(rdp_counter_value(&c, 1, 12) == 2);
+    rdp_counters_advance(&c, 15);
+    assert(c.work_count == 3 && c.work[0].begin == 15 && c.work[1].begin == 15);
+    assert(rdp_counter_value(&c, 0, 24) == 7); /* Count overlap only once. */
+    assert(rdp_counter_value(&c, 1, 24) == 1);
+    rdp_counters_advance(&c, 30);
+    assert(c.work_count == 1 && c.work[0].begin == 30 && !c.clear_count);
+    assert(rdp_counter_value(&c, 2, 30) == 0);
+    rdp_counters_advance(&c, 42);
+    assert(!c.work_count && rdp_counter_value(&c, 2, 42) == 4);
+    rdp_counters_reset(&c);
+}
+
 static void check_sync_full_delay(void)
 {
     uint32_t vi[VI_REGS_COUNT] = {
@@ -457,6 +484,7 @@ static void check_dps(struct rdp_core* dp)
 int main(void)
 {
     unit_headless();static struct r4300_core cpu;static struct rsp_core sp;
+    check_counter_backlog();
     check_sync_full_delay();
     check_fullsync_scheduling();
     check_native_rsp_fences();

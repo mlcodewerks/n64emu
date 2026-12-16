@@ -56,6 +56,7 @@ static inline uint64_t rdp_counter_quarters(const struct rdp_counters *c, unsign
     int64_t covered = from;
     for (size_t i = 0; i < c->work_count; ++i) {
         const struct rdp_counter_interval *w = &c->work[i];
+        if (w->begin >= now) break;
         if (!(w->mask & (1u << index))) continue;
         int64_t begin = rdp_counter_max(w->begin, covered);
         int64_t end = rdp_counter_min(w->end, now);
@@ -74,14 +75,19 @@ static inline void rdp_counters_advance(struct rdp_counters *c, int64_t now)
     if (now <= c->epoch) return;
     uint64_t values[3];
     for (unsigned i = 0; i < 3; ++i) values[i] = rdp_counter_quarters(c, i, now);
-    size_t n = 0;
-    for (size_t i = 0; i < c->work_count; ++i) {
+    /* Work is ordered by start time. A DMA burst can arrive with a long
+     * backlog of future draws. Only the started prefix needs clipping. */
+    size_t n = 0, i = 0;
+    for (; i < c->work_count && c->work[i].begin < now; ++i) {
         if (c->work[i].end <= now) continue;
         c->work[n] = c->work[i];
-        c->work[n].begin = rdp_counter_max(c->work[n].begin, now);
+        c->work[n].begin = now;
         ++n;
     }
-    c->work_count = n;
+    if (n < i) {
+        memmove(c->work + n, c->work + i, (c->work_count - i) * sizeof(*c->work));
+        c->work_count -= i - n;
+    }
     n = 0;
     for (size_t i = 0; i < c->clear_count; ++i) {
         if (c->clears[i].at <= now) {
