@@ -624,6 +624,25 @@ static void vi_filter_row(const vi_scanout_plan *plan,
         const uint8_t *above = (const uint8_t *)(rows[0] + x);
         const uint8_t *mid = (const uint8_t *)(rows[1] + x);
         const uint8_t *below = (const uint8_t *)(rows[2] + x);
+#ifdef SR_AVX2
+        /* Fully covered runs need only the reconstruction filter. Keep
+         * mixed coverage in four-pixel groups for the six-tap AA filter. */
+        if (end - x >= 8) {
+            const __m256i pixels = sr_vi_load8(mid);
+            const __m256i coverage = _mm256_srli_epi32(pixels, 24);
+            if (!apply_aa || _mm256_movemask_epi8(_mm256_cmpeq_epi32(coverage,
+                                                        _mm256_set1_epi32(7))) == -1) {
+                const __m256i rgb = plan->dither_filter_enable
+                    ? sr_vi_reconstruct8(pixels, above, mid, fetch_bug ? mid : below)
+                    : pixels;
+                const __m256i a = _mm256_set1_epi32(keep_coverage ? 7 << 24 : (int)0xff000000u);
+                sr_vi_store8(out + (x - first), _mm256_blendv_epi8(rgb, a,
+                    _mm256_set1_epi32((int)0xff000000u)));
+                x += 4;
+                continue;
+            }
+        }
+#endif
         const __m128i center = _mm_or_si128(sr_vi_load4(mid),
             apply_aa ? _mm_setzero_si128() : full_coverage);
         const __m128i full = sr_vi_full_coverage(center);
@@ -677,6 +696,19 @@ static inline uint8_t vi_median3(uint8_t a, uint8_t b, uint8_t c)
 static void vi_divot_row(const sr_rgba8 *stage, sr_rgba8 *restrict row, int32_t count)
 {
     int32_t x = 0;
+#ifdef SR_AVX2
+    for (; count - x >= 8; x += 8) {
+        const __m256i left = sr_vi_load8(stage + x);
+        const __m256i center = sr_vi_load8(stage + x + 1);
+        const __m256i right = sr_vi_load8(stage + x + 2);
+        const __m256i coverage = _mm256_and_si256(center, _mm256_and_si256(left, right));
+        const __m256i full = _mm256_cmpeq_epi32(_mm256_srli_epi32(coverage, 24), _mm256_set1_epi32(7));
+        const __m256i median = _mm256_max_epu8(_mm256_min_epu8(left, right),
+            _mm256_min_epu8(center, _mm256_max_epu8(left, right)));
+        sr_vi_store8(row + x, _mm256_or_si256(_mm256_blendv_epi8(median, center, full),
+                                              _mm256_set1_epi32((int)0xff000000u)));
+    }
+#endif
 #ifdef SR_PACKED
     const __m128i alpha = _mm_set1_epi32((int)0xff000000u);
     for (; count - x >= 4; x += 4) {
@@ -1166,6 +1198,16 @@ static inline uint32_t vi_write_linear_row(const vi_x_window *window,
         }
 #ifdef SR_PACKED
         const uint32_t stop = x + count;
+#ifdef SR_AVX2
+        const __m256i weight8 = _mm256_set1_epi16((short)fraction);
+        for (; stop - x >= 8; x += 8, at += 8) {
+            __m256i color = sr_vi_load8(source + at);
+            if (fraction)
+                color = sr_blend8(color, sr_vi_load8(source + at + 1), weight8);
+            if (noise) color = sr_vi_dither8(color, noise + x);
+            sr_vi_store8(destination + x, color);
+        }
+#endif
         const __m128i weight = _mm_set1_epi16((short)fraction);
         for (; stop - x >= 4; x += 4, at += 4) {
             __m128i color = sr_vi_load4(source + at);
@@ -1179,19 +1221,28 @@ static inline uint32_t vi_write_linear_row(const vi_x_window *window,
         return x;
     }
 #ifdef SR_PACKED
-    if (interpolate && step == 512u && (coordinate & 0x1e0u) == 0u) {
+    if (interpolate && step == 512u) {
+        const uint32_t phase = (coordinate >> 5) & 15u;
         if (coordinate & 512u) {
             const uint32_t next = at + 1u < width ? at + 1u : at;
-            sr_rgba8 color = lerp_color(source[at], source[next], 16u);
+            sr_rgba8 color = lerp_color(source[at], source[next], phase + 16u);
             destination[x] = noise ? vi_transform_dither(color, noise[x]) : color;
             ++at;
             ++x;
         }
         for (; end - x >= 8 && at < width && width - at > 4; x += 8, at += 4) {
             const __m128i a = sr_vi_load4(source + at);
-            const __m128i average = _mm_avg_epu8(a, sr_vi_load4(source + at + 1));
-            __m128i low = _mm_unpacklo_epi32(a, average);
-            __m128i high = _mm_unpackhi_epi32(a, average);
+            const __m128i b = sr_vi_load4(source + at + 1);
+            const __m128i even = phase ? sr_blend4(a, b, _mm_set1_epi16(phase)) : a;
+            const __m128i odd = phase ? sr_blend4(a, b, _mm_set1_epi16(phase + 16u))
+                                      : _mm_avg_epu8(a, b);
+            __m128i low = _mm_unpacklo_epi32(even, odd);
+            __m128i high = _mm_unpackhi_epi32(even, odd);
+#ifdef SR_AVX2
+            __m256i pair = _mm256_inserti128_si256(_mm256_castsi128_si256(low), high, 1);
+            if (noise) pair = sr_vi_dither8(pair, noise + x);
+            sr_vi_store8(destination + x, pair);
+#else
             if (noise) {
                 const __m128i n = sr_vi_load4(noise + x);
                 const __m128i zero = _mm_setzero_si128();
@@ -1200,6 +1251,7 @@ static inline uint32_t vi_write_linear_row(const vi_x_window *window,
             }
             sr_vi_store4(destination + x, low);
             sr_vi_store4(destination + x + 4, high);
+#endif
         }
     }
 #endif

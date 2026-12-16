@@ -78,7 +78,7 @@ class Emitter {
     void memory_index_store(unsigned b,unsigned s,unsigned index,unsigned bytes) {
         loadv(b,1);loadv(index,2);host.alu(n64emu32::ADD,1,2);loadv(s,0);host.store(0,1,0,bytes);
     }
-    void emit_vector_program(const VectorProgram&);
+    void emit_vector_program(VectorProgram&);
     void vector_scalar(unsigned,unsigned,unsigned,unsigned,unsigned);
     void simd_node(unsigned,unsigned,unsigned,unsigned,unsigned,uint32_t);
     void simd_spill(unsigned,unsigned);

@@ -225,11 +225,23 @@ static unsigned memory_checks(struct n64emujit *jit) {
   unsigned cases = 0;
   for (unsigned fast = 0; fast < 2; fast++)
     for (unsigned layout = 0; layout < 2; layout++)
-      for (unsigned kind = 0; kind < sizeof(majors) / sizeof(majors[0]);
+      for (unsigned kind = 0; kind <= sizeof(majors) / sizeof(majors[0]);
            kind++) {
-        for (unsigned i = 0; i < 16; i++)
-          memory_ops[i] =
-              (majors[kind] << 26) | (1 << 21) | ((2 + i) << 16) | (i * 8);
+        if (kind == sizeof(majors) / sizeof(majors[0])) {
+          /* Form a constant KSEG0 base, consume both halves of a doubleword,
+           * then overwrite the base with a load. Cross a fetch line between
+           * the store and reload and use both 32- and 64-bit additions. */
+          const uint32_t mixed[16] = {
+              0x3c018001, 0xdc220000, 0x6443fff8, 0x00432021,
+              0x0083282d, 0x24a6ffff, 0xac24000c, 0xfc250010,
+              0xdc270010, 0x8c28000c, 0x00e8482d, 0x642a0018,
+              0x8d4bfffc, 0x914cffff, 0x8c210010, 0x002c6821};
+          memcpy(memory_ops, mixed, sizeof(mixed));
+        } else {
+          for (unsigned i = 0; i < 16; i++)
+            memory_ops[i] =
+                (majors[kind] << 26) | (1 << 21) | ((2 + i) << 16) | (i * 8);
+        }
         struct n64emujit_config c = {0};
         c.virtual_pc = 0x80000000;
         c.cache_timing = !CPU_CACHE_CHECKS_OFF_PROFILE;
@@ -280,6 +292,10 @@ static void memory_benchmark(struct n64emujit *jit) {
   c.fastmem = strstr(getenv("N64EMU_CPU_BENCH"), "fastmem") ? &fastmem : NULL;
   n64emujit_entry fn =
       n64emujit_compile_optimized(jit, NULL, memory_ops, 16, precise_exit, &c);
+  verify(fn != NULL, "memory benchmark compile", 0, major);
+  uint64_t stats[3];
+  n64emujit_code_stats(jit, stats);
+  printf("Generated block: %llu bytes\n", (unsigned long long)stats[0]);
   memory_initial(0, 1);
   const unsigned repeats = 4000000;
   clock_t start = clock();

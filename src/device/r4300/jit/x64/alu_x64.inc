@@ -88,6 +88,17 @@ static int regcache_direct(uint32_t instruction, enum r4300_opcode op)
         return 1;
     }
     int dest = allocated_destination(d);
+    // LEA writes either width directly, so a distinct destination needs
+    // neither a copy nor destruction of a live input. Overflow guards for
+    // trapping ADDI have already run before this arithmetic is reached.
+    if (left != dest && ((immediate && extension == 0) ||
+                         (!immediate && opcode == 0x01 && right != dest))) {
+        int32_t displacement = !immediate ? 0 :
+            immediate == 2 ? int32_t(constant) : int16_t(instruction);
+        emit_mem(0x8d,!word,dest,left,right,0,displacement);
+        if (word) emit_word_extend(dest);
+        return 1;
+    }
     if (!immediate && right == dest && left != dest) {
         if (opcode != 0x29) { int saved = left; left = right; right = saved; }
         else { emit_mov64(right,RCX); right = RCX; }

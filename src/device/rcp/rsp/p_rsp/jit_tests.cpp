@@ -292,10 +292,9 @@ static void vector_small_memory()
     CPUState initial=f.cpu.get_state();for(unsigned i=1;i<32;i++)initial.sr[i]=random();initial.sr[0]=0;
     for(unsigned i=0;i<sizeof(initial.cp2);i++)reinterpret_cast<unsigned char*>(&initial.cp2)[i]=random();
     using Operation=void(*)(CPUState*,unsigned,unsigned,int,unsigned);
-    const Operation loads[]={RSP_LBV,RSP_LSV,RSP_LLV,RSP_LDV,nullptr,nullptr,RSP_LPV,RSP_LUV},stores[]={RSP_SBV,RSP_SSV,RSP_SLV,RSP_SDV,nullptr,nullptr,RSP_SPV,RSP_SUV};
+    const Operation loads[]={RSP_LBV,RSP_LSV,RSP_LLV,RSP_LDV,RSP_LQV,RSP_LRV,RSP_LPV,RSP_LUV,RSP_LHV},stores[]={RSP_SBV,RSP_SSV,RSP_SLV,RSP_SDV,RSP_SQV,RSP_SRV,RSP_SPV,RSP_SUV,RSP_SHV};
     std::array<uint32_t,DMEM_WORDS> data,expected_data;for(auto &word:data)word=random();
-    for(unsigned kind=0;kind<8;kind++)for(unsigned store=0;store<2;store++)for(unsigned element=0;element<16;element++)for(unsigned location=0;location<32;location++)for(int offset=-1;offset<=1;offset++)for(unsigned known=0;known<2;known++) {
-        if(kind==4 || kind==5)continue;
+    for(unsigned kind=0;kind<9;kind++)for(unsigned store=0;store<2;store++)for(unsigned element=0;element<16;element++)for(unsigned location=0;location<32;location++)for(int offset=-1;offset<=1;offset++)for(unsigned known=0;known<2;known++) {
         unsigned address=location<16?location:4080+location-16,vt=(address+element)&31;
         auto &s=f.cpu.get_state();s=initial;s.sr[1]=0xffff0000u|address;
         std::copy(data.begin(),data.end(),f.dmem);expected_data=data;CPUState expected=s;expected.dmem=expected_data.data();

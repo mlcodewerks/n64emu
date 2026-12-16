@@ -9,9 +9,7 @@ static void emit_pending_clocks(const struct n64emujit_config* config,unsigned b
         emit_addimm(R13,R4300_UNCACHED_FETCH_CYCLES*fetches,R13);return;
     }
     emit_mem_imm(0xf7,0,0,RSP,-1,0,fetch_flag,2);
-    auto *cached=emit_jump(5);
-    emit_write_buffer_drain_native(config,base);
-    emit_addimm(R13,R4300_UNCACHED_FETCH_CYCLES*fetches,R13);patch_jump(cached,out);
+    defer_fetch(fetch_path::pending,emit_jump(4),base,0,R4300_UNCACHED_FETCH_CYCLES*fetches);
 }
 
 /* Previously queued bus work can outlive the next region's fixed costs.

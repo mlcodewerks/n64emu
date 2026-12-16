@@ -7,7 +7,6 @@
 #include <array>
 #include "rsp/quantize.hpp"
 #include <climits>
-#include <unordered_map>
 
 namespace RSP { namespace JIT {
 alignas(16) static const uint32_t blend_byte_sign_bits[4] = {
@@ -58,37 +57,51 @@ void VectorProgram::optimize()
 {
     std::vector<Node> original;original.swap(nodes);
     std::vector<int> replacement(original.size());
-    std::unordered_map<unsigned,int> memory;
-    std::unordered_map<unsigned,int> stores;
-    std::unordered_map<Node,int,NodeHash,NodeEqual> values;
-    values.reserve(original.size());
+    // State accesses are whole, aligned CP2 slots. Direct indexing avoids
+    // two hash probes and per-slot allocations on every forwarded load/store.
+    std::array<int,sizeof(CP2)/16> memory,stores;
+    memory.fill(-1);stores.fill(-1);
+    auto slot=[](unsigned offset) {
+        const unsigned relative=offset-unsigned(offsetof(CPUState,cp2));
+        assert(relative<sizeof(CP2) && !(relative&15));
+        return relative/16;
+    };
+    nodes.reserve(original.size());
+    // Each input creates at most one node. Keep the value table at most
+    // half full and compare the complete node on collisions.
+    size_t capacity=16;
+    while(capacity<original.size()*2)capacity*=2;
+    std::vector<int> values(capacity,-1);
     auto constant=[&](int id,uint32_t &value) {
         if(id<0 || nodes[id].op!=VOp::Constant)return false;
         value=nodes[id].imm;return true;
     };
     auto intern=[&](Node n) {
-        auto found=values.find(n);
-        if(found!=values.end())return found->second;
-        int id=int(nodes.size());values.emplace(n,id);nodes.push_back(n);return id;
+        size_t index=NodeHash{}(n)&(capacity-1);
+        while(values[index]>=0) {
+            if(NodeEqual{}(nodes[values[index]],n))return values[index];
+            index=(index+1)&(capacity-1);
+        }
+        int id=int(nodes.size());values[index]=id;nodes.push_back(n);return id;
     };
     for(unsigned i=0;i<original.size();i++) {
         Node n=original[i];
         for(int *id:{&n.a,&n.b,&n.c})if(*id>=0)*id=replacement[*id];
         if(n.op==VOp::Store) {
-            auto previous=stores.find(n.imm);
-            if(previous!=stores.end())nodes[previous->second]={VOp::Constant,-1,-1,-1,0};
-            stores[n.imm]=int(nodes.size());
+            const auto index=slot(n.imm);
+            if(stores[index]>=0)nodes[stores[index]]={VOp::Constant,-1,-1,-1,0};
+            stores[index]=int(nodes.size());
             replacement[i]=int(nodes.size());nodes.push_back(n);
-            memory[n.imm]=n.a;
+            memory[index]=n.a;
             continue;
         }
         if(n.op==VOp::Load) {
             bool argument=register_arguments && (int(i)==input_s || int(i)==input_t);
-            auto found=memory.find(n.imm);
-            if(!argument && found!=memory.end())replacement[i]=found->second;
+            const auto index=slot(n.imm);
+            if(!argument && memory[index]>=0)replacement[i]=memory[index];
             else {
                 replacement[i]=int(nodes.size());nodes.push_back(n);
-                if(!argument)memory[n.imm]=replacement[i];
+                if(!argument)memory[index]=replacement[i];
             }
             continue;
         }
@@ -297,6 +310,7 @@ void Emitter::vector_instruction(unsigned op,unsigned vd,unsigned vs,unsigned vt
         return;
     }
     VectorProgram p;
+    p.nodes.reserve(32);
     p.register_arguments=register_arguments;
     bool vector_only=append_vector_instruction(p,op,vd,vs,vt,e);
     emit_vector_program(p);
@@ -306,6 +320,7 @@ void Emitter::vector_instruction(unsigned op,unsigned vd,unsigned vs,unsigned vt
 void Emitter::vector_sequence(const uint32_t *instructions,unsigned count)
 {
     VectorProgram p;
+    p.nodes.reserve(32*count);
     for(unsigned i=0;i<count;i++) {
         uint32_t instr=instructions[i];
         if(quantize_opcode(instr&63)) {
@@ -352,17 +367,21 @@ void Emitter::vector_arguments(unsigned vd,unsigned vs,unsigned vt,unsigned e)
     if(e>1){imm(16,uintptr_t(element_masks[e].data()));code.ldr(QReg(30),ptr(XReg(16)));code.tbl(VReg(1).b16,VReg(1).b16,1,VReg(30).b16);}
     code.add(XReg(17),r(JIT_V0),vec_offset(vd));
 #else
-    code.movdqu(code.xmm1,code.ptr[r(JIT_V0)+vec_offset(vs)]);code.movdqu(code.xmm2,code.ptr[r(JIT_V0)+vec_offset(vt)]);
-    if(e>1)vector_shuffle(code.xmm2,code.xmm2,e);
+    code.movdqu(code.xmm1,code.ptr[r(JIT_V0)+vec_offset(vs)]);
+    if(e>=8 && rsp_simd_level()>=RSP_SIMD_AVX2)
+        code.vpbroadcastw(code.xmm2,code.word[r(JIT_V0)+vec_offset(vt)+2*(e&7)]);
+    else {
+        code.movdqu(code.xmm2,code.ptr[r(JIT_V0)+vec_offset(vt)]);
+        if(e>1)vector_shuffle(code.xmm2,code.xmm2,e);
+    }
     code.lea(code.rcx,code.ptr[r(JIT_V0)+vec_offset(vd)]);
 #endif
 }
 
-void Emitter::emit_vector_program(const VectorProgram &program)
+void Emitter::emit_vector_program(VectorProgram &p)
 {
-    VectorProgram optimized=program;
-    if(optimize_code)optimized.optimize();
-    const VectorProgram &p=optimized;
+    if(p.nodes.empty())return;
+    if(optimize_code)p.optimize();
     const unsigned count=unsigned(p.nodes.size());
     std::vector<bool> live(count,false),spilled(count,false);
     std::vector<unsigned> uses(count,0);
@@ -386,6 +405,17 @@ void Emitter::emit_vector_program(const VectorProgram &program)
 #else
     const unsigned registers[]={1,2,3,4,5,6,7,8,9,10,11,12,13,14,15};
     auto vr=[](unsigned i){return Xbyak::Xmm(i);};
+    const bool vex=optimize_code && rsp_simd_level()>=RSP_SIMD_AVX2;
+    // A scalar element at the point of a single-use VT load needs no
+    // full vector load or shuffle. Never move a read across a state write.
+    if(vex && !p.register_arguments)for(unsigned i=1;i<count;++i) {
+        auto &n=p.nodes[i];
+        if(live[i] && n.op==VOp::Shuffle && n.imm>=8 && n.a==int(i-1) &&
+           p.nodes[i-1].op==VOp::Load && uses[i-1]==1) {
+            n.imm=p.nodes[i-1].imm+2*(n.imm&7);
+            n.a=-1;live[i-1]=false;
+        }
+    }
 #endif
     std::array<int,32> owner;owner.fill(-1);
     unsigned input_count=0;
@@ -410,7 +440,11 @@ void Emitter::emit_vector_program(const VectorProgram &program)
             int candidate=input?n.b:n.a;if(candidate<0)continue;
             if(input && !optimize_code)continue;
 #if !defined(__aarch64__) && !defined(_M_ARM64) && !defined(RSP_JIT_EMITTER_AARCH64) && !defined(N64EMU_JIT32_ARM)
+#ifdef N64EMU_JIT32_X86
             if(input && !commutative(n.op))continue;
+#else
+            if(input && !vex && !commutative(n.op))continue;
+#endif
 #endif
             unsigned consumed=0;for(int id:{n.a,n.b,n.c})if(id==candidate)++consumed;
             if(remaining[candidate]==consumed)return int(input);
@@ -513,22 +547,28 @@ void Emitter::emit_vector_program(const VectorProgram &program)
         }
 #else
         auto dd=vr(d),aa=vr(a),bb=vr(b);
-        if(n.a>=0 && n.op!=VOp::Store && n.op!=VOp::Shuffle && d!=a)code.movdqa(dd,aa);
+        // Keep 128-bit lanes. VEX can write a fresh destination (or the
+        // dying right operand) without first copying the left operand.
+        if(!vex && n.a>=0 && n.op!=VOp::Store && n.op!=VOp::Shuffle && d!=a)code.movdqa(dd,aa);
         switch(n.op) {
         case VOp::Load:code.movdqu(dd,code.ptr[r(JIT_V0)+n.imm]);break;
         case VOp::Store:if(p.register_arguments && int(i)==p.output)code.movdqu(code.ptr[code.rcx],aa);else code.movdqu(code.ptr[r(JIT_V0)+n.imm],aa);break;
         case VOp::Constant:if(!n.imm)code.pxor(dd,dd);else if(n.imm==UINT32_MAX)code.pcmpeqd(dd,dd);else{code.mov(code.r11d,n.imm);code.movd(dd,code.r11d);code.pshufd(dd,dd,0);}break;
-        case VOp::Shuffle:vector_shuffle(dd,aa,n.imm);break;
-#define SIMD(op,name) case VOp::op:code.name(dd,bb);break;
+        case VOp::Shuffle:
+            if(n.a<0)code.vpbroadcastw(dd,code.word[r(JIT_V0)+n.imm]);
+            else vector_shuffle(dd,aa,n.imm);
+            break;
+#define SIMD(op,name) case VOp::op:if(vex)code.v##name(dd,aa,bb);else code.name(dd,bb);break;
         SIMD(Add,paddw) SIMD(Sub,psubw) SIMD(Adds,paddsw) SIMD(Subs,psubsw) SIMD(Addu,paddusw) SIMD(Subu,psubusw)
         SIMD(And,pand) SIMD(Or,por) SIMD(Xor,pxor) SIMD(AndNot,pandn) SIMD(Eq,pcmpeqw) SIMD(Gt,pcmpgtw)
         SIMD(Min,pminsw) SIMD(Max,pmaxsw) SIMD(MulLo,pmullw) SIMD(MulHi,pmulhw) SIMD(MulHiU,pmulhuw)
         SIMD(UnpackLo,punpcklwd) SIMD(UnpackHi,punpckhwd) SIMD(Pack,packssdw)
 #undef SIMD
-        case VOp::Shl:code.psllw(dd,n.imm);break;
-        case VOp::Shr:code.psrlw(dd,n.imm);break;
-        case VOp::Sar:code.psraw(dd,n.imm);break;
+        case VOp::Shl:if(vex)code.vpsllw(dd,aa,n.imm);else code.psllw(dd,n.imm);break;
+        case VOp::Shr:if(vex)code.vpsrlw(dd,aa,n.imm);else code.psrlw(dd,n.imm);break;
+        case VOp::Sar:if(vex)code.vpsraw(dd,aa,n.imm);else code.psraw(dd,n.imm);break;
         case VOp::Blend:
+            if(vex){code.vpblendvb(dd,aa,bb,vr(c));break;}
             code.movdqa(code.xmm0,vr(c));
             if (rsp_simd_level() >= 41) code.pblendvb(dd,bb);
             else {

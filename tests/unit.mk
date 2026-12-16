@@ -17,11 +17,14 @@ endif
 UNIT_EXES += $(OUT)/memory-mapping$(EXE) $(OUT)/pif-channels$(EXE) $(OUT)/disk-geometry$(EXE)
 UNIT_EXES += $(OUT)/rcp-devices$(EXE)
 UNIT_EXES += $(OUT)/rdp-registers$(EXE)
+UNIT_EXES += $(OUT)/rdp-combiner$(EXE)
 UNIT_EXES += $(OUT)/cheats$(EXE)
 UNIT_EXES += $(OUT)/timing-policy$(EXE) $(OUT)/usf-timing-policy$(EXE)
 UNIT_EXES += $(OUT)/off-fp-status$(EXE)
 UNIT_EXES += $(OUT)/software-framebuffer$(EXE)
 UNIT_EXES += $(foreach s,1 2 4,$(OUT)/overscan-vi-s$(s)$(EXE))
+$(OUT)/rdp-combiner$(EXE): tests/rdp_combiner.c $(wildcard src/device/rcp/rdp/softrdp/upstream/core/*.h) src/device/rcp/rdp/softrdp/simd.h | $(OUT)
+	$(CC) $(CFLAGS) $(INCLUDES) -O2 -std=c17 -DSOFTRDP_SCALE=1 $< -o $@
 define overscan_vi_rule
 $(OUT)/overscan-vi-s$(1)$(EXE): tests/overscan_vi.c $$(wildcard src/device/rcp/rdp/softrdp/upstream/core/*.[ch]) $$(wildcard src/device/rcp/rdp/softrdp/*.h) | $(OUT)
 	$$(CC) $$(CFLAGS) $$(INCLUDES) -O2 -std=c17 -flto -fwhole-program -DSOFTRDP_SCALE=$(1) $$< -o $$@
@@ -75,7 +78,12 @@ $(OUT)/controllers$(EXE): $(OUT)/tests/controllers.o $(OUT)/tests/support.o $(OU
 	$(CC) $^ -Wl,--gc-sections -lm -o $@
 $(OUT)/gb-clock$(EXE): $(OUT)/tests/gb_clock.o $(OUT)/tests/support.o $(OUT)/src/device/gb.o
 	$(CC) $^ -Wl,--gc-sections -lm -o $@
-.PHONY: check-unit check-new
+.PHONY: check-unit check-new check-jit-renderer
+JIT_RENDERER_NAMES := cpu-cache-checks compatible-caches off-profiles cpu-operations timing interrupts \
+    rsp-checks vector-checks mixed-checks rdp-registers rdp-combiner software-framebuffer \
+    $(foreach s,1 2 4,overscan-vi-s$(s))
+check-jit-renderer: $(addprefix $(OUT)/,$(addsuffix $(EXE),$(JIT_RENDERER_NAMES)))
+	$(PYTHON) tests/run.py --out $(OUT) --jobs $(TEST_JOBS) $^
 check-new: $(UNIT_EXES)
 	$(PYTHON) tests/run.py --out $(OUT) --jobs $(TEST_JOBS) $(UNIT_EXES)
 BASE_NAMES := jit-emit-checks boot-timing-checks rdram-checks cart-dongle-checks rom-database-checks jit-memory-emit-checks jit-source-checks resume-guard-checks jit-arena-checks mapped-data-checks arm64-emit-checks native-hot-checks rsp-simd-checks precise-nop-checks rsp-poll-checks cpu-cache-checks cycle-pipeline-checks worker-pool-checks mixed-checks rsp-checks vector-checks

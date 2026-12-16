@@ -47,65 +47,59 @@ static void emit_write_buffer_drain_native(const struct n64emujit_config* config
     emit_state_imm(offsetof(struct r4300_core,write_buffer_count),0,0);
     JIT(pop(Xbyak::Reg64(RDX)));JIT(pop(Xbyak::Reg64(RAX)));patch_jump(empty,out);
 }
-static void emit_icache_fill_wait_native(const struct n64emujit_config* config,unsigned unissued=0,unsigned index=UINT32_MAX)
+static void emit_icache_fill_wait_native()
 {
-    if(config->compat_issue_clock)return;
-    emit_mem_imm(0x81,0,7,R12,-1,0,offsetof(struct r4300_core,icache_fill_index),index==UINT32_MAX?0:index+1);
-    auto *skip=emit_jump(index==UINT32_MAX?4:5);
-    JIT(push(Xbyak::Reg64(RAX)));JIT(push(Xbyak::Reg64(RDX)));JIT(push(Xbyak::Reg64(RCX)));
+    emit_mem_imm(0x81,0,7,R12,-1,0,offsetof(struct r4300_core,icache_fill_index),0);
+    auto *skip=emit_jump(4);
+    JIT(push(Xbyak::Reg64(RAX)));JIT(push(Xbyak::Reg64(RDX)));
     emit_mem(0x8b,1,RDX,R12,-1,0,offsetof(struct r4300_core,icache_fill_end));
     emit_mem(0x8b,1,RAX,R12,-1,0,offsetof(struct r4300_core,cp0.count_clock));
     emit_shift_reg(RAX,4,1,1);emit_reg_op(0x29,RAX,RDX,1);
     emit_mem(0x8b,0,RAX,R12,-1,0,offsetof(struct r4300_core,cp0.count_phase));
     emit_reg_op(0x29,RAX,RDX,1);emit_reg_op(0x29,R13,RDX,1);
-    if(unissued)emit_addimm64(RDX,unissued,RDX);
     emit_reg_op(0x85,RDX,RDX,1);auto *ready=emit_jump(14);
     emit_reg_op(0x01,RDX,R13,1);patch_jump(ready,out);
     emit_state_imm(offsetof(struct r4300_core,icache_fill_index),0,0);
-    JIT(pop(Xbyak::Reg64(RCX)));JIT(pop(Xbyak::Reg64(RDX)));JIT(pop(Xbyak::Reg64(RAX)));patch_jump(skip,out);
+    JIT(pop(Xbyak::Reg64(RDX)));JIT(pop(Xbyak::Reg64(RAX)));patch_jump(skip,out);
 }
-static void emit_icache_fill_cycles(unsigned dest,unsigned unissued)
+// Fill helpers may clobber RAX, RCX and RDX. All other live registers survive.
+static void emit_icache_fill_cycles(unsigned dest)
 {
- JIT(push(Xbyak::Reg64(RCX)));JIT(push(Xbyak::Reg64(RDX)));JIT(push(Xbyak::Reg64(R10)));JIT(push(Xbyak::Reg64(R11)));
+ JIT(push(Xbyak::Reg64(R10)));JIT(push(Xbyak::Reg64(R11)));
  emit_movimm(R4300_ICACHE_FILL_IDLE_CYCLES,RDX);
  emit_mem(0x8b,1,RCX,R12,-1,0,offsetof(struct r4300_core,vi));
  emit_reg_op(0x85,RCX,RCX,1);auto *no_vi=emit_jump(4);
  emit_mem(0x8b,1,RCX,RCX,-1,0,offsetof(struct vi_controller,dp));
  emit_reg_op(0x85,RCX,RCX,1);auto *no_dp=emit_jump(4);
  emit_mem(0x8b,1,R10,RCX,-1,0,offsetof(struct rdp_core,timing)+offsetof(struct rdp_timing,deadline));
- // Native blocks defer COUNT updates. Sample the same instruction boundary
- // as the precise path, excluding this instruction's unissued base cycles.
+ // The caller already excluded unissued base cycles from R13.
  emit_mem(0x8b,0,R11,R12,-1,0,offsetof(struct r4300_core,cp0.count_phase));
  emit_reg_op(0x01,R13,R11,1);
- if(unissued)emit_addimm64(R11,-int(unissued),R11);
  emit_shift_reg(R11,5,1,1);
  emit_mem(0x8b,1,RCX,R12,-1,0,offsetof(struct r4300_core,cp0.count_clock));
  emit_reg_op(0x01,RCX,R11,1);
  emit_reg_op(0x39,R11,R10,1);auto *idle=emit_jump(14);emit_movimm(R4300_ICACHE_FILL_BUSY_CYCLES,RDX);
  patch_jump(idle,out);patch_jump(no_dp,out);patch_jump(no_vi,out);
  emit_reg_op(0x01,RDX,dest,dest==RAX);
- JIT(pop(Xbyak::Reg64(R11)));JIT(pop(Xbyak::Reg64(R10)));JIT(pop(Xbyak::Reg64(RDX)));JIT(pop(Xbyak::Reg64(RCX)));
+ JIT(pop(Xbyak::Reg64(R11)));JIT(pop(Xbyak::Reg64(R10)));
 }
-static void emit_icache_prefetch_native(const struct n64emujit_config* config,unsigned unissued,unsigned index)
+static void emit_icache_prefetch_native()
 {
-    JIT(push(Xbyak::Reg64(RAX)));JIT(push(Xbyak::Reg64(RDX)));JIT(push(Xbyak::Reg64(RCX)));
+    // RCX is the actual line for both fixed and dynamic branch targets.
+    emit_addimm(RCX,1,RCX);
+    emit_mem(0x89,0,RCX,R12,-1,0,offsetof(struct r4300_core,icache_fill_index));
     emit_mem(0x8b,1,RAX,R12,-1,0,offsetof(struct r4300_core,cp0.count_clock));
     emit_shift_reg(RAX,4,1,1);
     emit_mem(0x8b,0,RDX,R12,-1,0,offsetof(struct r4300_core,cp0.count_phase));
     emit_reg_op(0x01,RDX,RAX,1);emit_reg_op(0x01,R13,RAX,1);
-    if(unissued)emit_addimm64(RAX,-int(unissued),RAX);
     emit_mem(0x8b,0,RCX,R12,-1,0,offsetof(struct r4300_core,write_buffer_count));
     emit_reg_op(0x85,RCX,RCX,0);auto *empty=emit_jump(4);
     emit_addimm(RCX,-1,RCX);
     emit_mem(0x8b,1,RDX,R12,RCX,3,offsetof(struct r4300_core,write_buffer_end));
     emit_reg_op(0x39,RDX,RAX,1);auto *later=emit_jump(3);
     emit_mov64(RDX,RAX);patch_jump(later,out);patch_jump(empty,out);
-    emit_icache_fill_cycles(RAX,unissued);emit_mem(0x89,1,RAX,R12,-1,0,offsetof(struct r4300_core,icache_fill_end));
-    if(index==UINT32_MAX){
-        emit_mov(R14,RDX);emit_shift_reg(RDX,5,5,0);emit_imm_op(4,RDX,511,0);emit_addimm(RDX,1,RDX);
-        emit_mem(0x89,0,RDX,R12,-1,0,offsetof(struct r4300_core,icache_fill_index));
-    }else emit_state_imm(offsetof(struct r4300_core,icache_fill_index),index+1,0);
-    JIT(pop(Xbyak::Reg64(RCX)));JIT(pop(Xbyak::Reg64(RDX)));JIT(pop(Xbyak::Reg64(RAX)));
+    emit_icache_fill_cycles(RAX);
+    emit_mem(0x89,1,RAX,R12,-1,0,offsetof(struct r4300_core,icache_fill_end));
 }
 /* Native regions can batch resident instruction translations. A refill can
  * overlap an older cache/bus transfer; let precise fetch establish its actual
@@ -167,6 +161,77 @@ static void emit_itlb_native(uint32_t pc)
     emit_addimm(R13, 3, R13);
     patch_jump(hits[0], out); patch_jump(hits[1], out);
 }
+// Keep the resident path contiguous. These branches run after instruction
+// guards and resume at the exact point of the original timing operation.
+static void defer_fetch(fetch_path::kind kind,unsigned char* branch,unsigned unissued,
+                        unsigned line=0,unsigned penalty=0)
+{
+    assembler->fetch_paths.push_back({kind,branch,out,unissued,line,penalty});
+}
+
+// The line index arrives in RCX. Invalidate the old code generation before
+// publishing the tag, even when this is a speculative branch prefetch.
+static void emit_icache_line(const n64emujit_config *config,bool prefetch)
+{
+    JIT(push(Xbyak::Reg64(RAX)));JIT(push(Xbyak::Reg64(RDX)));
+    const size_t shadow=offsetof(struct r4300_core,icache_shadow_tags);
+    emit_mem(0x8b,0,RAX,R12,RCX,2,shadow);
+    emit_reg_op(0x85,RAX,RAX,0);auto *plain=emit_jump(4);
+    emit_mem(0x8b,1,RDX,R12,-1,0,offsetof(struct r4300_core,code_page_generation));
+    emit_reg_op(0x85,RDX,RDX,1);auto *no_generation=emit_jump(4);
+    emit_imm_op(4,RAX,0x1ffff000,0);emit_shift_reg(RAX,5,12,0);
+    emit_mem_imm(0x81,0,0,RDX,RAX,2,0,1);
+    patch_jump(no_generation,out);
+    emit_mem_imm(0xc7,0,0,R12,RCX,2,shadow,0);
+    patch_jump(plain,out);
+    emit_mem_imm(0xc7,0,0,R12,RCX,2,offsetof(struct r4300_core,icache_tags),
+                 (config->physical_page<<12)|1);
+    if(prefetch)emit_icache_prefetch_native();
+    else emit_icache_fill_cycles(R13);
+    JIT(pop(Xbyak::Reg64(RDX)));JIT(pop(Xbyak::Reg64(RAX)));
+    JIT(ret());
+}
+
+// Share the cold routines within a block. No caller stack slots are accessed,
+// even during FP sequences and RAM probes. Only the clock R13 is updated.
+static void emit_fetch_paths(const n64emujit_config *config)
+{
+    const auto &paths=assembler->fetch_paths;
+    auto drains=[](const fetch_path &path) {
+        return path.operation==fetch_path::pending || path.operation==fetch_path::miss ||
+               (path.operation==fetch_path::uncached && path.penalty);
+    };
+    bool need_wait=false,need_drain=false,need_miss=false,need_prefetch=false;
+    for(const auto &path:paths) {
+        need_wait |= path.operation!=fetch_path::pending;
+        need_drain |= drains(path);
+        need_miss |= path.operation==fetch_path::miss;
+        need_prefetch |= path.operation==fetch_path::prefetch;
+    }
+    unsigned char *wait=nullptr,*drain=nullptr,*miss=nullptr,*prefetch=nullptr;
+    if(!config->compat_issue_clock) {
+        if(need_wait){wait=out;emit_icache_fill_wait_native();JIT(ret());}
+        if(need_drain){drain=out;emit_write_buffer_drain_native(config);JIT(ret());}
+    }
+    if(need_miss){miss=out;emit_icache_line(config,false);}
+    if(need_prefetch){prefetch=out;emit_icache_line(config,true);}
+    for(const auto &path:paths) {
+        patch_jump(path.branch,out);
+        // Temporarily remove unissued clocks so all callers share the same
+        // deadline and VI-busy calculations, including half-clock phases.
+        emit_addimm(R13,-int(path.unissued),R13);
+        if(wait && path.operation!=fetch_path::pending)JIT(call(wait));
+        if(drain && drains(path))JIT(call(drain));
+        if(path.operation==fetch_path::miss || path.operation==fetch_path::prefetch) {
+            JIT(push(Xbyak::Reg64(RCX)));
+            if(path.line==UINT32_MAX)emit_mov(R11,RCX);else emit_movimm(path.line,RCX);
+            JIT(call(path.operation==fetch_path::miss?miss:prefetch));
+            JIT(pop(Xbyak::Reg64(RCX)));
+        }
+        emit_addimm(R13,path.unissued+path.penalty,R13);
+        patch_jump(emit_b(),path.resume);
+    }
+}
 /* Resolve a same-page target's IF access before executing its delay slot.
  * R14 holds the selected successor for conditional and indirect branches. */
 static void emit_branch_prefetch(const struct n64emujit_config* config,unsigned char** cold_exit=nullptr,
@@ -198,29 +263,16 @@ static void emit_branch_prefetch(const struct n64emujit_config* config,unsigned 
     }
     uint32_t key=(config->physical_page<<12)|1;
     size_t tag=offsetof(struct r4300_core,icache_tags)+(fixed?((target>>5)&511)*4:0);
-    emit_mem_imm(0x81,0,7,R12,fixed?-1:R11,2,tag,key);auto *hit=emit_jump(4);
+    emit_mem_imm(0x81,0,7,R12,fixed?-1:R11,2,tag,key);
+    auto *miss=emit_jump(5);
     if(cold_exit) {
         // A rewind must leave the target fetch to the precise branch.
-        *cold_exit=emit_b();
-        patch_jump(hit,out);if(different_page)patch_jump(different_page,out);patch_jump(uncached,out);
-        return;
+        *cold_exit=miss;
+    } else {
+        defer_fetch(fetch_path::prefetch,miss,0,fixed?(target>>5)&511:UINT32_MAX);
     }
-    JIT(push(Xbyak::Reg64(RAX)));JIT(push(Xbyak::Reg64(RCX)));JIT(push(Xbyak::Reg64(RDX)));
-    if(fixed)emit_movimm((target>>5)&511,RCX);else emit_mov(R11,RCX);
-    emit_icache_fill_wait_native(config);
-    emit_mem(0x8b,0,RAX,R12,RCX,2,offsetof(struct r4300_core,icache_shadow_tags));
-    emit_reg_op(0x85,RAX,RAX,0);auto *plain=emit_jump(4);
-    emit_mem(0x8b,1,RDX,R12,-1,0,offsetof(struct r4300_core,code_page_generation));
-    emit_reg_op(0x85,RDX,RDX,1);auto *no_generation=emit_jump(4);
-    emit_imm_op(4,RAX,0x1ffff000,0);emit_shift_reg(RAX,5,12,0);
-    emit_mem_imm(0x81,0,0,RDX,RAX,2,0,1);
-    patch_jump(no_generation,out);
-    emit_mem_imm(0xc7,0,0,R12,RCX,2,offsetof(struct r4300_core,icache_shadow_tags),0);
-    patch_jump(plain,out);
-    emit_mem_imm(0xc7,0,0,R12,RCX,2,offsetof(struct r4300_core,icache_tags),key);
-    emit_icache_prefetch_native(config,0,fixed?(target>>5)&511:UINT32_MAX);
-    JIT(pop(Xbyak::Reg64(RDX)));JIT(pop(Xbyak::Reg64(RCX)));JIT(pop(Xbyak::Reg64(RAX)));
-    patch_jump(hit,out);if(different_page)patch_jump(different_page,out);patch_jump(uncached,out);
+    if(different_page)patch_jump(different_page,out);
+    patch_jump(uncached,out);
 }
 /* Fetch state changes happen only after the current instruction's guards.
  * A region stays on one code page, so its first fetch establishes the exact
@@ -234,48 +286,22 @@ static void emit_fetch_native(const struct n64emujit_config* config, unsigned in
     if ((pc & UINT32_C(0xc0000000)) != UINT32_C(0x80000000) && index == start) emit_itlb_native(pc);
     bool lookahead=!config->compat_issue_clock&&(pc&31)>=24&&(pc&0xfff)<0xff8;
     if(defer_base && !check_line&&!lookahead)return;
-    emit_mem_imm(0xf7, 0, 0, RSP, -1, 0, fetch_flag,2);
-    unsigned char* uncached = emit_jump(4);
+    emit_mem_imm(0xf7,0,0,RSP,-1,0,fetch_flag,2);
+    auto *uncached=emit_jump(4);
+    const unsigned unissued=defer_base?0:cycles;
     for(unsigned future=0;future<2;++future) {
         if(future?!lookahead:!check_line)continue;
-        uint32_t fetch_pc=pc+(future?8:0);
-        if(!future)emit_icache_fill_wait_native(config,defer_base?0:cycles,(fetch_pc>>5)&511);
-        size_t tag = offsetof(struct r4300_core, icache_tags) + ((fetch_pc >> 5) & 511) * 4;
-        uint32_t key = (config->physical_page << 12) | 1;
-        emit_mem_imm(0x81, 0, 7, R12, -1, 0, tag,key);
-        unsigned char* hit = emit_jump(4);
-        emit_icache_fill_wait_native(config,defer_base?0:cycles);
-        if(!future||config->compat_issue_clock)emit_write_buffer_drain_native(config,defer_base?0:cycles);
-        size_t shadow=offsetof(struct r4300_core,icache_shadow_tags)+((fetch_pc>>5)&511)*4;
-        emit_mem_imm(0x81,0,7,R12,-1,0,shadow,0);
-        unsigned char *plain=emit_jump(4);
-        JIT(push(Xbyak::Reg64(RAX)));JIT(push(Xbyak::Reg64(RDX)));
-        emit_mem(0x8b,1,RDX,R12,-1,0,offsetof(struct r4300_core,code_page_generation));
-        emit_reg_op(0x85,RDX,RDX,1);unsigned char *no_generation=emit_jump(4);
-        emit_mem(0x8b,0,RAX,R12,-1,0,shadow);
-        emit_imm_op(4,RAX,0x1ffff000,0);emit_shift_reg(RAX,5,12,0);
-        emit_mem(0x8d,1,RDX,RDX,RAX,2,0);
-        emit_mem(0x8b,0,RAX,RDX,-1,0,0);emit_addimm(RAX,1,RAX);
-        emit_mem(0x89,0,RAX,RDX,-1,0,0);
-        patch_jump(no_generation,out);emit_state_imm(shadow,0,0);
-        JIT(pop(Xbyak::Reg64(RDX)));JIT(pop(Xbyak::Reg64(RAX)));
-        patch_jump(plain,out);
-        emit_state_imm(tag, key, 0);
-        if(future&&!config->compat_issue_clock)emit_icache_prefetch_native(config,defer_base?0:cycles,(fetch_pc>>5)&511);
-        else emit_icache_fill_cycles(R13,defer_base?0:cycles);
-        patch_jump(hit, out);
+        const unsigned line=((pc+(future?8:0))>>5)&511;
+        if(!future && !config->compat_issue_clock) {
+            emit_mem_imm(0x81,0,7,R12,-1,0,offsetof(struct r4300_core,icache_fill_index),line+1);
+            defer_fetch(fetch_path::wait,emit_jump(4),unissued);
+        }
+        emit_mem_imm(0x81,0,7,R12,-1,0,offsetof(struct r4300_core,icache_tags)+line*4,
+                     (config->physical_page<<12)|1);
+        defer_fetch(future?fetch_path::prefetch:fetch_path::miss,emit_jump(5),unissued,line);
     }
-    if(defer_base){
-        if(config->compat_issue_clock)patch_jump(uncached,out);
-        else {auto *done=emit_b();patch_jump(uncached,out);emit_icache_fill_wait_native(config);patch_jump(done,out);}
-        return;
-    }
-    unsigned char* done = emit_b();
-    patch_jump(uncached, out);
-    emit_icache_fill_wait_native(config,cycles);
-    emit_write_buffer_drain_native(config,cycles);
-    emit_addimm(R13, R4300_UNCACHED_FETCH_CYCLES, R13);
-    patch_jump(done, out);
+    if(defer_base && config->compat_issue_clock)patch_jump(uncached,out);
+    else defer_fetch(fetch_path::uncached,uncached,unissued,0,defer_base?0:R4300_UNCACHED_FETCH_CYCLES);
 }
 static void emit_pipeline_clear(void)
 {
@@ -483,6 +509,8 @@ static void emit_data_cacheability(const n64emujit_config* config)
     for(unsigned n=sizeof(saved)/sizeof(saved[0]);n--;)JIT(pop(Xbyak::Reg64(saved[n])));
     patch_jump(done,out);
 }
+static int allocated_source(unsigned guest, int temporary);
+static int allocated_destination(unsigned guest);
 static void emit_memory_native(uint32_t instruction, unsigned index,
     const struct n64emujit_config* config, struct memory_exit* exit, int check_line,
     uint32_t previous, int known)
@@ -499,11 +527,7 @@ static void emit_memory_native(uint32_t instruction, unsigned index,
     const bool fixed_direct=constant_address && (address&UINT32_C(0xc0000000))==UINT32_C(0x80000000);
     const uint32_t physical=address&UINT32_C(0x1ffffffc);
     if(constant_address)emit_movimm(address,R11);
-    else {
-    emit_state_load(gpr_offset(rs), R11);
-    emit_addimm64(R11, (int16_t)instruction, RAX);
-    emit_addimm(R11, (int16_t)instruction, R11);
-    }
+    else emit_addimm64(allocated_source(rs,RAX), (int16_t)instruction, R11);
     exit->registers = regcache;
     // Preserve extended addresses and reject malformed compatibility pointers.
     if (constant_address) {
@@ -514,11 +538,13 @@ static void emit_memory_native(uint32_t instruction, unsigned index,
         }
     } else {
         JIT(movsxd(Xbyak::Reg64(RDX), Xbyak::Reg32(R11)));
-        emit_reg_op(0x39, RDX, RAX, 1);
+        // Keep the full sum through the compatibility check. All following
+        // address calculations consume its low word.
+        emit_reg_op(0x39, RDX, R11, 1);
         memory_guard(exit, 5);
     }
     if (size > 1 && (!constant_address || (address & (size-1)))) {
-        JIT(test(Xbyak::Reg32(R11),size-1)); memory_guard(exit, 5);
+        JIT(test(byte_reg(R11),size-1)); memory_guard(exit, 5);
     }
 #ifndef N64EMU_USF
     if (!config->cache_timing && write) {
@@ -539,8 +565,8 @@ static void emit_memory_native(uint32_t instruction, unsigned index,
         // mapped accesses retain the guarded memory path.
         unsigned char *misses[4]; unsigned misses_count = 0;
         if (!constant_address) {
-            emit_mov(R11,RAX);emit_imm_op(4,RAX,UINT32_C(0xe0000000),0);
-            emit_imm_op(7,RAX,UINT32_C(0x80000000),0);
+            emit_mov(R11,RAX);emit_shift_reg(RAX,5,29,0);
+            emit_imm_op(7,RAX,4,0);
             misses[misses_count++] = emit_jump(5);
         }
         if ((config->virtual_pc & UINT32_C(0xe0000000)) == UINT32_C(0x80000000))
@@ -550,20 +576,35 @@ static void emit_memory_native(uint32_t instruction, unsigned index,
             emit_imm_op(4,RAX,7,0);emit_imm_op(7,RAX,2,0);
         }
         misses[misses_count++] = emit_jump(4);
-        emit_mov(R11,RCX);emit_shift_reg(RCX,5,4,0);emit_imm_op(4,RCX,511,0);
-        emit_mem(0x8b,0,RAX,R12,RCX,2,offsetof(struct r4300_core,dcache_tags));
+        if (constant_address) {
+            emit_mem(0x8b,0,RAX,R12,-1,0,offsetof(struct r4300_core,dcache_tags)+((address>>4)&511)*4);
+        } else {
+            emit_mov(R11,RCX);emit_shift_reg(RCX,5,4,0);emit_imm_op(4,RCX,511,0);
+            emit_mem(0x8b,0,RAX,R12,RCX,2,offsetof(struct r4300_core,dcache_tags));
+        }
         emit_imm_op(4,RAX,~UINT32_C(2),0);
-        emit_mov(R11,RDX);emit_imm_op(4,RDX,UINT32_C(0x1ffff000),0);emit_imm_op(1,RDX,1,0);
-        emit_reg_op(0x39,RDX,RAX,0);misses[misses_count++] = emit_jump(5);
+        if (constant_address) emit_imm_op(7,RAX,(physical&UINT32_C(0x1ffff000))|1,0);
+        else {
+            emit_mov(R11,RDX);emit_imm_op(4,RDX,UINT32_C(0x1ffff000),0);emit_imm_op(1,RDX,1,0);
+            emit_reg_op(0x39,RDX,RAX,0);
+        }
+        misses[misses_count++] = emit_jump(5);
         if (write) {
-            emit_mov(R11,RDX);emit_imm_op(4,RDX,UINT32_C(0x1ffff000),0);emit_shift_reg(RDX,5,12,0);
+            if (constant_address) emit_movimm(physical>>12,RDX);
+            else emit_shift_reg(RDX,5,12,0);
             emit_mem(0x8b,1,RAX,R12,-1,0,offsetof(struct r4300_core,cached_code_pages));
             JIT(bt(host_mem(64,RAX,-1,0,0),Xbyak::Reg64(RDX)));
             misses[misses_count++] = emit_jump(2);
-            emit_mem_imm(0x81,0,1,R12,RCX,2,offsetof(struct r4300_core,dcache_tags),2);
+            if (constant_address)
+                emit_mem_imm(0x81,0,1,R12,-1,0,offsetof(struct r4300_core,dcache_tags)+((address>>4)&511)*4,2);
+            else emit_mem_imm(0x81,0,1,R12,RCX,2,offsetof(struct r4300_core,dcache_tags),2);
         }
-        emit_mov(R11,R14);emit_imm_op(4,R14,UINT32_C(0x1ffc),0);
-        emit_mem(0x8d,1,R14,R12,R14,0,offsetof(struct r4300_core,dcache_words));
+        if (constant_address) {
+            emit_mem(0x8d,1,R14,R12,-1,0,offsetof(struct r4300_core,dcache_words)+(address&0x1ffc));
+        } else {
+            emit_mov(R11,R14);emit_imm_op(4,R14,UINT32_C(0x1ffc),0);
+            emit_mem(0x8d,1,R14,R12,R14,0,offsetof(struct r4300_core,dcache_words));
+        }
         emit_movimm(1,RCX);emit_movimm(r4300_dcache_hit_cycles(config->compat_issue_clock),RDX);
         direct_cache_hit = emit_b();
         for (unsigned n=0;n<misses_count;++n)patch_jump(misses[n],out);
@@ -787,26 +828,29 @@ static void emit_memory_native(uint32_t instruction, unsigned index,
             emit_mem(0x8b,size == 8,RAX,RCX,-1,0,0);
         } else emit_state_load(gpr_offset(rt), RAX);
         if (size == 8) {
-            emit_mov64(RAX, RCX); emit_shift_reg(RCX, 5, 32, 1);
-            emit_mem(0x89, 0, RCX, R14, -1, 0, 0);
-            emit_mem(0x89, 0, RAX, R14, -1, 0, 4);
+            // RDRAM holds native-endian words in guest order.
+            JIT(rol(Xbyak::Reg64(RAX),32));
+            emit_mem(0x89, 1, RAX, R14, -1, 0, 0);
         } else {
             JIT(mov(host_mem(size*8,R14,size<4?RDX:-1,0,0),Xbyak::Reg(RAX,Xbyak::Operand::REG,size*8)));
         }
     } else {
+        // All precise exits precede the load. Only now may the allocation
+        // replace a dirty base or destination in the register cache.
+        const int target = !fp && rt ? allocated_destination(rt) : RAX;
         if (size < 4) {
             int sign = op == R4300_OP_LB || op == R4300_OP_LH;
-            if(sign) JIT(movsx(Xbyak::Reg64(RAX),host_mem(size*8,R14,RDX,0,0)));
-            else JIT(movzx(Xbyak::Reg32(RAX),host_mem(size*8,R14,RDX,0,0)));
-        } else if (size == 4) emit_mem(op == R4300_OP_LW ? 0x63 : 0x8b, op == R4300_OP_LW, RAX, R14, -1, 0, 0);
+            if(sign) JIT(movsx(Xbyak::Reg64(target),host_mem(size*8,R14,RDX,0,0)));
+            else JIT(movzx(Xbyak::Reg32(target),host_mem(size*8,R14,RDX,0,0)));
+        } else if (size == 4) emit_mem(op == R4300_OP_LW ? 0x63 : 0x8b, op == R4300_OP_LW, target, R14, -1, 0, 0);
         else {
-            emit_mem(0x8b, 0, RAX, R14, -1, 0, 0); emit_shift_reg(RAX, 4, 32, 1);
-            emit_mem(0x8b, 0, RCX, R14, -1, 0, 4); emit_reg_op(0x09, RCX, RAX, 1);
+            emit_mem(0x8b, 1, target, R14, -1, 0, 0);
+            JIT(rol(Xbyak::Reg64(target),32));
         }
         if (fp) {
             emit_state_load_raw((size == 8 ? offsetof(struct r4300_core,cp1.regs_double) : offsetof(struct r4300_core,cp1.regs_simple)) + rt * sizeof(void*),RCX);
             emit_mem(0x89,size == 8,RAX,RCX,-1,0,0);
-        } else if (rt) emit_state_store(gpr_offset(rt), RAX);
+        }
     }
 }
 

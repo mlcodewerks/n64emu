@@ -65,6 +65,37 @@ static void check_dither_reconstruction(void)
     }
 }
 
+static void check_linear_sampling(void)
+{
+    sr_rgba8 source[31], output[64];
+    uint16_t noise[64];
+    for (unsigned x = 0; x < 31; ++x)
+        source[x] = (sr_rgba8){x * 43, 255 - x * 7, x * 197, x * 11};
+    for (unsigned x = 0; x < 64; ++x) noise[x] = 0xfff8u | (x & 7);
+    for (unsigned step = 512; step <= 1024; step += 512)
+    for (unsigned phase = 0; phase < 1024; phase += 32)
+    for (unsigned begin = 0; begin < 8; ++begin)
+    for (unsigned dither = 0; dither < 2; ++dither) {
+        const vi_x_window window = {phase + 17, step, begin, 63, 0};
+        memset(output, 0xcd, sizeof(output));
+        unsigned end = vi_write_linear_row(&window, source, 31, begin, 63,
+                                             dither ? noise : NULL, output, true);
+        assert(end >= begin && end <= 63);
+        for (unsigned x = 0; x < 64; ++x) {
+            sr_rgba8 expected = {0xcd, 0xcd, 0xcd, 0xcd};
+            if (x >= begin && x < end) {
+                const unsigned coord = window.sample_x_start + step * x;
+                const unsigned at = coord >> 10;
+                assert(at < 31);
+                expected = lerp_color(source[at], source[at < 30 ? at + 1 : at],
+                                      (coord >> 5) & 31u);
+                if (dither) expected = vi_transform_dither(expected, noise[x]);
+            }
+            assert(!memcmp(&expected, &output[x], sizeof(expected)));
+        }
+    }
+}
+
 static uint32_t check_filtered_scanout(void)
 {
     enum { RAM_BYTES = 8192, WIDTH = 57 * SOFTRDP_SCALE, HEIGHT = 13 * SOFTRDP_SCALE };
@@ -152,6 +183,7 @@ int main(void)
 {
     check_noise_alignment();
     check_dither_reconstruction();
+    check_linear_sampling();
     static uint8_t ram[8 * 1024 * 1024];
     sr_memory memory = {0};
     memory.rdram = ram; memory.rdram_size = sizeof(ram);

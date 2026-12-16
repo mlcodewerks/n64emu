@@ -1970,15 +1970,21 @@ bool CPU::jit_vector_memory(Emitter *_jit,uint32_t instr,bool store)
     return false;
 #endif
     unsigned type=(instr>>11)&31,element=(instr>>7)&15;
-    bool packed=!store && (type==6 || type==7) && !element;
-    if(type>4 && !packed)return false;
-    unsigned size=packed?8:1u<<type;
-    bool quad_native=type==4 && Emitter::native_quad_partial();
-    if((size>1 && (element&1)) || element+size>16)return false;
+    const bool native_shuffle=Emitter::native_quad_partial();
+    const bool quad_native=(type==4 || type==5) && native_shuffle;
+    const bool packed=!store && (type==6 || type==7) && !element;
+#if !defined(N64EMU_RSP_JIT32) && !defined(__aarch64__) && !defined(_M_ARM64) && !defined(RSP_JIT_EMITTER_AARCH64)
+    const bool window=!store && type>=6 && type<=8 && native_shuffle;
+#else
+    const bool window=false;
+#endif
+    if(type>4 && !quad_native && !packed && !window)return false;
+    const unsigned size=type==6 || type==7?8:type>=4?16:1u<<type;
+    if(!quad_native && !window && ((size>1 && (element&1)) || element+size>16))return false;
     unsigned rs=(instr>>21)&31,vt=(instr>>16)&31;
     int offset=(int32_t(instr<<25)>>25)*int(size);
     uint32_t base=0;bool known=regs.constant_mips_register(rs,base);
-    if(known && ((base+offset)&(size-1)) && !quad_native)return false;
+    if(known && ((base+offset)&(size-1)) && !quad_native && !window)return false;
     unsigned address;
     if(known)address=regs.immediate_mips_register(_jit,RegisterCache::SCRATCH_REGISTER0,(base+offset)&4095);
     else {
@@ -1988,10 +1994,23 @@ bool CPU::jit_vector_memory(Emitter *_jit,uint32_t instr,bool store)
         regs.unlock_mips_register(rs);
     }
     regs.unlock_mips_register(RegisterCache::SCRATCH_REGISTER0);
+    const HostWord vector_base=offsetof(CPUState,cp2.regs)+vt*sizeof(state.cp2.regs[0]);
+#ifndef N64EMU_RSP_JIT32
+    if(quad_native && (type==5 || element)) {
+        _jit->vector_quad_partial(JIT_REGISTER_STATE,JIT_REGISTER_DMEM,address,vector_base,store,element,type==5);
+        return true;
+    }
+#if !defined(__aarch64__) && !defined(_M_ARM64) && !defined(RSP_JIT_EMITTER_AARCH64)
+    if(window && !(known && packed && !((base+offset)&7))) {
+        _jit->vector_packed_window(JIT_REGISTER_STATE,JIT_REGISTER_DMEM,address,vector_base,type,element);
+        return true;
+    }
+#endif
+#endif
     bool fallback=!known && size>1 && !quad_native;
     if(fallback){regs.flush_caller_save_registers(_jit);regs.flush_mips_register(_jit,rs);}
     auto *unaligned=fallback?_jit->bmsi(address,size-1):nullptr;
-    HostWord vector_offset=offsetof(CPUState,cp2.regs)+vt*sizeof(state.cp2.regs[0])+(size==1?MES(element):element);
+    HostWord vector_offset=vector_base+(size==1?MES(element):element);
     auto partial_quad=[&]() {
 #if defined(__aarch64__) || defined(_M_ARM64) || defined(RSP_JIT_EMITTER_AARCH64)
         _jit->vector_quad_partial(JIT_REGISTER_STATE,JIT_REGISTER_DMEM,address,vector_offset,store);

@@ -45,6 +45,24 @@ For just the new device/CPU checks:
 make -f tests/unit.mk check-new -j6
 ```
 
+Run the CPU and RSP JIT comparisons, RDP combiner checks, framebuffer tests
+and VI scanout checks together with this target.
+
+```sh
+make -f tests/unit.mk check-jit-renderer -j6
+```
+
+On x64 the RSP JIT selects the host SIMD level at runtime. Set
+`N64EMU_RSP_SIMD` to `sse2`, `ssse3`, `sse41` or `sse42` to exercise a lower
+level. To check the AVX2 VI paths on a supporting host, build in a separate
+output directory with `OUT=tests/.build/avx2 CFLAGS=-mavx2`.
+
+For a CPU memory benchmark, run the built `cpu-cache-checks` executable with
+`N64EMU_CPU_BENCH` set to `load`, `store`, `fastmem` or `fastmem-store`.
+Each run reports generated code size, elapsed time for 64 million memory
+accesses and the resulting CPU state. Leave this variable unset when running
+the differential tests.
+
 | Component | Checks included in `make test` |
 | --- | --- |
 | CPU integer operations | Independent result vectors in Accurate and Off; shifts, arithmetic, branches/annulled delay slots, links, multiply/divide, zero register, overflow, alignment and privilege exceptions |

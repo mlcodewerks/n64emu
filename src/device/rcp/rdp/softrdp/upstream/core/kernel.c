@@ -49,6 +49,7 @@ typedef struct kernel_span {
     int32_t dzdy;
     stage_combiner_regs regs;
     stage_combiner_ops ops[2];
+    enum stage_direct_kind direct;
     /* Rows read by the first evaluated cycle, by cycle 1 after the two-cycle
      * register shift, and by either. */
     uint32_t reads_first;
@@ -270,6 +271,18 @@ static sr_result fill_span(sr_memory *memory,
     memset(written, 0, sizeof(uint16_t) * (size_t)((total + 15) / 16));
 
     for (int index = 0; index < total; index++) {
+        const int x = work->x_begin + index;
+        if (x >= work->coverage.full_x0 && x <= work->coverage.full_x1) {
+            /* Fill whole mask words in the fully covered interior. */
+            const int end = work->coverage.full_x1 < work->x_end
+                ? work->coverage.full_x1 : work->x_end;
+            const int run = end - x + 1;
+            const int room = 16 - (index & 15);
+            const int n = run < room ? run : room;
+            written[index >> 4] |= (uint16_t)(((1u << n) - 1u) << (index & 15));
+            index += n - 1;
+            continue;
+        }
         const raster_coverage coverage =
             raster_coverage_evaluate(&work->coverage, work->x_begin + index);
         if (coverage.count == 0u ||
@@ -386,7 +399,6 @@ static void kernel_span_prepare(kernel_span *span,
         .k4 = (uint16_t)color->convert_k4,
         .k5 = (uint16_t)color->convert_k5
     };
-    stage_combiner_regs_prepare(&span->regs, &constants);
     /* Embed immutable descriptors beside the register file. An external
      * pointer could alias its per-pixel stores and inhibit load hoisting. */
     if(color->two_cycle)span->ops[0]=color->operands[0];
@@ -414,6 +426,11 @@ static void kernel_span_prepare(kernel_span *span,
         (primitive->fragment.alpha_dither & 3u) != 3u;
     span->finish = (uint8_t)finish_select(primitive, span->depth_late);
     span->key = color->key_enable;
+    if (!color->two_cycle && !span->key)
+        span->direct = stage_direct_select(&span->ops[1],
+            color->needs_texel0 && span->sampler != RDP_TEXTURE_UNIT_FULL);
+    if (span->direct == STAGE_DIRECT_NONE)
+        stage_combiner_regs_prepare(&span->regs, &constants);
 }
 
 /* One pixel back: the attributes of x - 1 from those of x. */
@@ -474,8 +491,7 @@ static __attribute__((noinline)) stage_combined ac2_neighbour_cycle0(
     const uint32_t reads_first = span->reads_first;
     if (span->reads_any & STAGE_COMBINER_PAIR(RDP_COMBINER_SHADE_RGB)) {
         const sr_rgba nshade = ncov.count == 8u
-            ? (sr_rgba){ stage_shade_u8(nattr.r), stage_shade_u8(nattr.g),
-                         stage_shade_u8(nattr.b), stage_shade_u8(nattr.a) }
+            ? stage_full_shade(&nattr)
             : (sr_rgba){
                 stage_shade_centroid_u8(nattr.r, span->step.r, span->shade_dy[0],
                                         ncov.first_x, ncov.first_y),
@@ -595,8 +611,7 @@ static SR_ALWAYS_INLINE sr_result render_segment_impl(sr_memory *memory,
          * coverage-centroid correction to shade and Z only. */
         sr_rgba shade;
         if (coverage.count == 8u) {
-            shade = (sr_rgba){ stage_shade_u8(attr.r), stage_shade_u8(attr.g),
-                               stage_shade_u8(attr.b), stage_shade_u8(attr.a) };
+            shade = stage_full_shade(&attr);
         } else {
             shade = (sr_rgba){
                 stage_shade_centroid_u8(attr.r, span->step.r, span->shade_dy[0],
@@ -684,48 +699,53 @@ static SR_ALWAYS_INLINE sr_result render_segment_impl(sr_memory *memory,
             }
         }
 
-        stage_combiner_regs *regs = &span->regs;
-        const uint32_t reads_first = span->reads_first;
-        const uint32_t reads_second = span->reads_second;
-        if (span->reads_any & STAGE_COMBINER_PAIR(RDP_COMBINER_SHADE_RGB))
-            stage_combiner_set_rgba(regs, RDP_COMBINER_SHADE_RGB, shade);
-        if (reads_first & STAGE_COMBINER_PAIR(RDP_COMBINER_TEXEL0_RGB))
-            stage_combiner_set_rgba(regs, RDP_COMBINER_TEXEL0_RGB, texture.texel0);
-        if (reads_first & STAGE_COMBINER_PAIR(RDP_COMBINER_TEXEL1_RGB))
-            stage_combiner_set_rgba(regs, RDP_COMBINER_TEXEL1_RGB,
-                                    next_texel && !color->two_cycle
-                                        ? next_texel0 : texture.texel1);
-        if (span->reads_any & (1u << RDP_COMBINER_LOD_FRACTION))
-            stage_combiner_set_scalar(regs, RDP_COMBINER_LOD_FRACTION, texture.lod_fraction);
-        if (span->reads_any & (1u << RDP_COMBINER_NOISE))
-            stage_combiner_set_scalar(regs, RDP_COMBINER_NOISE, stage_combiner_noise(noise));
-        stage_combined combined = { 0, 0, 0, 0 };
+        rdp_color pixel;
         uint16_t cycle0_alpha = 0u;
-        if (color->two_cycle) {
-            /* The combined rows stay zero in one-cycle mode, where nothing
-             * writes them; here they carry the previous pixel's result. */
-            if (reads_first & STAGE_COMBINER_PAIR(RDP_COMBINER_COMBINED_RGB))
-                stage_combiner_set_combined(regs, combined);
-            combined = stage_combine_cycle_regs(&span->ops[0], regs);
-            cycle0_alpha = stage_combiner_clamp9(combined.a);
-            /* The texel registers shift between the cycles: TEXEL0 takes this
-             * pixel's tile-1 sample and TEXEL1 the tile-0 sample, of the next
-             * pixel when the pipeline exposes it. */
-            if (reads_second & STAGE_COMBINER_PAIR(RDP_COMBINER_TEXEL0_RGB))
-                stage_combiner_set_rgba(regs, RDP_COMBINER_TEXEL0_RGB, texture.texel1);
-            if (reads_second & STAGE_COMBINER_PAIR(RDP_COMBINER_TEXEL1_RGB))
-                stage_combiner_set_rgba(regs, RDP_COMBINER_TEXEL1_RGB,
-                                        next_texel ? next_texel0 : texture.texel0);
-            if (reads_second & STAGE_COMBINER_PAIR(RDP_COMBINER_COMBINED_RGB))
-                stage_combiner_set_combined(regs, combined);
-        }
-        rdp_color pixel = stage_combiner_pack_color(
-            stage_combine_cycle_regs_v4(&span->ops[1], regs));
-        /* Chroma keying rewrites the colour and the alpha the alpha stage uses;
-         * only the full instances contain it (kernel_span.key). */
         int32_t key_alpha = -1;
-        if (full && span->key) {
-            key_alpha = stage_chroma_key(&span->ops[1], regs, color->key_width, &pixel);
+        if (span->direct != STAGE_DIRECT_NONE) {
+            pixel = stage_direct_color(span->direct, texture.texel0, shade);
+        } else {
+            stage_combiner_regs *regs = &span->regs;
+            const uint32_t reads_first = span->reads_first;
+            const uint32_t reads_second = span->reads_second;
+            if (span->reads_any & STAGE_COMBINER_PAIR(RDP_COMBINER_SHADE_RGB))
+                stage_combiner_set_rgba(regs, RDP_COMBINER_SHADE_RGB, shade);
+            if (reads_first & STAGE_COMBINER_PAIR(RDP_COMBINER_TEXEL0_RGB))
+                stage_combiner_set_rgba(regs, RDP_COMBINER_TEXEL0_RGB, texture.texel0);
+            if (reads_first & STAGE_COMBINER_PAIR(RDP_COMBINER_TEXEL1_RGB))
+                stage_combiner_set_rgba(regs, RDP_COMBINER_TEXEL1_RGB,
+                                        next_texel && !color->two_cycle
+                                            ? next_texel0 : texture.texel1);
+            if (span->reads_any & (1u << RDP_COMBINER_LOD_FRACTION))
+                stage_combiner_set_scalar(regs, RDP_COMBINER_LOD_FRACTION, texture.lod_fraction);
+            if (span->reads_any & (1u << RDP_COMBINER_NOISE))
+                stage_combiner_set_scalar(regs, RDP_COMBINER_NOISE, stage_combiner_noise(noise));
+            stage_combined combined = { 0, 0, 0, 0 };
+            if (color->two_cycle) {
+                /* The combined rows stay zero in one-cycle mode, where nothing
+                 * writes them; here they carry the previous pixel's result. */
+                if (reads_first & STAGE_COMBINER_PAIR(RDP_COMBINER_COMBINED_RGB))
+                    stage_combiner_set_combined(regs, combined);
+                combined = stage_combine_cycle_regs(&span->ops[0], regs);
+                cycle0_alpha = stage_combiner_clamp9(combined.a);
+                /* The texel registers shift between the cycles: TEXEL0 takes this
+                 * pixel's tile-1 sample and TEXEL1 the tile-0 sample, of the next
+                 * pixel when the pipeline exposes it. */
+                if (reads_second & STAGE_COMBINER_PAIR(RDP_COMBINER_TEXEL0_RGB))
+                    stage_combiner_set_rgba(regs, RDP_COMBINER_TEXEL0_RGB, texture.texel1);
+                if (reads_second & STAGE_COMBINER_PAIR(RDP_COMBINER_TEXEL1_RGB))
+                    stage_combiner_set_rgba(regs, RDP_COMBINER_TEXEL1_RGB,
+                                            next_texel ? next_texel0 : texture.texel0);
+                if (reads_second & STAGE_COMBINER_PAIR(RDP_COMBINER_COMBINED_RGB))
+                    stage_combiner_set_combined(regs, combined);
+            }
+            pixel = stage_combiner_pack_color(
+                stage_combine_cycle_regs_v4(&span->ops[1], regs));
+            /* Chroma keying rewrites the colour and the alpha the alpha stage uses;
+             * only the full instances contain it (kernel_span.key). */
+            if (full && span->key) {
+                key_alpha = stage_chroma_key(&span->ops[1], regs, color->key_width, &pixel);
+            }
         }
 
         const uint8_t blend_shade = span->blend_shade_dither

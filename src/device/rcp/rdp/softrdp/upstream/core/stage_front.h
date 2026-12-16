@@ -52,6 +52,26 @@ static SR_ALWAYS_INLINE uint8_t stage_shade_u8(int32_t interpolated)
     return stage_shade_clamp9(interpolated >> 16);
 }
 
+static SR_ALWAYS_INLINE sr_rgba stage_full_shade(const sr_attr *attr)
+{
+#ifdef SR_PACKED
+    /* Keep the nine significant bits before packing. Values 384..511
+     * represent negatives, while 256..383 saturate to white. */
+    __m128i value;
+    __builtin_memcpy(&value, attr, sizeof(value));
+    value = _mm_and_si128(_mm_srli_epi32(value, 16), _mm_set1_epi32(511));
+    value = _mm_packs_epi32(value, value);
+    value = _mm_andnot_si128(_mm_cmpgt_epi16(value, _mm_set1_epi16(383)), value);
+    value = _mm_min_epi16(value, _mm_set1_epi16(255));
+    sr_rgba shade;
+    __builtin_memcpy(&shade, &value, sizeof(shade));
+    return shade;
+#else
+    return (sr_rgba){stage_shade_u8(attr->r), stage_shade_u8(attr->g),
+                     stage_shade_u8(attr->b), stage_shade_u8(attr->a)};
+#endif
+}
+
 /*
  * Coverage-centroid adjustment for triangle attributes (shade, depth).
  *
@@ -525,6 +545,52 @@ static inline uint32_t stage_combiner_ops_reads(const stage_combiner_ops *ops)
     for (uint32_t i = 0; i < 4u; i++)
         reads |= (1u << ops->rgb[i]) | (1u << ops->alpha[i]);
     return reads;
+}
+
+/* One-cycle programs that consume only byte inputs can bypass both the
+ * combiner register file and the signed nine-bit operand conversions. */
+enum stage_direct_kind {
+    STAGE_DIRECT_NONE, STAGE_DIRECT_SHADE, STAGE_DIRECT_TEXEL,
+    STAGE_DIRECT_PRODUCT, STAGE_DIRECT_PRODUCT_TEX_ALPHA, STAGE_DIRECT_PRODUCT_SHADE_ALPHA
+};
+
+static inline enum stage_direct_kind stage_direct_select(const stage_combiner_ops *ops,
+                                                        bool byte_texel)
+{
+    if (ops->kind == STAGE_COMBINE_REPLACE && ops->packed[3]) {
+        if (ops->rgb[3] == RDP_COMBINER_SHADE_RGB) return STAGE_DIRECT_SHADE;
+        if (byte_texel && ops->rgb[3] == RDP_COMBINER_TEXEL0_RGB) return STAGE_DIRECT_TEXEL;
+    }
+    if (!byte_texel || ops->rgb[1] != RDP_COMBINER_ZERO ||
+        ops->rgb[3] != RDP_COMBINER_ZERO) return STAGE_DIRECT_NONE;
+    if (!((ops->rgb[0] == RDP_COMBINER_TEXEL0_RGB && ops->rgb[2] == RDP_COMBINER_SHADE_RGB) ||
+          (ops->rgb[2] == RDP_COMBINER_TEXEL0_RGB && ops->rgb[0] == RDP_COMBINER_SHADE_RGB)))
+        return STAGE_DIRECT_NONE;
+    if (ops->kind == STAGE_COMBINE_MODULATE && ops->packed[0] && ops->packed[2])
+        return STAGE_DIRECT_PRODUCT;
+    if (ops->alpha[0] == ops->alpha[1] || ops->alpha[2] == RDP_COMBINER_ZERO) {
+        if (ops->alpha[3] == RDP_COMBINER_TEXEL0_ALPHA) return STAGE_DIRECT_PRODUCT_TEX_ALPHA;
+        if (ops->alpha[3] == RDP_COMBINER_SHADE_ALPHA) return STAGE_DIRECT_PRODUCT_SHADE_ALPHA;
+    }
+    return STAGE_DIRECT_NONE;
+}
+
+static SR_ALWAYS_INLINE rdp_color stage_direct_color(enum stage_direct_kind kind,
+                                                    sr_rgba texel, sr_rgba shade)
+{
+    if (kind == STAGE_DIRECT_TEXEL)
+        return (rdp_color){texel.r, texel.g, texel.b, texel.a};
+    if (kind == STAGE_DIRECT_SHADE)
+        return (rdp_color){shade.r, shade.g, shade.b, shade.a};
+    /* 255 * 255 + 128 fits in an unsigned halfword. */
+    typedef uint16_t lanes4 __attribute__((vector_size(8)));
+    lanes4 a, b;
+    __builtin_memcpy(&a, &texel, sizeof(a));
+    __builtin_memcpy(&b, &shade, sizeof(b));
+    const lanes4 product = (a * b + 128u) >> 8;
+    const uint8_t alpha = kind == STAGE_DIRECT_PRODUCT_TEX_ALPHA ? texel.a
+                        : kind == STAGE_DIRECT_PRODUCT_SHADE_ALPHA ? shade.a : product[3];
+    return (rdp_color){product[0], product[1], product[2], alpha};
 }
 
 /* An RGB source and the ALPHA source that follows it. */

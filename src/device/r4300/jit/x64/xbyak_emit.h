@@ -1,6 +1,15 @@
 /* Xbyak encoding for the shared n64emuJIT frontend. GPL-2.0-or-later. */
+#include <vector>
+
+struct fetch_path {
+    enum kind { wait, miss, prefetch, uncached, pending } operation;
+    unsigned char *branch, *resume;
+    unsigned unissued, line, penalty;
+};
+
 static unsigned char* out;
 struct x64_emitter : Xbyak::CodeGenerator {
+    std::vector<fetch_path> fetch_paths;
     size_t pending_jumps = 0;
     size_t capacity;
     x64_emitter(size_t size, void* memory) : CodeGenerator(size, memory), capacity(size) {}

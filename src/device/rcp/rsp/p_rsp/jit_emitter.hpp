@@ -95,24 +95,33 @@ public:
         return rsp_simd_level() >= 3;
 #endif
     }
-    static const uint8_t* vector_quad_masks(bool store)
+    static const uint8_t* vector_quad_masks(bool store,unsigned element=0,bool reverse=false)
     {
-        // Each shuffle moves just the architectural suffix. Inactive bytes
-        // retain their old value, including bytes preceding an SQV address.
-        alignas(16) static const std::array<uint8_t,512> masks=[] {
-            std::array<uint8_t,512> result={};
-            for(unsigned save=0;save<2;save++)for(unsigned offset=0;offset<16;offset++)for(unsigned byte=0;byte<16;byte++) {
-                unsigned architectural=byte^(save?3:1);
-                bool active=save?architectural>=offset:architectural<16-offset;
-                result[save*256+offset*16+byte]=active?uint8_t(save?((architectural-offset)^1):((architectural+offset)^3)):0x80;
-            }
+        // Map each architectural byte of the aligned DMEM window to a
+        // vector byte. Loads truncate at 16, stores wrap their source.
+        // Inactive lanes (0x80) retain the previous destination byte.
+        alignas(16) static const auto masks=[] {
+            std::array<uint8_t,4*16*16*16> result{};
+            result.fill(0x80);
+            for(unsigned mode=0;mode<4;++mode)for(unsigned e=0;e<16;++e)
+                for(unsigned offset=0;offset<16;++offset) {
+                    auto *mask=result.data()+((mode*16+e)*16+offset)*16;
+                    const unsigned start=(mode&2)?0:offset;
+                    const unsigned end=(mode&2)?offset:16;
+                    for(unsigned byte=start;byte<end;++byte) {
+                        const unsigned lane=e+byte+((mode&2)?16:0)-offset;
+                        if(mode&1)mask[byte^3]=(lane&15)^1;
+                        else if(lane<16)mask[lane^1]=byte^3;
+                    }
+                }
             return result;
         }();
-        return masks.data()+unsigned(store)*256;
+        return masks.data()+((unsigned(reverse)*2+unsigned(store))*16+element)*256;
     }
-    void vector_quad_partial(unsigned state,unsigned dmem,unsigned address,HostWord vector_offset,bool store)
+    void vector_quad_partial(unsigned state,unsigned dmem,unsigned address,HostWord vector_offset,
+                             bool store,unsigned element=0,bool reverse=false)
     {
-        const auto* masks=vector_quad_masks(store);
+        const auto* masks=vector_quad_masks(store,element,reverse);
 #if defined(__aarch64__) || defined(_M_ARM64) || defined(RSP_JIT_EMITTER_AARCH64)
         using namespace Xbyak_aarch64;
         code.and_(XReg(17),r(address),0xff0);code.add(XReg(17),r(dmem),XReg(17));
@@ -138,6 +147,32 @@ public:
 #endif
     }
 #if !defined(__aarch64__) && !defined(_M_ARM64) && !defined(RSP_JIT_EMITTER_AARCH64)
+    void vector_packed_window(unsigned state,unsigned dmem,unsigned address,HostWord vector_offset,
+                              unsigned type,unsigned element)
+    {
+        // LPV/LUV/LHV rotate within a 16-byte window starting on an
+        // eight-byte boundary. Load each half separately so 0xff8 wraps
+        // to 0x000 without a host overread. Shuffle directly into high bytes.
+        alignas(16) static const auto masks=[] {
+            std::array<uint8_t,2*16*16> result{};
+            result.fill(0x80);
+            for(unsigned stride=1;stride<=2;++stride)for(unsigned start=0;start<16;++start)
+                for(unsigned i=0;i<8;++i)
+                    result[(stride-1)*256+start*16+i*2+1]=((start+i*stride)&15)^3;
+            return result;
+        }();
+        code.mov(code.ecx,r(address).cvt32());code.and_(code.ecx,0xff8);
+        code.movq(code.xmm0,code.qword[r(dmem)+code.rcx]);
+        code.add(code.ecx,8);code.and_(code.ecx,0xfff);
+        code.movhps(code.xmm0,code.qword[r(dmem)+code.rcx]);
+        code.mov(code.ecx,r(address).cvt32());code.and_(code.ecx,7);
+        if(element){code.sub(code.ecx,element);code.and_(code.ecx,15);}
+        code.shl(code.ecx,4);
+        code.mov(code.r11,uintptr_t(masks.data()+(type==8?256:0)));
+        code.pshufb(code.xmm0,code.ptr[code.r11+code.rcx]);
+        if(type!=6)code.psrlw(code.xmm0,1);
+        code.movdqu(code.ptr[r(state)+vector_offset],code.xmm0);
+    }
     void vector_quad_arguments(unsigned state,unsigned address,HostWord vector_offset)
     {
         code.mov(code.rcx,r(address));code.lea(code.r11,code.ptr[r(state)+vector_offset]);
@@ -251,7 +286,7 @@ public:
     }
 #endif
 private:
-    void emit_vector_program(const VectorProgram &program);
+    void emit_vector_program(VectorProgram &program);
     void vector_scalar(unsigned op, unsigned vd, unsigned vs, unsigned vt, unsigned e);
 #if !defined(__aarch64__) && !defined(_M_ARM64) && !defined(RSP_JIT_EMITTER_AARCH64)
     void vector_shuffle(Xbyak::Xmm dest, Xbyak::Xmm source, unsigned element)

@@ -55,6 +55,44 @@ static inline __m128i sr_vi_decode32(__m128i pixels, bool coverage)
 }
 
 #ifdef SR_AVX2
+static inline __m256i sr_vi_load8(const void *pixels)
+{
+    return _mm256_loadu_si256((const __m256i *)pixels);
+}
+
+static inline void sr_vi_store8(void *pixels, __m256i value)
+{
+    _mm256_storeu_si256((__m256i *)pixels, value);
+}
+
+static inline __m256i sr_vi_dither8(__m256i rgba, const uint16_t *noise)
+{
+    /* Replicate the three random bits at offsets 0, 7 and 14. Only
+     * bits 0, 8 and 16 survive, one increment per RGB component. */
+    const __m256i bits = _mm256_and_si256(_mm256_cvtepu16_epi32(sr_vi_load4(noise)),
+                                          _mm256_set1_epi32(7));
+    const __m256i rgb = _mm256_mullo_epi32(bits, _mm256_set1_epi32(0x4081));
+    return _mm256_adds_epu8(rgba, _mm256_and_si256(rgb, _mm256_set1_epi32(0x010101)));
+}
+
+static inline __m256i sr_vi_reconstruct8(__m256i center, const uint8_t *above,
+                                         const uint8_t *mid, const uint8_t *below)
+{
+    const __m256i sign = _mm256_set1_epi8((char)0x80);
+    const __m256i low = _mm256_xor_si256(sign,
+        _mm256_and_si256(center, _mm256_set1_epi8((char)0xf8)));
+    const __m256i high = _mm256_or_si256(low, _mm256_set1_epi8(7));
+    const uint8_t *const taps[] = {above-4, above, above+4, mid-4, mid+4,
+                                   below-4, below, below+4};
+    __m256i less = _mm256_setzero_si256(), more = _mm256_setzero_si256();
+    for (unsigned i = 0; i < 8; ++i) {
+        const __m256i tap = _mm256_xor_si256(sign, sr_vi_load8(taps[i]));
+        less = _mm256_add_epi8(less, _mm256_cmpgt_epi8(low, tap));
+        more = _mm256_add_epi8(more, _mm256_cmpgt_epi8(tap, high));
+    }
+    return _mm256_add_epi8(center, _mm256_sub_epi8(less, more));
+}
+
 static inline __m256i sr_vi_decode32x8(const uint8_t *input, bool coverage)
 {
     const __m128i reverse = _mm_setr_epi8(3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12);

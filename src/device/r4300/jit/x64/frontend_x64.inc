@@ -965,6 +965,7 @@ static n64emujit_entry compile_block(struct n64emujit* s, void* block,
     for (unsigned i = 0; i < exit_count; ++i) {
         patch_jump(exits[i], epilogue);
     }
+    if (!code.fetch_paths.empty()) emit_fetch_paths(config);
     if (resume_data_count) {
         while ((uintptr_t)out & 7) JIT(db(0));
         for (unsigned i = 0; i < resume_data_count; ++i) {
