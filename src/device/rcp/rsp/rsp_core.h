@@ -89,6 +89,7 @@ struct rsp_core
     uint32_t dma_mem_addr, dma_dram_addr;
     uint32_t dma_cycles, dma_bytes_done;
     int64_t dma_start_quarters, dma_next_quarters;
+    int64_t imem_write_end;
     /* Timed RSP continuations advance from scheduled boundaries, even if the
      * CPU services SP_INT late. Overhang is excess quarter COUNT ticks at the
      * start/end of a slice; only the end phase must be saved. */

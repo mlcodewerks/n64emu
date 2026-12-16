@@ -4,7 +4,6 @@
 #include "core_options_window.h"
 #include "dsp_chain_window.h"
 #include "frame_pacing.h"
-#include "git_commit.h"
 #include "imgui.h"
 #include "imgui_impl_win32.h"
 #include "input_window.h"
@@ -51,10 +50,6 @@ void draw_about_dialog(bool open) {
     ImGui::SetNextWindowSizeConstraints(ImVec2(width, 0), ImVec2(width, area.GetHeight()));
     if (ImGui::BeginPopupModal(about_title, nullptr,
                                ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoSavedSettings)) {
-        ImGui::TextUnformatted("Version " N64EMU_VERSION);
-        ImGui::TextUnformatted("Git commit");
-        ImGui::TextWrapped("%s", N64EMU_GIT_COMMIT);
-        ImGui::Spacing();
         ImGui::TextWrapped("Copyright (c) 2026, mudlord");
         ImGui::TextUnformatted("BSD 3-Clause License");
         ImGui::Spacing();
@@ -258,7 +253,8 @@ int main() {
         argv = nullptr;
         check(CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED), "Initialize UI COM");
         ImGui_ImplWin32_EnableDpiAwareness();
-        WNDCLASSEXW wc{sizeof(wc)};
+        WNDCLASSEXW wc{};
+        wc.cbSize = sizeof(wc);
         wc.style = CS_OWNDC;
         wc.lpfnWndProc = window_proc;
         wc.hInstance = GetModuleHandleW(nullptr);

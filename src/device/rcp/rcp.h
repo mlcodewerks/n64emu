@@ -3,6 +3,7 @@
 
 
 #include <stddef.h>
+#include <stdbool.h>
 #include <stdint.h>
 #include "core/types.h"
 #include "osal/preproc.h"
@@ -23,6 +24,17 @@ enum ai_registers
     AI_BITRATE_REG,
     AI_REGS_COUNT
 };
+
+/* The DAC clocks the two stereo halves symmetrically. The low bit
+ * reads back as written but adjacent even/odd rates share a period. */
+static inline unsigned ai_dac_period(uint32_t rate)
+{
+#ifdef N64EMU_USF
+    return rate + 1u;
+#else
+    return (rate | 1u) + 1u;
+#endif
+}
 
 struct ai_dma
 {
@@ -298,6 +310,9 @@ struct si_controller
 {
     uint32_t regs[SI_REGS_COUNT];
     unsigned char dma_dir;
+    unsigned char read_beat; /* 1..8 transfer data, 9 signals completion */
+    uint64_t read_end_clock;
+    bool cic_challenge;
     uint32_t dma_dram_addr;
 
     unsigned int dma_duration;

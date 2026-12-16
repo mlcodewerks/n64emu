@@ -51,7 +51,7 @@ static void ai_set_format(struct ai_controller* ai)
 {
     if (ai->samples_format_changed) {
         unsigned frequency = ai->regs[AI_DACRATE_REG]
-            ? ai->vi->clock / (1u + ai->regs[AI_DACRATE_REG]) : 44100;
+            ? ai->vi->clock / ai_dac_period(ai->regs[AI_DACRATE_REG]) : 44100;
         ai->iaout->set_frequency(ai->aout, frequency);
         ai->samples_format_changed = 0;
     }
@@ -81,7 +81,7 @@ static void ai_emit_idle(struct ai_controller* ai, int64_t now)
     ai->idle_phase = 0;
 #else
     int64_t elapsed = now - ai->idle_clock;
-    unsigned divider = ai->regs[AI_DACRATE_REG] + 1u;
+    unsigned divider = ai_dac_period(ai->regs[AI_DACRATE_REG]);
     if (elapsed <= 0) return;
     ai_set_format(ai);
     uint64_t ticks = (uint64_t)elapsed;
@@ -118,7 +118,7 @@ static uint32_t get_remaining_dma_length(struct ai_controller* ai)
 static unsigned int get_dma_duration(const struct ai_controller* ai, unsigned int length)
 {
     unsigned int bytes_per_sample = 4; /* 16-bit stereo */
-    unsigned int divider = 1 + ai->regs[AI_DACRATE_REG];
+    unsigned int divider = ai_dac_period(ai->regs[AI_DACRATE_REG]);
 
     if (!ai->regs[AI_DACRATE_REG])
         return (unsigned int)((uint64_t)(length / bytes_per_sample)
@@ -448,7 +448,7 @@ static void ai_write_control(struct ai_controller* ai, uint32_t value)
         int64_t partial = now - ai->dma_start_clock - get_dma_duration(ai, played);
         ai->idle_clock = now;
         ai->idle_phase = partial > 0 && ai->regs[AI_DACRATE_REG] ?
-            (uint64_t)partial % (ai->regs[AI_DACRATE_REG] + 1u) : 0;
+            (uint64_t)partial % ai_dac_period(ai->regs[AI_DACRATE_REG]) : 0;
         remove_event(&ai->mi->r4300->cp0.q, AI_INT);
         remove_event(&ai->mi->r4300->cp0.q, AI_FETCH_EVT);
     } else {
@@ -482,7 +482,10 @@ void read_ai_regs(void* opaque, uint32_t address, uint32_t* value)
                 if (ai->fetched - (played & ~7u) > 8) *value |= 1u << 23;
             }
         }
-        if (ai->fetched == ai->fifo[0].length)
+        /* The last prefetch can leave two beats in the sample FIFO. Keep
+         * BUSY asserted until the last length beat retires. Otherwise a
+         * polling driver can stop the clock with another buffer queued. */
+        if (ai->last_read < 8 && !(ai->regs[reg] & AI_STATUS_FULL))
             *value &= ~AI_STATUS_BUSY;
 #endif
     }
@@ -495,6 +498,8 @@ void read_ai_regs(void* opaque, uint32_t address, uint32_t* value)
         ai_drain_samples(ai);
 #ifndef N64EMU_USF
         *value &= AI_LENGTH_MASK;
+        if (!*value && (ai->regs[AI_STATUS_REG] & AI_STATUS_FULL))
+            *value = 8;
 #endif
     }
 }
@@ -553,7 +558,8 @@ void write_ai_regs(void* opaque, uint32_t address, uint32_t value, uint32_t mask
         const uint32_t old_rate = ai->regs[reg];
         ai_flush_samples(ai);
         masked_write(&ai->regs[reg], value, mask & AI_DACRATE_MASK);
-        if (ai->regs[reg] != old_rate) {
+        if ((old_rate == 0) != (ai->regs[reg] == 0) ||
+            ai_dac_period(ai->regs[reg]) != ai_dac_period(old_rate)) {
             ai->samples_format_changed = 1;
             ai->idle_phase = 0;
 #ifndef N64EMU_USF
@@ -765,6 +771,21 @@ static unsigned int pi_dma_duration(const struct pi_controller* pi, uint32_t add
         ((pi->regs[base+1] & 255) + (pi->regs[base+3] & 3) + 2)*bytes/2;
 
     clocks += pi_dma_dram_clocks(dram_addr, bytes);
+    /* VI fetches compete with the PI when a full 128-byte buffer is
+     * handed to RDRAM. Estimate the wait using the active line's data
+     * width. At 320x16 the measured penalty is about seven RCP clocks
+     * per handoff, with no scanout cost while H_START is blanked. */
+    const struct vi_controller* vi = pi->mi->r4300->vi;
+    if (cart_to_dram && bytes > 128 && pi->mi->r4300->cache_timing && vi) {
+        unsigned status = vi->regs[VI_STATUS_REG] & 3;
+        unsigned h = vi->regs[VI_H_START_REG], v = vi->regs[VI_V_START_REG];
+        unsigned left = h >> 16 & 1023, right = h & 1023;
+        if (status >= 2 && right > left && (v & 1023) > (v >> 16 & 1023)) {
+            unsigned pixels = (right - left) * (vi->regs[VI_X_SCALE_REG] & 4095) / 1024;
+            unsigned line_bytes = pixels * (status == 3 ? 4 : 2);
+            clocks += ((bytes - 1) / 128) * line_bytes * 7 / 640;
+        }
+    }
     return (unsigned int)((clocks*3 + 3)/4);
 #endif
 }
@@ -1086,12 +1107,30 @@ void poweron_ri(struct ri_controller* ri)
 }
 
 
+/* RI alternates banks on horizontal sync even while video output is blank.
+ * Store the bank relative to the free-running line clock while enabled.
+ * Count writes must not move the refresh clock. */
+static uint32_t ri_bank_phase(const struct ri_controller *ri)
+{
+    struct r4300_core *cpu = ri->rdram ? ri->rdram->r4300 : NULL;
+    const struct vi_controller *vi = cpu ? cpu->vi : NULL;
+    if (!vi || !vi->clock) return 0;
+    cp0_update_count(cpu);
+    const uint64_t ticks = cpu->cp0.count_clock;
+    const uint64_t video = ticks / 46875000 * vi->clock +
+        ticks % 46875000 * vi->clock / 46875000;
+    const unsigned period = (vi->regs[VI_H_SYNC_REG] & 0xfff) + 1;
+    return ((video / period) & 1) << 16;
+}
+
 void read_ri_regs(void* opaque, uint32_t address, uint32_t* value)
 {
     struct ri_controller* ri = (struct ri_controller*)opaque;
     uint32_t reg = ri_reg(address);
 
     *value = ri->regs[reg] & ri_reg_mask[reg];
+    if (reg == RI_REFRESH_REG && (*value & 0x20000))
+        *value ^= ri_bank_phase(ri);
     if (reg == RI_CURRENT_LOAD_REG)
         *value = (ri->regs[RI_ERROR_REG] & 1) | 6 |
             (ri->regs[RI_MODE_REG] & 8) | (ri->regs[RI_SELECT_REG] & 16);
@@ -1102,7 +1141,13 @@ void write_ri_regs(void* opaque, uint32_t address, uint32_t value, uint32_t mask
     struct ri_controller* ri = (struct ri_controller*)opaque;
     uint32_t reg = ri_reg(address);
 
-    if (reg == RI_ERROR_REG)
+    if (reg == RI_REFRESH_REG) {
+        uint32_t phase = ri_bank_phase(ri);
+        if (ri->regs[reg] & 0x20000) ri->regs[reg] ^= phase;
+        masked_write(&ri->regs[reg], value, mask & ri_reg_mask[reg]);
+        if (ri->regs[reg] & 0x20000) ri->regs[reg] ^= phase;
+    }
+    else if (reg == RI_ERROR_REG)
         ri->regs[reg] = 0;
     else if (reg == RI_WERROR_REG)
         ri->regs[reg] = 0xff00;
@@ -1222,14 +1267,14 @@ void rcp_sample_rdram_bus(void *opaque, struct rdp_timing_bus *bus)
 
 enum { SI_PIF_ADDR_MASK = PIF_ROM_SIZE + PIF_RAM_SIZE - 4, SI_DRAM_ADDR_MASK = 0xfffffc };
 
-static void copy_pif_rdram(struct si_controller* si)
+static void copy_pif_rdram(struct si_controller* si, uint32_t first, uint32_t end)
 {
     struct rdram* ram = si->ri->rdram;
     const int to_rdram = si->dma_dir == SI_DMA_READ;
     const uint32_t pif_base = si->regs[to_rdram ? SI_PIF_ADDR_RD64B_REG : SI_PIF_ADDR_WR64B_REG] & SI_PIF_ADDR_MASK;
-    uint32_t address = si->dma_dram_addr;
-    for (uint32_t offset = 0; offset < PIF_RAM_SIZE; address = 0) {
-        uint32_t span = PIF_RAM_SIZE - offset;
+    uint32_t address = (si->dma_dram_addr + first) & 0xffffff;
+    for (uint32_t offset = first; offset < end; address = 0) {
+        uint32_t span = end - offset;
         if (span > 0x1000000 - address)
             span = 0x1000000 - address;
         uint32_t valid = address < ram->dram_size ? (uint32_t)ram->dram_size - address : 0;
@@ -1268,31 +1313,92 @@ static void copy_pif_rdram(struct si_controller* si)
     }
 }
 
+#ifndef N64EMU_USF
+/* PIF command-list decoding and the subsequent wire transfers are separate
+ * operations. Approximate RCP clocks from the Systembench Joybus sweeps.
+ * A channel skip advances the port, padding only advances the RAM cursor. */
+static unsigned si_packet_clocks(const uint8_t *packet, bool read)
+{
+    unsigned offset = 0, channel = 0;
+    /* Exclude the CPU's posted stores from the PIF setup estimate. */
+    unsigned clocks = read ? 15000 : 9020;
+    while (offset < PIF_RAM_SIZE - 1 && channel < PIF_CHANNELS_COUNT) {
+        unsigned command = packet[offset++];
+        if (command == 0xfe) break;
+        if (command == 0xff) {
+            clocks += read ? 768 : 960;
+            continue;
+        }
+        if (!command) {
+            clocks += 1408;
+            ++channel;
+            continue;
+        }
+        unsigned tx = 1, rx = 3;
+        if (command != 0xfd) {
+            if (offset >= PIF_RAM_SIZE - 1) break;
+            tx = command & 63;
+            rx = packet[offset++] & 63;
+            if (tx + rx > PIF_RAM_SIZE - offset) break;
+            offset += tx + rx;
+        }
+        if (!read) {
+            clocks += 5568;
+        } else if (channel == 4) {
+            clocks += 12960 + 2016 * (tx + rx);
+        } else {
+            /* A disconnected port waits for a response timeout. A connected
+             * port clocks the response data in addition to the request. */
+            clocks += tx * 2032;
+            if (Controls[channel].Present)
+                clocks += 12288 + rx * 1968;
+            else {
+                /* The timeout path also has to step past the partial
+                 * response word (notably three-byte status replies). */
+                clocks += 17152 + ((4 - rx) & 3) * 384;
+            }
+        }
+        ++channel;
+    }
+    /* Reaching the last channel avoids fetching the terminator. */
+    if (channel == PIF_CHANNELS_COUNT) clocks -= 896;
+    return clocks;
+}
+#endif
+
 static unsigned int si_duration(struct si_controller* si, int read)
 {
 #ifdef N64EMU_USF
     (void)si; (void)read;
     return n64emu_usf_compare_enabled() && n64emu_usf_fifo_enabled() ? 0x900 : 0;
 #else
-    if (si->dma_duration) return si->dma_duration; 
-    unsigned clocks = read ? 13600 : 4065;
+    if (si->dma_duration) return si->dma_duration;
+    unsigned clocks = 4065;
     if (read) {
-        unsigned offset = 0, channel = 0;
-        const uint8_t* ram = si->pif->ram;
-        while (offset < 64 && channel < 5) {
-            unsigned send = ram[offset++];
-            if (send == 0xfe) { clocks += 1420; break; }
-            if (send == 0xff) { clocks += 1420; continue; }
-            if (send == 0 || send == 0xfd) { clocks += 1420; ++channel; continue; }
-            if (offset >= 64) break;
-            unsigned receive = ram[offset++] & 63;
-            offset += (send & 63) + receive;
-            clocks += channel == 4 ? 20000 : si->pif->channels[channel].jbd ? 22000 : 18000;
-            ++channel;
+        clocks = si->cic_challenge ? 676750 : si_packet_clocks(si->pif->ram, true);
+    } else if (si->regs[SI_PIF_ADDR_WR64B_REG] < PIF_ROM_SIZE) {
+        clocks = 2130;
+    } else {
+        const struct rdram *ram = si->ri->rdram;
+        uint32_t addr = si->dma_dram_addr;
+        if (addr + PIF_RAM_SIZE <= ram->dram_size && (ram->dram[addr / 4 + 15] & 1)) {
+            uint8_t packet[PIF_RAM_SIZE];
+            for (unsigned i = 0; i < PIF_RAM_SIZE; i++)
+                packet[i] = ((const uint8_t *)ram->dram)[(addr + i) ^ S8];
+            clocks = si_packet_clocks(packet, false);
         }
     }
     return (clocks*3 + 3)/4;
 #endif
+}
+
+/* The 64-byte PIF reply arrives on the serial bus in eight bursts.
+ * Spread the data phase over the transfer time of an unprocessed packet.
+ * Keep the interrupt edge fixed even when the CPU services a beat late. */
+enum { SI_BEAT_TICKS = 375, SI_TAIL_TICKS = 48 };
+static unsigned si_read_remaining(unsigned beat)
+{
+    return beat <= 8 ? (8 - beat) * SI_BEAT_TICKS + SI_TAIL_TICKS : 0;
 }
 
 static void start_si_dma(struct si_controller* si, bool to_rdram)
@@ -1302,8 +1408,16 @@ static void start_si_dma(struct si_controller* si, bool to_rdram)
 
     cp0_update_count(si->mi->r4300);
     si->regs[SI_STATUS_REG] |= SI_STATUS_DMA_BUSY;
-    add_interrupt_event(&si->mi->r4300->cp0, SI_INT,
-        si_duration(si, to_rdram) + add_random_interrupt_time(si->mi->r4300));
+    struct cp0* cp0 = &si->mi->r4300->cp0;
+    unsigned duration = si_duration(si, to_rdram) + add_random_interrupt_time(si->mi->r4300);
+    si->read_beat = 0;
+    if (to_rdram && si->mi->r4300->cache_timing && !si->dma_duration &&
+        duration > si_read_remaining(1)) {
+        si->read_beat = 1;
+        si->read_end_clock = cp0->count_clock + duration;
+        duration -= si_read_remaining(1);
+    }
+    add_interrupt_event(cp0, SI_INT, duration);
 }
 
 void init_si(struct si_controller* si,
@@ -1324,7 +1438,10 @@ void poweron_si(struct si_controller* si)
 {
     memset(si->regs, 0, SI_REGS_COUNT*sizeof(uint32_t));
     si->dma_dir = SI_NO_DMA;
+    si->cic_challenge = false;
     si->dma_dram_addr = 0;
+    si->read_beat = 0;
+    si->read_end_clock = 0;
 }
 
 
@@ -1385,23 +1502,38 @@ void si_end_of_dma_event(void* opaque)
         if (si->regs[SI_STATUS_REG] & SI_STATUS_IO_BUSY) {
             process_pif_ram(si->pif);
         } else {
-            copy_pif_rdram(si);
+            copy_pif_rdram(si, 0, PIF_RAM_SIZE);
             if ((si->regs[SI_PIF_ADDR_WR64B_REG] & SI_PIF_ADDR_MASK) >= PIF_ROM_SIZE)
                 process_pif_ram(si->pif);
         }
     }
     /* PIF -> DRAM : copy to RDRAM */
     else if (si->dma_dir == SI_DMA_READ) {
-        if ((si->regs[SI_PIF_ADDR_RD64B_REG] & SI_PIF_ADDR_MASK) + PIF_RAM_SIZE > PIF_ROM_SIZE)
-            update_pif_ram(si->pif);
-        copy_pif_rdram(si);
+        if (si->read_beat <= 1) {
+            si->cic_challenge = false;
+            if ((si->regs[SI_PIF_ADDR_RD64B_REG] & SI_PIF_ADDR_MASK) + PIF_RAM_SIZE > PIF_ROM_SIZE)
+                update_pif_ram(si->pif);
+        }
+        if (!si->read_beat) copy_pif_rdram(si, 0, PIF_RAM_SIZE);
+        else if (si->read_beat <= 8) {
+            struct cp0* cp0 = &si->mi->r4300->cp0;
+            unsigned offset = 8 * (si->read_beat - 1);
+            copy_pif_rdram(si, offset, offset + 8);
+            if (si->read_beat < 8)
+                si->regs[SI_DRAM_ADDR_REG] = (si->regs[SI_DRAM_ADDR_REG] + 8) & SI_DRAM_ADDR_MASK;
+            unsigned remaining = si_read_remaining(++si->read_beat);
+            add_interrupt_event_count(cp0, SI_INT, cp0->regs[CP0_COUNT_REG] +
+                (uint32_t)(si->read_end_clock - cp0->count_clock - remaining));
+            return;
+        }
     }
 
     /* SI_CONTROL increments between beats, leaving the last beat's address. */
-    if (si->dma_dir != SI_NO_DMA && !(si->regs[SI_STATUS_REG] & SI_STATUS_IO_BUSY))
+    if (!si->read_beat && si->dma_dir != SI_NO_DMA && !(si->regs[SI_STATUS_REG] & SI_STATUS_IO_BUSY))
         si->regs[SI_DRAM_ADDR_REG] = (si->regs[SI_DRAM_ADDR_REG] + PIF_RAM_SIZE - 8) & SI_DRAM_ADDR_MASK;
 
     /* end DMA */
+    si->read_beat = 0;
     si->dma_dir = SI_NO_DMA;
     si->regs[SI_STATUS_REG] &= ~(SI_STATUS_DMA_BUSY | SI_STATUS_IO_BUSY);
 

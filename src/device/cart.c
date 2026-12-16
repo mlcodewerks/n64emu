@@ -12,6 +12,7 @@
 #include <time.h>
 #include "device/memory.h"
 #include "device/r4300/r4300_core.h"
+#include "device/r4300/timing.h"
 #include "device/rcp/rcp.h"
 #include <inttypes.h>
 #include "core/storage.h"
@@ -143,9 +144,45 @@ void poweron_cart(struct cart* cart)
     poweron_flashram(&cart->flashram);
 }
 
+/* A word access uses an address phase and two 16-bit bus strobes. The
+ * CPU already accounts for the uncached SysAD transaction. Reads wait
+ * for PI, whereas posted writes keep IO_BUSY set while the bus drains. */
+static unsigned pi_word_clocks(const struct pi_controller *pi, unsigned domain)
+{
+    return 8 + (pi->regs[domain] & 255) +
+        2 * ((pi->regs[domain + 1] & 255) + (pi->regs[domain + 3] & 3) + 2);
+}
+
+static void wait_cart_read(struct cart_rom *rom, unsigned domain)
+{
+#ifndef N64EMU_USF
+    struct r4300_core *cpu = rom->r4300;
+    if (cpu && cpu->cache_timing) {
+        unsigned clocks = pi_word_clocks(rom->pi, domain);
+        cp0_step_cycles(&cpu->cp0, r4300_bus_cycles(cpu, (clocks * 3 + 1) / 2));
+    }
+#else
+    (void)rom;
+    (void)domain;
+#endif
+}
+
+static void post_cart_write(struct cart_rom *rom, unsigned domain)
+{
+    unsigned ticks = 100;
+#ifndef N64EMU_USF
+    if (rom->r4300->cache_timing)
+        ticks = (pi_word_clocks(rom->pi, domain) * 3 + 3) / 4;
+#endif
+    rom->pi->regs[PI_STATUS_REG] |= PI_STATUS_IO_BUSY;
+    cp0_update_count(rom->r4300);
+    add_interrupt_event(&rom->r4300->cp0, PI_INT, ticks);
+}
+
 void read_cart_dom2(void* opaque, uint32_t address, uint32_t* value)
 {
     struct cart* cart = (struct cart*)opaque;
+    wait_cart_read(&cart->cart_rom, PI_BSD_DOM2_LAT_REG);
 
     if (cart->use_flashram == -1)
     {
@@ -167,6 +204,12 @@ void read_cart_dom2(void* opaque, uint32_t address, uint32_t* value)
 void write_cart_dom2(void* opaque, uint32_t address, uint32_t value, uint32_t mask)
 {
     struct cart* cart = (struct cart*)opaque;
+#ifndef N64EMU_USF
+    if (cart->cart_rom.r4300 && cart->cart_rom.r4300->cache_timing) {
+        if (!validate_pi_request(cart->cart_rom.pi)) return;
+        post_cart_write(&cart->cart_rom, PI_BSD_DOM2_LAT_REG);
+    }
+#endif
 
     if (cart->use_flashram == -1)
     {
@@ -381,12 +424,17 @@ void read_cart_rom(void* opaque, uint32_t address, uint32_t* value)
 
     if (cart_rom->pi->regs[PI_STATUS_REG] & PI_STATUS_IO_BUSY)
     {
+        /* A colliding read takes the outstanding word once, reports the
+         * bus conflict and stalls until the write has drained. */
         *value = cart_rom->last_write;
+        wait_cart_read(cart_rom, PI_BSD_DOM1_LAT_REG);
         cart_rom->pi->regs[PI_STATUS_REG] &= ~PI_STATUS_IO_BUSY;
+        cart_rom->pi->regs[PI_STATUS_REG] |= PI_STATUS_ERROR;
     }
     else
     {
 #ifndef N64EMU_USF
+        wait_cart_read(cart_rom, PI_BSD_DOM1_LAT_REG);
         /* USF snapshots can leave PI bus parameters unset. Preserve the
          * ripper's direct cartridge reads for those audio-only snapshots. */
         /* Conservative PI workaround: a ROM cannot drive a reliable read
@@ -418,10 +466,7 @@ void write_cart_rom(void* opaque, uint32_t address, uint32_t value, uint32_t mas
         return;
     cart_rom->last_write = value; /* PI ignores CPU byte enables. */
 
-    /* Mark IO as busy */
-    cart_rom->pi->regs[PI_STATUS_REG] |= PI_STATUS_IO_BUSY;
-    cp0_update_count(cart_rom->r4300);
-    add_interrupt_event(&cart_rom->r4300->cp0, PI_INT, 100);
+    post_cart_write(cart_rom, PI_BSD_DOM1_LAT_REG);
 }
 
 unsigned int cart_rom_dma_read(void* opaque, const uint8_t* dram, uint32_t dram_addr, uint32_t cart_addr, uint32_t length)

@@ -63,9 +63,11 @@ static void emit_icache_fill_wait_native()
     JIT(pop(Xbyak::Reg64(RDX)));JIT(pop(Xbyak::Reg64(RAX)));patch_jump(skip,out);
 }
 // Fill helpers may clobber RAX, RCX and RDX. All other live registers survive.
-static void emit_icache_fill_cycles(unsigned dest)
+#include "../icache_grant.inc"
+static void emit_icache_fill_cycles(const n64emujit_config *config, unsigned dest)
 {
  JIT(push(Xbyak::Reg64(R10)));JIT(push(Xbyak::Reg64(R11)));
+ if (dest != RAX) JIT(push(Xbyak::Reg64(RCX)));
  emit_movimm(R4300_ICACHE_FILL_IDLE_CYCLES,RDX);
  emit_mem(0x8b,1,RCX,R12,-1,0,offsetof(struct r4300_core,vi));
  emit_reg_op(0x85,RCX,RCX,1);auto *no_vi=emit_jump(4);
@@ -80,10 +82,17 @@ static void emit_icache_fill_cycles(unsigned dest)
  emit_reg_op(0x01,RCX,R11,1);
  emit_reg_op(0x39,R11,R10,1);auto *idle=emit_jump(14);emit_movimm(R4300_ICACHE_FILL_BUSY_CYCLES,RDX);
  patch_jump(idle,out);patch_jump(no_dp,out);patch_jump(no_vi,out);
+ if (dest != RAX) JIT(pop(Xbyak::Reg64(RCX)));
+ emit_icache_grant(config, RDX, R10, R11, R12, R13, 0, [dest](int line) {
+     if (dest == RAX) {
+         emit_mem(0x8b,0,line,R12,-1,0,offsetof(r4300_core,icache_fill_index));
+         emit_addimm(line,-1,line);
+     } else emit_mov(RCX,line);
+ });
  emit_reg_op(0x01,RDX,dest,dest==RAX);
  JIT(pop(Xbyak::Reg64(R11)));JIT(pop(Xbyak::Reg64(R10)));
 }
-static void emit_icache_prefetch_native()
+static void emit_icache_prefetch_native(const n64emujit_config *config)
 {
     // RCX is the actual line for both fixed and dynamic branch targets.
     emit_addimm(RCX,1,RCX);
@@ -98,7 +107,7 @@ static void emit_icache_prefetch_native()
     emit_mem(0x8b,1,RDX,R12,RCX,3,offsetof(struct r4300_core,write_buffer_end));
     emit_reg_op(0x39,RDX,RAX,1);auto *later=emit_jump(3);
     emit_mov64(RDX,RAX);patch_jump(later,out);patch_jump(empty,out);
-    emit_icache_fill_cycles(RAX);
+    emit_icache_fill_cycles(config, RAX);
     emit_mem(0x89,1,RAX,R12,-1,0,offsetof(struct r4300_core,icache_fill_end));
 }
 /* Native regions can batch resident instruction translations. A refill can
@@ -186,8 +195,8 @@ static void emit_icache_line(const n64emujit_config *config,bool prefetch)
     patch_jump(plain,out);
     emit_mem_imm(0xc7,0,0,R12,RCX,2,offsetof(struct r4300_core,icache_tags),
                  (config->physical_page<<12)|1);
-    if(prefetch)emit_icache_prefetch_native();
-    else emit_icache_fill_cycles(R13);
+    if(prefetch)emit_icache_prefetch_native(config);
+    else emit_icache_fill_cycles(config, R13);
     JIT(pop(Xbyak::Reg64(RDX)));JIT(pop(Xbyak::Reg64(RAX)));
     JIT(ret());
 }

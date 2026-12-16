@@ -6,6 +6,7 @@
 #include "shader_runtime.h"
 #include <d3d9.h>
 #include <cmath>
+#include <cstring>
 
 struct Video::Impl {
     HWND window = nullptr;
@@ -144,8 +145,10 @@ void Video::init(HWND window) {
     impl->window = window;
     impl->module = LoadLibraryExW(L"d3d9.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
     if (!impl->module) throw std::runtime_error("Direct3D 9 runtime is unavailable");
-    using Create = IDirect3D9 *(WINAPI *)(UINT);
-    auto create = reinterpret_cast<Create>(GetProcAddress(impl->module, "Direct3DCreate9"));
+    auto entry = GetProcAddress(impl->module, "Direct3DCreate9");
+    decltype(&Direct3DCreate9) create;
+    static_assert(sizeof(create) == sizeof(entry));
+    std::memcpy(&create, &entry, sizeof(create));
     if (!create) throw std::runtime_error("Direct3DCreate9 entry point is unavailable");
     impl->d3d.Attach(create(D3D_SDK_VERSION));
     if (!impl->d3d) throw std::runtime_error("Cannot initialize Direct3D 9");

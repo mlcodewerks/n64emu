@@ -15,7 +15,7 @@ struct dsp_parameter {
     dsp_parameter_kind kind;
     const char *initial;
     float minimum = 0, maximum = 1;
-    std::vector<const char *> choices;
+    std::vector<const char *> choices{};
 };
 struct dsp_filter {
     const char *id;

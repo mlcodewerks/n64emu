@@ -399,7 +399,7 @@ void core_runtime_set_environment(retro_environment_t cb)
 void core_runtime_get_system_info(struct retro_system_info *info)
 {
     info->library_name = "n64emu";
-    info->library_version = N64EMU_VERSION;
+    info->library_version = "";
 #ifdef N64EMU_USF
     info->valid_extensions = "n64|v64|z64|bin|u1";
 #else
@@ -913,7 +913,9 @@ void renderer_process_display_list(void)
 
 void renderer_process_commands(void)
 {
-    n64video_process_list();
+    const struct rdp_core *dp = &g_dev.dp;
+    n64video_process_list(dp->command_source, dp->dma_quarters / 3,
+        g_dev.r4300.cache_timing && (dp->dpc_regs[DPC_END_REG] & 0xffffff) == dp->dma_end);
 }
 
 void renderer_close_content(void)

@@ -54,6 +54,7 @@ struct sr_context {
     uint32_t *cmd_buffer;
     uint32_t cmd_buffer_words;
     uint32_t cmd_buffer_capacity;
+    int64_t load_end_clock;
 
     /* Framebuffer-into-texture read-after-write hazard tracking */
     uint32_t fb_addr;

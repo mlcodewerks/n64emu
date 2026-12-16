@@ -6,24 +6,23 @@ extern "C"
 	void RSP_CFC2(RSP::CPUState *rsp, unsigned rt, unsigned rd)
 	{
 		unsigned src = rd & 3;
-		if (src == 3)
-			src = 2;
-
-		int16_t res = rsp_get_flags(rsp->cp2.flags[src].e);
+		/* Selector 3 leaves the previous control transfer on the bus. */
+		if (src != 3)
+			rsp->cp2.control_bus = int16_t(rsp_get_flags(rsp->cp2.flags[src].e));
 		if (rt)
-			rsp->sr[rt] = res;
+			rsp->sr[rt] = int16_t(rsp->cp2.control_bus);
 	}
 
 	void RSP_CTC2(RSP::CPUState *rsp, unsigned rt, unsigned rd)
 	{
-		rt = rsp->sr[rt] & 0xffff;
+		rsp->cp2.control_bus = rsp->sr[rt];
+		rt = rsp->cp2.control_bus & 0xffff;
 
 		unsigned dst = rd & 3;
-		if (dst >= 2)
-		{
+		if (dst == 3)
+			return;
+		if (dst == 2)
 			rt &= 0xff;
-			dst = 2;
-		}
 		rsp_set_flags(rsp->cp2.flags[dst].e, rt);
 	}
 

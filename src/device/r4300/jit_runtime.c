@@ -492,7 +492,6 @@ static uint8_t ci_classify_fast_op(enum r4300_opcode opcode, uint32_t op)
     switch (opcode)
     {
     case R4300_OP_NOP:
-    case R4300_OP_SYNC:
         return CI_FAST_NOP;
     case R4300_OP_ADDIU: CI_FAST_RT(ADDIU);
     case R4300_OP_ADDU: CI_FAST_RD(ADDU);
@@ -1526,6 +1525,8 @@ static CI_FORCE_INLINE int ci_jit_step_finished(struct r4300_core* r, struct cac
         return 0;
     }
     if (mmio_changed_gpr || breakloop || r->prefetch_valid || r->irq_writeback_pending ||
+        (r->cp0.regs[CP0_WATCHLO_REG] & 3) || r->watch_pending ||
+        (r->cp0.regs[CP0_STATUS_REG] & CP0_STATUS_CU2) ||
         r->write_buffer_pending || r->instruction_pc.addr != pc + 4) return 0;
     return block->epoch == state->epoch &&
            block->page_generation == state->page_generation[block->physical_page] &&
@@ -1718,7 +1719,12 @@ static void ci_execute_jit(struct r4300_core* r, int one)
 #ifdef N64EMU_USF
     if (n64emu_usf_yield()) { breakloop = true; return; }
 #endif
-    if(r->prefetch_valid||r->irq_writeback_pending||r->write_buffer_pending||r->pc_extension||
+    /* Native memory paths bypass the watch comparator. Use precise accesses
+     * from the instruction after MTC0 WatchLo until both enables are clear. */
+    /* CU2 exposes the read bus, which native loads normally elide. */
+    if((r->cp0.regs[CP0_WATCHLO_REG]&3)||r->watch_pending||
+        (r->cp0.regs[CP0_STATUS_REG]&CP0_STATUS_CU2)||
+        r->prefetch_valid||r->irq_writeback_pending||r->write_buffer_pending||r->pc_extension||
         ((r->cp0.regs[CP0_STATUS_REG]&CP0_STATUS_MODE_MASK)&&
          !(r->cp0.regs[CP0_STATUS_REG]&(CP0_STATUS_EXL|CP0_STATUS_ERL)))){r4300_ops_execute_one(r);return;}
     /* A delay slot remains one precise instruction, never a nested native

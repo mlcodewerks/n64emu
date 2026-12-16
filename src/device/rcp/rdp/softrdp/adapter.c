@@ -13,6 +13,7 @@
 
 static struct n64video_config config;
 static sr_context *context;
+static sr_dp_fetch fetch;
 static uint8_t hidden[SR_RDRAM_MAX_SIZE / 2];
 static sr_rgba8 *scanout;
 static struct rgba *presentation;
@@ -38,6 +39,7 @@ void n64video_init(struct n64video_config *in)
     host.rdram = config.gfx.rdram; host.rdram_size = config.gfx.rdram_size;
     host.hidden_rdram = hidden; host.hidden_rdram_size = sizeof(hidden);
     host.dmem = config.gfx.dmem;
+    host.dp_fetch = &fetch;
     for (unsigned i = 0; i < SR_DP_REGISTER_COUNT; ++i) host.dp_regs[i] = config.gfx.dp_reg[i];
     for (unsigned i = 0; i < SR_VI_REGISTER_COUNT; ++i) host.vi_regs[i] = config.gfx.vi_reg[i];
     host.mi_intr_reg = config.gfx.mi_intr_reg; host.raise_mi_interrupt = host_interrupt;
@@ -50,10 +52,12 @@ void n64video_init(struct n64video_config *in)
     if (!context) { msg_error("SoftRDP: failed to create renderer"); sr_threads_shutdown(); }
     vdac_init(&config);
 }
-void n64video_process_list(void)
+void n64video_process_list(const uint32_t *prefetched, int64_t clock, bool end_of_list)
 {
+    fetch = (sr_dp_fetch){prefetched, clock, end_of_list};
     if (context && sr_process_rdp_list(context) != SR_OK)
         msg_warning("SoftRDP: invalid or unsupported command list");
+    fetch.words = NULL;
 }
 
 static bool reserve(void **buffer, size_t *capacity, size_t bytes)

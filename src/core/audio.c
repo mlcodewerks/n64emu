@@ -67,7 +67,7 @@ void deinit_audio_libretro(void)
 static double game_audio_frequency(const struct ai_controller *ai, unsigned int fallback)
 {
    return ai && ai->vi && ai->vi->clock && ai->regs[AI_DACRATE_REG]
-      ? ai->vi->clock / (ai->regs[AI_DACRATE_REG] + 1.0)
+      ? (double)ai->vi->clock / ai_dac_period(ai->regs[AI_DACRATE_REG])
       : fallback;
 }
 

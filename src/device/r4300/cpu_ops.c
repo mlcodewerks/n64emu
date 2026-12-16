@@ -74,7 +74,7 @@ static N64EMU_FORCE_INLINE uint32_t interp_select_u32(unsigned int condition,
 #define DECLARE_JUMP(name, destination, condition, link, likely, cop1) \
     static void name(struct r4300_core* r4300, uint32_t op) \
     { \
-        int take_jump = (condition); \
+        const int take_jump = (condition); \
         const uint64_t jump_target = (destination); \
         int64_t* link_register = (link); \
         if (cop1 && check_cop1_unusable(r4300)) return; \
@@ -82,7 +82,6 @@ static N64EMU_FORCE_INLINE uint32_t interp_select_u32(unsigned int condition,
         if (link_register != &r4300->regs[0]) \
         { \
             *link_register = r4300->delay_slot?r4300->branch_target+4:PCADDR+8; \
-            if ((op >> 26) == 1 && ((op >> 16) & 31) != 17) take_jump = (condition); \
         } \
         interp_branch_finish(r4300, take_jump, jump_target, likely); \
     } \
@@ -508,7 +507,8 @@ DECLARE_INSTRUCTION(LD)
     if (check_alignment(r4300, lsaddr, 7, 0)) return;
     ADD_TO_PC(1);
 
-    interp_read_aligned_dword(r4300, lsaddr, (uint64_t*)lsrtp);
+    if (interp_read_aligned_dword(r4300, lsaddr, (uint64_t*)lsrtp))
+        r4300->cp2_latch = (uint64_t)*lsrtp;
 }
 
 DECLARE_INSTRUCTION(LDL)
@@ -523,7 +523,7 @@ DECLARE_INSTRUCTION(LDL)
     uint64_t mask = BITS_BELOW_MASK64(8 * n);
     uint64_t value;
 
-    if (interp_read_aligned_dword(r4300, lsaddr & ~UINT64_C(7), &value)) {
+    if (interp_read_aligned_dword(r4300, lsaddr, &value)) {
         *lsrtp = ((uint64_t)*lsrtp & mask) | (value << shift);
     }
 }
@@ -542,7 +542,7 @@ DECLARE_INSTRUCTION(LDR)
         : BITS_ABOVE_MASK64(8 * (n + 1));
     uint64_t value;
 
-    if (interp_read_aligned_dword(r4300, lsaddr & ~UINT64_C(7), &value)) {
+    if (interp_read_aligned_dword(r4300, lsaddr, &value)) {
         *lsrtp = ((uint64_t)*lsrtp & mask) | (value >> shift);
     }
 }
@@ -1337,6 +1337,18 @@ DECLARE_INSTRUCTION(ERET)
 DECLARE_INSTRUCTION(SYNC)
 {
     DECLARE_R4300
+    /* SYNC orders uncached stores. A posted cache victim can continue
+     * in the background after all earlier uncached writes have retired. */
+    if (r4300->cache_timing && !r4300->compat_issue_clock) {
+        unsigned n = r4300->write_buffer_count;
+        while (n && r4300->write_buffer_data[n - 1].cache_writeback) --n;
+        if (n) {
+            uint64_t now = r4300_cpu_clock(r4300);
+            uint64_t deadline = r4300->write_buffer_end[n - 1];
+            if (deadline > now) cp0_step_cycles(&r4300->cp0, (unsigned)(deadline - now));
+            r4300_write_buffer_retire(r4300, r4300_cpu_clock(r4300));
+        }
+    }
     ADD_TO_PC(1);
 }
 
@@ -1405,6 +1417,31 @@ DECLARE_INSTRUCTION(TLBP)
     ADD_TO_PC(1);
 }
 
+/* The 32-bit lookup tables and native fast mappings represent only the
+ * current address space. Other regions use the full 64-bit TLB search. */
+static int tlb_lut_entry(const struct cp0 *cp0, unsigned i)
+{
+    const struct tlb_entry *e = &cp0->tlb.entries[i];
+    return cp0->tlb_entryhi_hi[i] == ((e->vpn2 & 0x40000) ? UINT32_C(0xc00000ff) : 0);
+}
+
+static void change_asid(struct r4300_core *r, unsigned asid)
+{
+    struct cp0 *cp0 = &r->cp0;
+    unsigned old = cp0->regs[CP0_ENTRYHI_REG] & 255;
+    if (old == asid) return;
+    /* Unmap first. Different address spaces may use the same VPN. */
+    for (unsigned pass = 0; pass < 2; ++pass) {
+        for (unsigned i = 0; i < 32; ++i) {
+            const struct tlb_entry *e = &cp0->tlb.entries[i];
+            if (e->g || e->asid != (pass ? asid : old) || !tlb_lut_entry(cp0, i)) continue;
+            if (pass) tlb_map(&cp0->tlb, i);
+            else tlb_unmap(&cp0->tlb, i);
+        }
+    }
+    r4300_jit_tlb_changed(r);
+}
+
 DECLARE_INSTRUCTION(TLBR)
 {
     DECLARE_R4300
@@ -1413,6 +1450,7 @@ DECLARE_INSTRUCTION(TLBR)
     int index;
     index = cp0_regs[CP0_INDEX_REG] & UINT32_C(0x3F);
     if (index >= 32) { ADD_TO_PC(1); return; }
+    change_asid(r4300, r4300->cp0.tlb.entries[index].asid);
     r4300->cp0.regs_hi[CP0_ENTRYHI_REG] = r4300->cp0.tlb_entryhi_hi[index];
     cp0_regs[CP0_PAGEMASK_REG] = r4300->cp0.tlb.entries[index].mask << 13;
     cp0_regs[CP0_ENTRYHI_REG] = ((r4300->cp0.tlb.entries[index].vpn2 << 13) | r4300->cp0.tlb.entries[index].asid);
@@ -1430,9 +1468,9 @@ static void TLBWrite(struct r4300_core* r4300, unsigned int idx)
     uint32_t* cp0_regs = r4300->cp0.regs;
     if (idx >= 32) return;
 
-    uint32_t old_hi = r4300->cp0.tlb_entryhi_hi[idx];
-    uint32_t old_low = r4300->cp0.tlb.entries[idx].vpn2 << 13;
-    if (old_hi == ((int32_t)old_low < 0 ? UINT32_C(0xc00000ff) : 0))
+    const struct tlb_entry *entry = &r4300->cp0.tlb.entries[idx];
+    if ((entry->g || entry->asid == (cp0_regs[CP0_ENTRYHI_REG] & 255)) &&
+        tlb_lut_entry(&r4300->cp0, idx))
         tlb_unmap(&r4300->cp0.tlb, idx);
     r4300->cp0.tlb_entryhi_hi[idx] = r4300->cp0.regs_hi[CP0_ENTRYHI_REG];
 
@@ -1464,8 +1502,7 @@ static void TLBWrite(struct r4300_core* r4300, unsigned int idx)
         (r4300->cp0.tlb.entries[idx].mask << 12) + UINT32_C(0xFFF);
     r4300->cp0.tlb.entries[idx].phys_odd = r4300->cp0.tlb.entries[idx].pfn_odd << 12;
 
-    if (r4300->cp0.tlb_entryhi_hi[idx] ==
-        ((int32_t)r4300->cp0.tlb.entries[idx].start_even < 0 ? UINT32_C(0xc00000ff) : 0))
+    if (tlb_lut_entry(&r4300->cp0, idx))
         tlb_map(&r4300->cp0.tlb, idx);
     r4300_jit_tlb_changed(r4300);
     /* Decoded blocks validate their physical code page against the current
@@ -1507,10 +1544,14 @@ DECLARE_INSTRUCTION(MTC0)
     uint64_t data = (uint64_t)rrt;
     uint64_t old = ((uint64_t)cp0->regs_hi[rfs] << 32) | regs[rfs];
     cp0->latch = data;
+    r4300->cp2_latch = data;
     switch (rfs) {
     case 0: regs[0] = data & 0x8000003f; break;
     case 2: case 3: regs[rfs] = data & 0x3fffffff; break;
     case 4:
+        /* Context and XContext share PTEBase. Only Context exposes bits
+         * 32:23, while both views retain their own exception fields. */
+        cp0->regs_hi[20] = ((data >> 32) & ~1u) | (cp0->regs_hi[20] & 1);
         data = (data & ~UINT64_C(0x7fffff)) | (old & 0x7ffff0);
         goto wide;
     case 5: regs[5] = data & 0x01ffe000; break;
@@ -1525,7 +1566,10 @@ DECLARE_INSTRUCTION(MTC0)
           r4300->count_write_clock=r4300_cpu_clock(r4300);
           r4300->count_write_value=(uint32_t)data;r4300->count_write_valid=1;
         break;
-    case 10: data &= UINT64_C(0xc00000ffffffe0ff); goto wide;
+    case 10:
+        change_asid(r4300, data & 255);
+        data &= UINT64_C(0xc00000ffffffe0ff);
+        goto wide;
     case 11:
         regs[11] = (uint32_t)data;
         schedule_compare(cp0);
@@ -1542,7 +1586,11 @@ DECLARE_INSTRUCTION(MTC0)
     case 17: case 28: regs[rfs] = (uint32_t)data; break;
     case 18: regs[18] = data & 0xfffffffb; break;
     case 19: regs[19] = data & 15; break;
-    case 20: data = (data & ~UINT64_C(0x1ffffffff)) | (old & UINT64_C(0x1fffffff0)); goto wide;
+    case 20:
+        cp0->regs_hi[4] = data >> 32;
+        regs[4] = (data & 0xff800000u) | (regs[4] & 0x7ffff0u);
+        data = (data & ~UINT64_C(0x1ffffffff)) | (old & UINT64_C(0x1fffffff0));
+        goto wide;
     case 26: regs[26] = data & 255; break;
     case 27: regs[27] = 0; break;
     default: break; /* Read-only or write-latch-only register. */
@@ -1602,7 +1650,9 @@ DECLARE_INSTRUCTION(COP2)
         switch (rs) {
         case 0: case 2: r4300->regs[RT_OF(op)] = SE32(r4300->cp2_latch); break;
         case 1: r4300->regs[RT_OF(op)] = (int64_t)r4300->cp2_latch; break;
-        case 4: case 5: case 6: r4300->cp2_latch = r4300->regs[RT_OF(op)]; break;
+        /* With no physical COP2 the transfer has no receiver. Its read
+         * side samples the bus previously driven by a load or CP0. */
+        case 4: case 5: case 6: break;
         default:
             if (rs < 16) {
                 r4300->cp0.regs[CP0_CAUSE_REG] =
@@ -2045,6 +2095,10 @@ void new_vi(void)
  * faults, delay slots and instructions without an inline native lowering. */
 void r4300_ops_execute_one(struct r4300_core* r)
 {
+    if (r->watch_pending && !(r->cp0.regs[CP0_STATUS_REG] & (CP0_STATUS_EXL | CP0_STATUS_ERL))) {
+        r4300_raise_watch(r);
+        return;
+    }
     ++r->retired_ops;
     const uint32_t pc=r->instruction_pc.addr;
     if (!r4300_address_valid(r, r4300_pc64(r), 2)) return;

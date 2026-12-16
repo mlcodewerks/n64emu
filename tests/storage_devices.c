@@ -39,6 +39,14 @@ static void check_large_cart(void)
     assert(value == 0x8090a0b0);
     cart_rom_dma_write(&cart, (uint8_t*)dma, 0, 0x14000000, 4, 0);
     assert(dma[0] == 0x8090a0b0);
+
+    /* A read consumes the pending word only once and reports a conflict. */
+    pi.regs[PI_STATUS_REG] = PI_STATUS_IO_BUSY;
+    cart.last_write = 0x12345678;
+    read_cart_rom(&cart, 0x10000000, &value);
+    assert(value == 0x12345678 && pi.regs[PI_STATUS_REG] == PI_STATUS_ERROR);
+    read_cart_rom(&cart, 0x10000000, &value);
+    assert(value == rom[0]);
     free(rom);
 }
 

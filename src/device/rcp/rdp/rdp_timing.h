@@ -74,6 +74,7 @@ struct rdp_timing {
     uint64_t delivery_clocks;
     unsigned rdram_commands;
     unsigned flush_spans;
+    unsigned timed_dma; /* Derived from the active DMA and cache timing mode. */
     void (*observe_fetch)(void *, int64_t, unsigned);
 };
 
@@ -406,6 +407,8 @@ static inline uint64_t rdp_timing_vi_service(const struct rdp_timing *t, struct 
             unsigned shared = (color_stream && rdp_timing_row_conflict(color, address * 8)) ||
                 (depth_stream && rdp_timing_row_conflict(depth, address * 8));
             budget = (vi->bytes + 7) / 8 + vi->requests * (5u + 3u * depth_write + 3u * shared);
+            if (t->timed_dma && t->cycle_type == 3 && !refresh)
+                budget += vi->requests * 6;
             if (budget >= line) budget = line - 1;
             /* Shared-bank VI requests remove the independent-bank overlap
              * during this active service window. Blank windows retain it. */
@@ -907,6 +910,23 @@ static inline uint64_t rdp_timing_buffered_span(struct rdp_timing *t, struct rdp
     if (paired && t->cycle_type == 1 && op == 0x0f && profile == 15 &&
         !t->atomic_primitive && (t->modes & 0x3cc8u) == 0x3048u)
         q += q * (t->overlap_span_startup ? 58u : 64u) / 100u;
+    /* On shaded textured triangles the read clients face an extra
+     * turnaround when color and Z share a bank. Splitting them across
+     * devices overlaps most of the read grant with the previous store. */
+    if (t->timed_dma && !t->cycle_type && op == 0x0f && color_write && !t->reject) {
+        if (depth_read && depth_write) {
+            unsigned recovery = independent_devices ? 2 : (color >> 23) == (depth >> 23) ? 8 : 3;
+            q += (recovery + 6 * color_read) * 256u;
+            if (color_read && (color >> 23) == (depth >> 23))
+                q += 128u;
+        } else if (color_read && !depth_live) {
+            /* A lone image read overlaps primitive startup. The following
+             * spans must wait for feedback from the preceding write. */
+            q += 4u * 256u;
+            if (t->vi_elapsed <= t->delivery_clocks && q >= 16u * 256u)
+                q -= 16u * 256u;
+        }
+    }
     q+=t->span_fraction;
     t->span_fraction=(uint32_t)(q&255);
     return q>>8;
@@ -940,6 +960,10 @@ static inline uint64_t rdp_timing_span(struct rdp_timing* t, struct rdp_timing_v
         ((uint64_t)y * t->fb_width + (unsigned)left) * bits_per_pixel;
     uint64_t color = rdp_timing_bus_words(first, pixels * bits_per_pixel);
     if (t->cycle_type >= 2) {
+        /* Filled spans repeatedly hand off 64-byte writes to RI. Charge
+         * the average turnaround separately from the 64-bit data beats. */
+        if (t->cycle_type == 3 && t->timed_dma)
+            color += (color * 157 + (y % 3) * 40) / 120;
         uint64_t work = rdp_timing_vi_bus(t, vi, color, first, 0, 1, 0, 0);
         /* The edge walk overlaps the copy pipeline and RDRAM store service. */
         if (work < RDP_TIMING_EDGE_SPAN_CLOCKS) work = RDP_TIMING_EDGE_SPAN_CLOCKS;
@@ -1178,7 +1202,7 @@ static inline uint64_t rdp_timing_load(struct rdp_timing *t, unsigned op, int qu
     unsigned active_banks = 0;
     /* Expose the measured handoff for an idle load. Queued raster work can
      * overlap most of that latency, as can the fast timing profile. */
-    const unsigned handoff = queued || t->overlap_span_startup ? 2 : 18;
+    const unsigned handoff = t->timed_dma ? 20 : (queued || t->overlap_span_startup ? 2 : 18);
     struct rdp_timing_vi vi;
     rdp_timing_vi_init(&vi, t);
     for (unsigned row = tl; row <= th; ++row) {
@@ -1340,6 +1364,7 @@ static inline uint64_t rdp_timing_clocks_queued(struct rdp_timing* t, int queued
             int depth = rdp_timing_depth_result(t, x1, (bottom + 3) >> 2);
             t->reject = t->cycle_type < 2 && (alpha == 1 || depth == 1);
             work = rdp_timing_rectangle(t, x0, top >> 2, x1, (bottom + 3) >> 2);
+            if (work && t->cycle_type == 3 && t->timed_dma) work += 22;
             /* The scissor can extend beyond the programmed row stride. */
             uint64_t end_pixel = (uint64_t)t->fb_width * (((bottom + 3) >> 2) - 1) + x1;
             if (rows && !t->reject)

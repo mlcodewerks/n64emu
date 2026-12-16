@@ -40,6 +40,7 @@ void init_r4300(struct r4300_core* r4300, struct memory* mem, struct mi_controll
     r4300->mem = mem;
     r4300->mi = mi;
     r4300->vi = NULL;
+    r4300->sp = NULL;
     r4300->rdram = rdram;
     r4300->randomize_interrupt = randomize_interrupt;
     r4300->start_address = start_address;
@@ -82,7 +83,11 @@ void poweron_r4300(struct r4300_core* r4300)
     r4300->branch_target=r4300->branch_sequence=0;
     r4300->irq_writeback_deadline=0;r4300->irq_writeback_pending=0;
     r4300->mmio_changed_gpr = false;
+    r4300->watch_pending = false;
     r4300->icache_fill_end=0;r4300->icache_fill_index=0;
+    r4300->dcache_refill_end = 0;
+    r4300->dcache_refill_row = 0;
+    r4300->vi_write_end = 0;
     r4300->fast_memory_timing = R4300_RAM_DEFAULT;
     memset(r4300->random_wired_deadline,0,sizeof(r4300->random_wired_deadline));memset(r4300->random_wired_value,0,sizeof(r4300->random_wired_value));
     r4300->cache_timing = 1;
@@ -218,7 +223,7 @@ void r4300_write_buffer_post(struct r4300_core* r, unsigned cycles,
     r->write_buffer_end[i] = start + cycles;
     r->write_buffer_data[i] = (struct r4300_buffered_write) {
         address, { (uint32_t)(value >> 32), (uint32_t)value },
-        { (uint32_t)(mask >> 32), (uint32_t)mask }
+        { (uint32_t)(mask >> 32), (uint32_t)mask }, 0
     };
     if (!r->write_buffer_pending) {
         r->write_buffer_pending = 1;

@@ -44,7 +44,7 @@ struct InputController {
     std::array<bool, 128> buttons{};
     std::array<int16_t, 8> axes{};
     std::array<int, 4> hats{{-1, -1, -1, -1}};
-    std::map<int, std::string> button_names, axis_names;
+    std::map<int, std::string> button_names{}, axis_names{};
 };
 struct InputPointer {
     int16_t x = 0, y = 0;

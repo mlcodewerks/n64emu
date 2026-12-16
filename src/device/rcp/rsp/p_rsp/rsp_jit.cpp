@@ -33,6 +33,7 @@ static void rsp_entry_capture(RSP::CPUState *state, unsigned entry)
 }
 #endif
 #include "rsp_disasm.hpp"
+#include <cstdlib>
 #include <utility>
 #include <assert.h>
 #ifdef RSP_JIT_PROFILE
@@ -63,6 +64,9 @@ namespace JIT
 {
 CPU::CPU()
 {
+	// The thunk uses the same address for CPU callbacks and CPUState loads.
+	if (static_cast<void *>(this) != static_cast<void *>(&state))
+		std::abort();
 	init_jit_thunks();
 }
 
@@ -505,7 +509,6 @@ int CPU::enter(uint32_t pc)
 {
 	// Top level enter.
 	state.pc = pc;
-	static_assert(offsetof(CPU, state) == 0, "CPU state must lie on first byte.");
 	int ret = thunks.enter_frame(this);
 	return ret;
 }
@@ -1730,10 +1733,17 @@ void CPU::jit_instruction(Emitter *_jit, uint32_t pc, uint32_t instr,
 	}
 
 	case 020: // COP0
+	case 021: // COP1 aliases the scalar CP0 write decoder on the RSP.
 	{
 		unsigned rd = (instr >> 11) & 15;
 		unsigned rs = (instr >> 21) & 31;
 		unsigned rt = (instr >> 16) & 31;
+
+		// MTC0 ignores rs bits 3 and 0. CTC encodings (bit 1) are inert.
+		if ((rs & ~011u) == 004)
+			rs = 004;
+		else if ((instr >> 26) == 021)
+			break;
 
 		switch (rs)
 		{
@@ -1799,10 +1809,12 @@ void CPU::jit_instruction(Emitter *_jit, uint32_t pc, uint32_t instr,
 		unsigned imm = (instr >> 7) & 15;
 
 		if (rs == 0 || rs == 2) {
-			if (rt) {
-				unsigned dest = regs.modify_mips_register(_jit, rt);
+			/* CFC2 still drives the control bus if the CPU discards rt. */
+			if (rt || rs == 2) {
+				unsigned target = rt ? rt : unsigned(RegisterCache::SCRATCH_REGISTER0);
+				unsigned dest = regs.modify_mips_register(_jit, target);
 				_jit->vector_transfer(rs, dest, rd, imm);
-				regs.unlock_mips_register(rt);
+				regs.unlock_mips_register(target);
 			}
 		} else if (rs == 4 || rs == 6) {
 			unsigned source = regs.load_mips_register_noext(_jit, rt);
@@ -2249,7 +2261,7 @@ Func CPU::jit_region(uint64_t hash, unsigned pc_word, unsigned instruction_count
 		pending_cycles += timing_cost[i];
 		bool flush = i == 0 || i + 1 == instruction_count || block_entry[i + 1] ||
 		             previous_branch || op.branch() || op.mayHalt() || op.endBlock() ||
-		             (instr >> 26) == 0x10;
+		             (instr >> 26) == 0x10 || (instr >> 26) == 0x11;
 		timing_cost[i] = flush ? pending_cycles : 0;
 		if (flush) pending_cycles = 0;
 		previous_branch = op.branch();
@@ -2435,7 +2447,8 @@ ReturnMode CPU::run(uint32_t cycle_limit)
 		{
 		case MODE_BREAK:
 			*state.cp0.cr[CP0_REGISTER_SP_STATUS] |= SP_STATUS_BROKE | SP_STATUS_HALT;
-			if (*state.cp0.cr[CP0_REGISTER_SP_STATUS] & SP_STATUS_INTR_BREAK)
+			if (state.break_irq_delay_cycle && state.cycles == state.break_irq_delay_cycle ?
+			    state.break_irq_previous : (*state.cp0.cr[CP0_REGISTER_SP_STATUS] & SP_STATUS_INTR_BREAK))
 				*state.cp0.irq |= 1;
 #if !defined(PARALLEL_INTEGRATION) && !defined(N64EMU_RSP_TEST_SILENT)
 			print_registers();

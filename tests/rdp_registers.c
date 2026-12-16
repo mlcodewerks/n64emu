@@ -345,6 +345,54 @@ static void check_command_dma(void)
     cpu.cp0.count_clock = cpu.cp0.regs[CP0_COUNT_REG] = 1105;
     read_dpc_regs(&dp, DPC_STATUS_REG * 4, &value);
     assert(!(value & DPC_STATUS_TMEM_BUSY));
+
+    /* Frozen dispatch still fills the FIFO. One word comes from the last
+     * address on the bus and subsequent words come from low RDRAM. */
+    poweron_rdp(&dp);
+    cpu.cache_timing = 1;
+    commands[0] = 0x37000000; /* SetFillColor */
+    commands[1] = 0x11223344;
+    write_dpc_regs(&dp, DPC_STATUS_REG * 4, DPC_SET_FREEZE, UINT32_MAX);
+    write_dpc_regs(&dp, DPC_START_REG * 4, 0xfffff8, UINT32_MAX);
+    write_dpc_regs(&dp, DPC_END_REG * 4, 0x180, UINT32_MAX);
+    cpu.cp0.count_clock = cpu.cp0.regs[CP0_COUNT_REG] = 1200;
+    read_dpc_regs(&dp, DPC_CURRENT_REG * 4, &value);
+    assert(value > 0 && value < 0x180 && value == (dp.command_held - 1) * 8);
+    assert(dp.command_held > 22 && dp.command_held <= 32 && !dp.timing.fill_color);
+    commands[1] = 0x55555555; /* A backing edit cannot replace a fetched command. */
+    write_dpc_regs(&dp, DPC_START_REG * 4, 0x200, UINT32_MAX);
+    write_dpc_regs(&dp, DPC_END_REG * 4, 0x208, UINT32_MAX);
+    read_dpc_regs(&dp, DPC_STATUS_REG * 4, &value);
+    assert((value & 0x700) == 0x700);
+    write_dpc_regs(&dp, DPC_STATUS_REG * 4, DPC_CLR_FREEZE, UINT32_MAX);
+    assert(!dp.command_held && dp.timing.fill_color == 0x11223344);
+    cpu.cp0.count_clock = cpu.cp0.regs[CP0_COUNT_REG] = 1600;
+    read_dpc_regs(&dp, DPC_CURRENT_REG * 4, &value);
+    assert(value == 0x208 && !command_dma_count);
+    assert(!dp.command_source && !dp.command_count);
+
+    /* A new RDRAM command fetch waits for the active SP read grant.
+     * A subsequent XBUS command can fetch while that bus is occupied. */
+    poweron_rdp(&dp);
+    sp.regs[SP_STATUS_REG] = SP_STATUS_DMA_BUSY;
+    sp.dma_cycles = 128;
+    sp.dma_end_clock = 1660;
+    write_dpc_regs(&dp, DPC_START_REG * 4, 0x200, UINT32_MAX);
+    write_dpc_regs(&dp, DPC_END_REG * 4, 0x208, UINT32_MAX);
+    cpu.cp0.count_clock = cpu.cp0.regs[CP0_COUNT_REG] = 1659;
+    read_dpc_regs(&dp, DPC_CURRENT_REG * 4, &value);
+    assert(value == 0x200 && command_dma_count == 1660);
+    cpu.cp0.count_clock = cpu.cp0.regs[CP0_COUNT_REG] = 1661;
+    read_dpc_regs(&dp, DPC_CURRENT_REG * 4, &value);
+    assert(value == 0x208 && !command_dma_count);
+    sp.dma_end_clock = 1800;
+    write_dpc_regs(&dp, DPC_STATUS_REG * 4, DPC_SET_XBUS_DMEM_DMA, UINT32_MAX);
+    write_dpc_regs(&dp, DPC_START_REG * 4, 0x300, UINT32_MAX);
+    write_dpc_regs(&dp, DPC_END_REG * 4, 0x308, UINT32_MAX);
+    cpu.cp0.count_clock = cpu.cp0.regs[CP0_COUNT_REG] = 1662;
+    read_dpc_regs(&dp, DPC_CURRENT_REG * 4, &value);
+    assert(value == 0x308 && !command_dma_count);
+    cpu.cache_timing = 0;
     poweron_rdp(&dp);
     renderer_signals = 1;
     submitting_dp = NULL;

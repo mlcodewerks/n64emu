@@ -2,10 +2,12 @@
  * renderer and Joybus boundaries. CPU IRQ delivery has its own real suite. */
 #include "support.h"
 #include "core/audio.h"
+#include "core/backend.h"
 #include "device/device.h"
 #include "device/r4300/interrupt.h"
 #include "device/dd_controller.h"
 static int event_type;static unsigned event_delay,event_count,invalidations,status_changes,width_changes,pif_processes,pif_updates,dma_calls,fetch_delay;
+core_controller Controls[4];
 static unsigned pi_event_count;
 static unsigned vi_line_count, vi_presentations, vi_callbacks;
 static bool vi_line_pending;
@@ -25,7 +27,15 @@ void remove_interrupt_event(struct cp0* c){(void)c;event_type=0;}
 unsigned add_random_interrupt_time(struct r4300_core* r){(void)r;return 0;}
 void invalidate_r4300_cached_code(struct r4300_core* r,uint32_t address,size_t size){(void)r;assert(address<1024 && size<=64);++invalidations;}
 void pre_framebuffer_read_range(struct fb* f,uint32_t address,uint32_t size){(void)f;assert((address==0x100 && (size==16 || size==64 || size==128)) || (address==0x180 && size==16));}
-void post_framebuffer_write(struct fb* f,uint32_t address,uint32_t size){(void)f;assert(address==0x100 && (size==16 || size==64));}
+static unsigned si_write_beats;
+void post_framebuffer_write(struct fb* f, uint32_t address, uint32_t size)
+{
+    (void)f;
+    if (size == 8) {
+        assert(si_write_beats < 8 && address == 0x100 + si_write_beats * 8);
+        ++si_write_beats;
+    } else assert(address == 0x100 && (size == 16 || size == 64));
+}
 void renderer_vi_status_changed(void){++status_changes;}
 void renderer_vi_width_changed(void){++width_changes;}
 void renderer_present(void){++vi_presentations;}
@@ -144,6 +154,11 @@ static void check_ai_divider(struct mi_controller *mi, struct ri_controller *ri)
     write_ai_regs(&ai, AI_DACRATE_REG * 4, 999, UINT32_MAX);
     write_ai_regs(&ai, AI_LEN_REG * 4, 40, UINT32_MAX);
     assert(event_type == AI_INT && event_delay == 10000 && capture.rate == 46875);
+    write_ai_regs(&ai, AI_DACRATE_REG * 4, 998, UINT32_MAX);
+    assert(ai.regs[AI_DACRATE_REG] == 998 && ai.fifo[0].duration == 10000);
+    assert(event_type == AI_INT && event_delay == 10000 && capture.rate == 46875);
+    assert(ai_dac_period(1519) == 1520 && ai_dac_period(1520) == 1522);
+    assert(ai_dac_period(1521) == 1522 && ai_dac_period(1522) == 1524);
     write_ai_regs(&ai, AI_STATUS_REG * 4, 0, UINT32_MAX);
     write_ai_regs(&ai, AI_DRAM_ADDR_REG * 4, 0x100, UINT32_MAX);
     write_ai_regs(&ai, AI_LEN_REG * 4, 32, UINT32_MAX);
@@ -298,6 +313,7 @@ static void check_shared_sp_dma(struct mi_controller *mi, struct ri_controller *
     ri->rdram->dram[0x100 / 4] = 0x11223344;
     write_rsp_regs(&sp, SP_MEM_ADDR_REG*4, 0x80, UINT32_MAX);
     write_rsp_regs(&sp, SP_DRAM_ADDR_REG*4, 0x100, UINT32_MAX);
+    assert(!sp.regs[SP_MEM_ADDR_REG] && !sp.regs[SP_DRAM_ADDR_REG]);
     assert(!rsp_queue_native_dma(&sp, SP_RD_LEN_REG, 15));
     rsp_track_native_dma(&sp, 0, 10);
     assert(event_type == RSP_DMA_EVT && event_delay == 8 && sp.regs[SP_DMA_BUSY_REG]);
@@ -315,13 +331,15 @@ static void check_shared_sp_dma(struct mi_controller *mi, struct ri_controller *
     ri->rdram->dram[0x180 / 4] = 0x55667788;
     write_rsp_regs(&sp, SP_RD_LEN_REG*4, 143, UINT32_MAX);
     assert(spmem[0x100 / 4] == 0);
-    assert(!rsp_sync_native_dma(&sp, 24));
+    assert(!rsp_sync_native_dma(&sp, 36));
+    assert(sp.regs[SP_MEM_ADDR_REG] == 0x80);
+    assert(!rsp_sync_native_dma(&sp, 37));
     read_rsp_regs(&sp, SP_DRAM_ADDR_REG*4, &value);
     assert(value == 0x180 && sp.regs[SP_MEM_ADDR_REG] == 0x100);
     assert(sp.regs[SP_RD_LEN_REG] == 8 && sp.regs[SP_WR_LEN_REG] == 8);
     assert(spmem[0x100 / 4] == 0);
     ri->rdram->dram[0x180 / 4] = 0x99aabbcc;
-    assert(!rsp_sync_native_dma(&sp, 26));
+    assert(!rsp_sync_native_dma(&sp, 39));
     assert(spmem[0x100 / 4] == 0x99aabbcc && !sp.regs[SP_DMA_BUSY_REG]);
 
     write_rsp_regs2(&sp, SP_IBIST_REG * 4, 4, UINT32_MAX);
@@ -494,6 +512,12 @@ int main(void)
         assert(pi.short_dma_clock == (direction ? 0 : cpu.cp0.count_clock));
     }
     check_pi_schedule(&mi, &ri, &dp);
+    pi.regs[PI_STATUS_REG] = PI_STATUS_IO_BUSY;
+    assert(!validate_pi_request(&pi));
+    assert(pi.regs[PI_STATUS_REG] & PI_STATUS_ERROR);
+    pi_end_of_dma_event(&pi);
+    assert(pi.regs[PI_STATUS_REG] == PI_STATUS_ERROR && !(mi.regs[MI_INTR_REG] & MI_INTR_PI));
+    write_pi_regs(&pi, PI_STATUS_REG * 4, PI_STATUS_RESET, UINT32_MAX);
     const unsigned before_reset = dma_calls;
     write_pi_regs(&pi,PI_CART_ADDR_REG*4,0x10000000,UINT32_MAX);
     write_pi_regs(&pi,PI_DRAM_ADDR_REG*4,0x100,UINT32_MAX);
@@ -533,5 +557,66 @@ int main(void)
     read_si_regs(&si, SI_DRAM_ADDR_REG * 4, &value);assert(value == 0x13c);
     read_si_regs(&si, SI_IO_WRITE_REG * 4, &value);assert(value == 0x1020300e);
     check_shared_sp_dma(&mi, &ri, &dp);
+
+    /* Horizontal sync continues while the screen is blank. COUNT writes
+     * must not affect the refresh bank, nor may it change when disabled. */
+    ram.r4300 = &cpu;
+    cpu.vi = &vi;
+    vi.clock = 46875000;
+    vi.regs[VI_H_SYNC_REG] = 1023;
+    vi.regs[VI_STATUS_REG] = 0;
+    cpu.cp0.count_clock = 0;
+    write_ri_regs(&ri, RI_REFRESH_REG * 4, 0x20000, UINT32_MAX);
+    cpu.cp0.count_clock = 1024;
+    read_ri_regs(&ri, RI_REFRESH_REG * 4, &value);
+    assert(value == 0x30000);
+    cpu.cp0.regs[CP0_COUNT_REG] = 0;
+    write_ri_regs(&ri, RI_REFRESH_REG * 4, 0, 0x20000);
+    cpu.cp0.count_clock = 2048;
+    read_ri_regs(&ri, RI_REFRESH_REG * 4, &value);
+    assert(value == 0x10000);
+
+    const uint8_t read_pad[] = { 0xff, 1, 4, 1, 0, 0, 0, 0, 0xfe };
+    si.dma_duration = 0;
+    for (unsigned connected = 0; connected < 2; ++connected) {
+        Controls[0].Present = connected;
+        memcpy(pif.ram, read_pad, sizeof(read_pad));
+        write_si_regs(&si, SI_DRAM_ADDR_REG * 4, 0x100, UINT32_MAX);
+        write_si_regs(&si, SI_PIF_ADDR_RD64B_REG * 4, 0x1fc007c0, UINT32_MAX);
+        assert(event_type == SI_INT);
+        if (connected) assert(event_delay >= 28000 && event_delay < 29000);
+        else assert(event_delay >= 26000 && event_delay < 27000);
+        si_end_of_dma_event(&si);
+    }
+    /* The timed SI exposes one doubleword at a time. The controller is
+     * sampled once and the interrupt is held until after the final beat. */
+    cpu.cache_timing = 1;
+    write_si_regs(&si, SI_STATUS_REG * 4, 0, UINT32_MAX);
+    for (unsigned i = 0; i < 16; ++i) {
+        pif_words[i] = fromhl(0x55660000u + i);
+        dram[64 + i] = 0;
+    }
+    unsigned updates = pif_updates;
+    write_si_regs(&si, SI_DRAM_ADDR_REG * 4, 0x100, UINT32_MAX);
+    write_si_regs(&si, SI_PIF_ADDR_RD64B_REG * 4, 0x1fc007c0, UINT32_MAX);
+    uint64_t deadline = si.read_end_clock;
+    for (unsigned beat = 1; beat <= 8; ++beat) {
+        assert(si.read_beat == beat && event_type == SI_INT && event_delay);
+        cpu.cp0.count_clock += event_delay;
+        cpu.cp0.regs[CP0_COUNT_REG] += event_delay;
+        si_end_of_dma_event(&si);
+        assert(si_write_beats == beat);
+        assert(pif_updates == updates + 1 && !(mi.regs[MI_INTR_REG] & MI_INTR_SI));
+        assert(si.regs[SI_STATUS_REG] & SI_STATUS_DMA_BUSY);
+        assert(si.regs[SI_DRAM_ADDR_REG] == 0x100 + 8 * (beat < 8 ? beat : 7));
+        for (unsigned i = 0; i < 16; ++i)
+            assert(dram[64 + i] == (i < 2 * beat ? 0x55660000u + i : 0));
+    }
+    assert(event_delay && cpu.cp0.count_clock + event_delay == deadline);
+    cpu.cp0.count_clock += event_delay;
+    cpu.cp0.regs[CP0_COUNT_REG] += event_delay;
+    si_end_of_dma_event(&si);
+    assert(!si.read_beat && !(si.regs[SI_STATUS_REG] & SI_STATUS_DMA_BUSY));
+    assert(pif_updates == updates + 1 && (mi.regs[MI_INTR_REG] & MI_INTR_SI));
     puts("RCP: MI IRQ masks, RI status, AI FIFO, VI field and half-line timing, PI and SI DMA passed.");return 0;
 }

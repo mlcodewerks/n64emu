@@ -171,6 +171,15 @@ void read_rdram_regs(void* opaque, uint32_t address, uint32_t* value)
     /* some bits are inverted when read */
     if (reg == RDRAM_MODE_REG) {
         *value ^= UINT32_C(0xc0c0c0c0);
+        /* Automatic CC reports the resulting drive, on the manual scale.
+         * Approximate the measured 30 -> 24 and 31 -> 25 transfer curve.
+         * IPL3 sweeps the seed from zero to find its target drive. */
+        if ((*value & UINT32_C(0x82000000)) == UINT32_C(0x02000000)) {
+            uint32_t drive = (cc_value(*value) * 4 + 2) / 5;
+            *value = (*value & ~UINT32_C(0x00c0c0c0)) |
+                ((drive & 1) << 6) | ((drive & 2) << 13) | ((drive & 4) << 20) |
+                ((drive & 8) << 4) | ((drive & 16) << 11) | ((drive & 32) << 18);
+        }
     }
 }
 

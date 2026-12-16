@@ -1,7 +1,7 @@
 static int native_opcode(enum r4300_opcode op)
 {
     switch (op) {
-    case R4300_OP_NOP: case R4300_OP_SYNC:
+    case R4300_OP_NOP:
     case R4300_OP_ADDIU: case R4300_OP_DADDIU: case R4300_OP_ADDU: case R4300_OP_DADDU:
     case R4300_OP_SUBU: case R4300_OP_DSUBU: case R4300_OP_LUI:
     case R4300_OP_AND: case R4300_OP_ANDI: case R4300_OP_OR: case R4300_OP_ORI:

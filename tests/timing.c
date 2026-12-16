@@ -168,6 +168,29 @@ static void check_uncached_refresh(void)
     }
 }
 
+static void check_uncached_grants(void)
+{
+    struct vi_controller vi = {0};
+    fresh(1, 0);
+    cpu.vi = &vi;
+    uint64_t before = r4300_cpu_clock(&cpu);
+    r4300_data_access_cycles_width(&cpu, 0xa0000000, 0, 0, 0, 8);
+    assert(r4300_cpu_clock(&cpu) - before == 34);
+    assert(r4300_icache_read_cycles(&cpu, 32) == 44);
+    assert(r4300_icache_read_cycles(&cpu, 2048) == 50);
+    assert(r4300_icache_read_cycles(&cpu, 0x100000) == 36);
+    before = r4300_cpu_clock(&cpu);
+    r4300_data_access_cycles_width(&cpu, 0xa0000008, 8, 0, 0, 8);
+    assert(r4300_cpu_clock(&cpu) - before == 34);
+    before = r4300_cpu_clock(&cpu);
+    r4300_data_access_cycles_width(&cpu, 0xa0000800, 0x800, 0, 0, 8);
+    assert(r4300_cpu_clock(&cpu) - before == 41);
+    before = r4300_cpu_clock(&cpu);
+    r4300_data_access_cycles_explicit(&cpu, 0xa0100000, 0x100000, 0, 0);
+    assert(r4300_cpu_clock(&cpu) - before == 32);
+    cpu.vi = NULL;
+}
+
 static void check_dirty_victim(void)
 {
     static uint32_t words[4096];
@@ -188,7 +211,8 @@ static void check_dirty_victim(void)
     assert(cpu.dcache_words[0][0] == 0x40 && words[0] == 0);
     assert(cpu.write_buffer_count == 2);
     r4300_write_buffer_wait(&cpu);
-    assert(r4300_cpu_clock(&cpu) == start + R4300_DCACHE_FILL_CYCLES + R4300_DCACHE_WRITEBACK_CYCLES);
+    /* A posted dirty victim overlaps the last three clocks of the fill. */
+    assert(r4300_cpu_clock(&cpu) == start + R4300_DCACHE_FILL_CYCLES + 37);
     for (unsigned i = 0; i < 4; ++i) assert(words[i] == 0x20 + i);
 }
 
@@ -207,6 +231,15 @@ int main(void)
     check_dirty_victim();
     ++cases;
     check_uncached_refresh();
+    check_uncached_grants();
+    for (unsigned phase = 0; phase < 2; ++phase) {
+        fresh(1, phase);
+        cpu.cp0.regs[CP0_COUNT_REG] = UINT32_MAX - 40;
+        add_interrupt_event(&cpu.cp0, SI_INT, 100);
+        uint64_t before = r4300_cpu_clock(&cpu);
+        r4300_data_access_cycles_explicit(&cpu, 0xbfc007c0, 0x1fc007c0, 0, 0);
+        assert(r4300_cpu_clock(&cpu) - before == 200 - phase + 1974 * 3 / 2);
+    }
     ++cases;
     const struct {uint32_t op;unsigned clocks;} ops[]={
         {0,1},{0x00220018,5},{0x0022001a,37},{0x0022001c,8},{0x0022001e,69},

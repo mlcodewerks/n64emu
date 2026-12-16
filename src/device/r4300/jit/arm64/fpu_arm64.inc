@@ -194,6 +194,10 @@ static void emit_prefetched_transfer(uint32_t instruction,unsigned index,unsigne
     emit_fpu_prefetch(index,start,config);
     emit_movimm(1,CLOCKS);
     emit_mem(0x8b,1,T0,STATE,-1,0,offsetof(struct r4300_core,pipeline_load_mask));
+    if (op == R4300_OP_MFC1 || op == R4300_OP_DMFC1) {
+        emit_mem(0x8b,1,T2,STATE,-1,0,offsetof(struct r4300_core,pipeline_fpu_result_mask));
+        emit_reg_op(0x09,T2,T0,1);
+    }
     emit_mov64(T0,T2);emit_shift_reg(T2,5,32,1);
     emit_reg_op(0x85,T2,T2,0);auto *fpr_history=emit_jump(5);
     emit_imm_op(4,T0,rt?(UINT32_C(1)<<rt):0,0);auto *selected=emit_b();
@@ -278,7 +282,7 @@ static void emit_fpu_native(uint32_t instruction,unsigned index,const struct n64
             emit_imm_op(7,CACHE0,INT32_MAX,1); unsigned char* high=emit_jump(15);
             emit_imm_op(7,CACHE0,(uint32_t)INT32_MIN,1); unsigned char* low=emit_jump(12);
             unsigned char* done=emit_b(); patch_jump(high,out); patch_jump(low,out);
-            emit_movimm(32,CACHE1); patch_jump(done,out); emit_mov(CACHE0,CACHE0);
+            emit_movimm(32,CACHE1); patch_jump(done,out); // Retain the signed conversion result.
         }
     }
     for (unsigned i=0; i<exact_count; ++i) patch_jump(exact_done[i],out);

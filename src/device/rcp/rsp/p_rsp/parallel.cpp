@@ -8,6 +8,9 @@
 #include <stdint.h>
 #include <cstring>
 #include "dpc_bridge.h"
+#ifndef DEBUG_JIT
+#include "rsp_step.hpp"
+#endif
 
 #include "core/backend.h"
 
@@ -48,7 +51,7 @@ extern "C"
         for (auto& flag : s.cp2.flags) for (auto value : flag.e) *words++ = value;
         for (auto value : s.cp2.acc.e) *words++ = value;
         *words++ = uint16_t(s.cp2.div_out); *words++ = uint16_t(s.cp2.div_in);
-        *words++ = uint8_t(s.cp2.dp_flag);
+        *words++ = uint8_t(s.cp2.dp_flag) | (s.cp2.control_bus << 16);
     }
 
     void parallelRSPLoadState(const uint32_t* words)
@@ -63,6 +66,7 @@ extern "C"
         for (auto& flag : s.cp2.flags) for (auto& value : flag.e) value = uint16_t(*words++);
         for (auto& value : s.cp2.acc.e) value = uint16_t(*words++);
         s.cp2.div_out = int16_t(*words++); s.cp2.div_in = int16_t(*words++);
+        s.cp2.control_bus = *words >> 16;
         s.cp2.dp_flag = int8_t(*words++);
         s.dirty_blocks = ~0u;
         RSP::cpu.invalidate_imem();
@@ -106,6 +110,7 @@ extern "C"
 		auto &state = RSP::cpu.get_state();
 		state.cycles = 0;
 		state.dma_write_end = 0;
+		state.break_irq_delay_cycle = 0;
 	}
 
 	unsigned int native_rsp_execute(unsigned int cycles)
@@ -135,8 +140,21 @@ extern "C"
 #else
 			// Streaming microcode can compute indefinitely without a CP0 poll.
 			// Return at a basic-block boundary so CPU events and DMA can progress.
-			auto mode = RSP::cpu.run(RSP::cpu.cycle_timing_enabled() ? 32768 : UINT32_MAX);
+			// While a descriptor is active, return to the event queue at
+			// short block boundaries to publish DMA progress and IMEM writes.
+			const unsigned quantum = *RSP::rsp.SP_DMA_BUSY_REG ? 8 : 256;
+			auto mode = RSP::cpu.run(RSP::cpu.cycle_timing_enabled() ? quantum : UINT32_MAX);
 			if (mode == RSP::MODE_TIMESLICE) break;
+			/* An MTC0 self-halt takes effect after the next instruction
+			 * already in the pipeline. BREAK and SSTEP stop immediately. */
+			if (mode == RSP::MODE_CHECK_FLAGS && RSP::cpu.cycle_timing_enabled() &&
+			    (*RSP::rsp.SP_STATUS_REG & (SP_STATUS_HALT | SP_STATUS_SSTEP)) == SP_STATUS_HALT) {
+				auto &state = RSP::cpu.get_state();
+				*RSP::rsp.SP_STATUS_REG &= ~SP_STATUS_HALT;
+				state.cycle_limit = state.cycles + 1;
+				RSP::single_step(state, true);
+				break;
+			}
 #endif
 			if (mode == RSP::MODE_CHECK_FLAGS && (*RSP::cpu.get_state().cp0.irq & 1))
 				break;

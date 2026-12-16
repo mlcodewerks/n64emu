@@ -33,6 +33,14 @@ typedef enum sr_vi_register {
     SR_VI_REGISTER_COUNT
 } sr_vi_register;
 
+/* Input to the decoder for one DPC delivery. Buffered words are in host
+ * order and remain valid until sr_process_rdp_list returns. */
+typedef struct sr_dp_fetch {
+    const uint32_t *words;
+    int64_t clock;
+    bool end_of_list;
+} sr_dp_fetch;
+
 typedef struct sr_host_interface {
     /*
      * Internal resolution: 1 = native, 2 = a 2x2 sample grid per pixel. 0 means
@@ -58,6 +66,7 @@ typedef struct sr_host_interface {
     uint8_t *dmem;
     bool dmem_big_endian;
     uint32_t *dp_regs[SR_DP_REGISTER_COUNT];
+    const sr_dp_fetch *dp_fetch;
     uint32_t *vi_regs[SR_VI_REGISTER_COUNT];
     uint32_t *mi_intr_reg;
     void (*raise_mi_interrupt)(void *userdata);

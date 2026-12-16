@@ -4,10 +4,12 @@
 #include "device/rcp/rcp.h"
 #include "device/rdram.h"
 #include "memory_timing.h"
+#include "interrupt.h"
 #include "jit_runtime.h"
 #include <string.h>
 
 #include "device/rcp/rdp/rdp_core.h"
+#include "device/rcp/rsp/rsp_core.h"
 /* External service is specified in stock CPU clocks. A faster CPU waits
  * more of its own cycles for the same memory or RCP transaction. */
 static osal_force_inline unsigned r4300_bus_cycles(const struct r4300_core* r, unsigned clocks)
@@ -205,6 +207,7 @@ static inline int r4300_can_post_rdram_write(const struct r4300_core* r,
 
 static inline void r4300_dcache_writeback(struct r4300_core* r, uint32_t va)
 {
+    r->dcache_refill_end = 0;
     r4300_icache_fill_wait(r);
     r4300_write_buffer_drain(r);
     unsigned index = (va >> 4) & 511;
@@ -221,8 +224,96 @@ static inline void r4300_dcache_writeback(struct r4300_core* r, uint32_t va)
     r->dcache_tags[index] &= ~2u;
 }
 
+/* Bit 30 distinguishes a SysAD uncached grant from a line fill. Both
+ * use the saved RI row and completion time, but only fills allocate. */
+static inline unsigned r4300_icache_read_cycles(const struct r4300_core* r, uint32_t pa)
+{
+    unsigned cycles = r4300_icache_fill_cycles(r);
+    /* An instruction miss immediately following a SysAD read needs
+     * another address grant. A different row in the same bank also
+     * needs precharge and activation. Other banks can overlap this. */
+    if (!r->compat_issue_clock && (r->dcache_refill_row & R4300_UNCACHED_GRANT) &&
+        r->dcache_refill_end && 2 * r4300_cpu_clock(r) - r->dcache_refill_end <=
+            r4300_bus_cycles(r, R4300_ICACHE_GRANT_WINDOW)) {
+        unsigned changed = ((r->dcache_refill_row & 8191) >> 1) ^ ((pa & 0x1fffffff) >> 11);
+        if (changed < 512)
+            cycles += r4300_bus_cycles(r, R4300_ICACHE_HANDOFF_CYCLES +
+                (changed ? R4300_ICACHE_ROW_CYCLES : 0));
+    }
+    return cycles;
+}
+
+/* Approximate the RI grant for consecutive RDRAM line fills. A recent
+ * open row avoids the four RCP clocks to switch rows. Requests line up
+ * on the 62.5 MHz clock, so do not round every grant to a full CPU clock.
+ * Write allocation must also merge the store into the returned line. */
+static inline unsigned r4300_refill_cycles(struct r4300_core *r, uint32_t pa, int write,
+                                          int replacing_dirty)
+{
+    const unsigned scale = r4300_bus_cycles(r, 1);
+    const uint64_t now = r4300_cpu_clock(r) * 2;
+    const uint64_t elapsed = now - r->dcache_refill_end;
+    const unsigned rcp = 3 * scale;
+    const uint32_t row = (pa & 0x1fffffff) >> 10;
+    unsigned delay = R4300_DCACHE_FILL_CYCLES * 2 * scale;
+    if (row >= 8192 || r->compat_issue_clock) {
+        r->dcache_refill_end = 0;
+        return r->compat_issue_clock ? R4300_COMPAT_DCACHE_FILL_CYCLES * scale : delay / 2;
+    }
+    /* Keep the previous grant's row, cache index and direction together.
+     * Only back-to-back reads within one bank compete for its open page.
+     * Rewriting the same slot lets the next fill overlap the posted data. */
+    const uint32_t previous = r->dcache_refill_row;
+    const uint32_t last = previous & 8191;
+    const unsigned index = (pa >> 4) & 511;
+    const int dirty = previous >> 31;
+    const int recent = !(previous & R4300_UNCACHED_GRANT) && r->dcache_refill_end && elapsed <= 128 * scale;
+    const int conflict = recent && !write && !((last ^ row) >> 10) &&
+        (row - last + 1u > 2u) && elapsed <= 12 * scale;
+    unsigned phase = recent ? ((previous >> 23) & 7) : 0;
+    if (recent && (replacing_dirty || (!dirty && row - last + 1u <= 2u))) {
+        delay = (replacing_dirty || row == last ? 22 : 26) * rcp;
+        delay += (rcp - elapsed % rcp) % rcp;
+        if (replacing_dirty && dirty && ((previous >> 13) & 511) == index && !write) {
+            /* Alternating read/write phases overlap four or five RI clocks. */
+            phase += 4;
+            delay -= (phase >= 8 ? 5 : 4) * rcp;
+        } else if (!write && (previous & (1u << 22)) && !replacing_dirty && row == last) {
+            phase += 7;
+            if (phase >= 8) delay += 2 * scale;
+        } else if (replacing_dirty && !dirty && !write && elapsed <= 12 * scale) {
+            phase += 3;
+            if (phase >= 8) delay += rcp;
+        }
+    } else if (conflict) {
+        unsigned distance = row > last ? row - last : last - row;
+        delay += (distance > 64 ? 4 : 2) * scale;
+    } else if (!write && recent && dirty && !((last ^ row) >> 10)) {
+        delay += 2 * scale;
+    }
+    unsigned prev_index = (previous >> 13) & 511;
+    /* Reallocating the same invalidated line can reuse its open write
+     * address. Sequential stores still have to merge the returned data. */
+    if (write && !(recent && !dirty && row == last && prev_index == index))
+        delay += 3 * rcp;
+    if (recent && row != last && ((last ^ row) >> 10) == 0 &&
+        index != ((prev_index + 1) & 511)) {
+        /* Alternating source and destination rows in one bank: a write
+         * allocate needs the merge clock, and the next victim competes
+         * with the preceding writeback unless it reuses the same slot. */
+        if (write) delay += 2 * scale;
+        if (replacing_dirty && dirty && prev_index != index)
+            delay += 3 * rcp;
+    }
+    delay += 2 * scale * r4300_vi_bus_latency(r, pa, 1);
+    r->dcache_refill_row = row | (index << 13) | ((unsigned)conflict << 22) |
+        ((phase & 7) << 23);
+    r->dcache_refill_end = now + delay;
+    return (delay + 1) / 2;
+}
+
 static R4300_CACHE_NOINLINE void r4300_dcache_refill(struct r4300_core* r,
-                                                   uint32_t va, uint32_t pa)
+                                                   uint32_t va, uint32_t pa, int write)
 {
     unsigned index = (va >> 4) & 511;
 #ifndef N64EMU_USF
@@ -240,9 +331,7 @@ static R4300_CACHE_NOINLINE void r4300_dcache_refill(struct r4300_core* r,
     }
     r4300_icache_fill_wait(r);
     r4300_write_buffer_drain(r);
-    unsigned cycles = r->compat_issue_clock ? R4300_COMPAT_DCACHE_FILL_CYCLES :
-        R4300_DCACHE_FILL_CYCLES + r4300_vi_bus_latency(r, pa, 1);
-    cp0_step_cycles(&r->cp0, r4300_bus_cycles(r, cycles));
+    cp0_step_cycles(&r->cp0, r4300_refill_cycles(r, pa, write, (r->dcache_tags[index] & 3) == 3));
     uint32_t line = pa & 0x1ffffff0;
     const struct mem_handler* handler = mem_get_handler(r->mem, line);
     const struct rdram* ram = (const struct rdram*)handler->opaque;
@@ -255,20 +344,49 @@ static R4300_CACHE_NOINLINE void r4300_dcache_refill(struct r4300_core* r,
 #ifndef N64EMU_USF
     if (post_victim) {
         /* The replacement read completes before the dirty victim goes out.
-         * A 16-byte D-cache line occupies two doubleword FIFO entries. */
-        unsigned service = r4300_bus_cycles(r, R4300_DCACHE_WRITEBACK_CYCLES / 2);
-        for (unsigned i = 0; i < 4; i += 2)
-            r4300_write_buffer_post(r, service, victim + i * 4,
+         * A 16-byte D-cache line occupies two doubleword FIFO entries.
+         * A following clean read cannot reuse the incoming row after this
+         * direction change. Consecutive dirty fills overlap the switch. */
+        r->dcache_refill_row |= UINT32_C(0x80000000);
+        unsigned service = r4300_bus_cycles(r, write ? 32 : 37);
+        for (unsigned i = 0; i < 4; i += 2) {
+            r4300_write_buffer_post(r, (service + (i == 0)) / 2, victim + i * 4,
                 ((uint64_t)victim_words[i] << 32) | victim_words[i + 1], UINT64_MAX);
+            r->write_buffer_data[r->write_buffer_count - 1].cache_writeback = 1;
+        }
     }
 #endif
+}
+
+/* RI alternates CPU reads with parcels of an active SP transfer. A CPU
+ * grant delays subsequent parcels, never the one already in progress.
+ * DMEM and IMEM have different port turnaround. During scanout or raster
+ * work, part of the wait overlaps arbitration already charged elsewhere. */
+static inline unsigned r4300_sp_read_latency(struct r4300_core* r, uint32_t physical)
+{
+    struct rsp_core* sp = r->sp;
+    if (!sp || !sp->dma_cycles || r->compat_issue_clock ||
+        sp->dma_end_clock <= r->cp0.count_clock) return 0;
+    const unsigned imem = sp->fifo[0].memaddr & 0x1000;
+    const struct vi_controller* vi = r->vi;
+    const int raster = sp->dp && sp->dp->timing.deadline > r->cp0.count_clock;
+    const int scanout = vi && vi->regs[VI_H_START_REG] && r4300_vi_bus_latency(r, 0, 1);
+    const int same_bank = raster && !((physical ^ sp->dp->timing.fb_address) & 0x700000);
+    unsigned wait = imem ? (scanout ? 19 : 17) : raster ? (same_bank ? 14 : 30) : scanout ? 27 : 38;
+    unsigned grant = imem ? (scanout ? 22 : 17) : raster ? (same_bank ? 8 : 9) : scanout ? 9 : 10;
+    int64_t next = (sp->dma_next_quarters + 3) / 4;
+    if (next < sp->dma_end_clock) {
+        sp->dma_start_quarters += 4 * grant;
+        sp->dma_end_clock += grant;
+    }
+    return wait;
 }
 
 /* Return cacheability as well as charging the access, so callers do not repeat
  * the segment/config checks or mapped-address TLB scan. Keep the hit path
  * inline; the compiler can retain the larger refill/writeback paths as calls. */
-static osal_force_inline int r4300_data_access_cycles_explicit(struct r4300_core* r, uint32_t va,
-                                           uint32_t pa, int write, int cached)
+static osal_force_inline int r4300_data_access_cycles_width(struct r4300_core* r, uint32_t va,
+                                           uint32_t pa, int write, int cached, unsigned width)
 {
     uint32_t* tag;
     uint32_t key;
@@ -288,24 +406,94 @@ static osal_force_inline int r4300_data_access_cycles_explicit(struct r4300_core
         /* CEN64 fault.h: distinguish RCP's posted handoff from RAM reads. */
         uint32_t physical = pa & 0x1fffffff;
         unsigned cycles = R4300_UNCACHED_DATA_CYCLES;
+        unsigned overlap = 0;
+        unsigned row_turn = 0;
         /* RCP register transactions use SysAD without occupying RDRAM. */
-        if(physical<0x00800000)r4300_icache_fill_wait(r);
+        if (physical < 0x00800000) {
+            if (!write && (r->dcache_refill_row & R4300_UNCACHED_GRANT) &&
+                r->dcache_refill_end && !r->write_buffer_count &&
+                2 * r4300_cpu_clock(r) - r->dcache_refill_end <= r4300_bus_cycles(r, 12)) {
+                /* Consecutive reads in different 2 KiB rows on one
+                 * device pay a precharge and activate interval. */
+                unsigned changed = (r->dcache_refill_row ^ (physical >> 10)) & 8191;
+                if (changed >= 2 && changed < 1024) row_turn = width == 8 ? 7 : 9;
+            }
+            r->dcache_refill_end = 0;
+            r4300_icache_fill_wait(r);
+            /* RI can accept the address of a read before a posted write
+             * finishes. Turning around the same bank on a different page
+             * leaves less of the read setup hidden behind that write. */
+            if (!write && r->write_buffer_count) {
+                unsigned i = r->write_buffer_count - 1;
+                uint32_t diff = physical ^ r->write_buffer_data[i].address;
+                unsigned setup = !(diff & 0x700000) && (diff & 0xff800) ? 7 : 25;
+                uint64_t now = r4300_cpu_clock(r);
+                if (r->write_buffer_end[i] > now) {
+                    uint64_t left = r->write_buffer_end[i] - now;
+                    overlap = r4300_bus_cycles(r, setup);
+                    if (left < overlap) overlap = (unsigned)left;
+                }
+            }
+        }
         r4300_write_buffer_drain(r);
-        if (physical >= 0x04000000 && physical < 0x05000000)
+        if (physical >= 0x04000000 && physical < 0x05000000) {
+            uint64_t now = r4300_cpu_clock(r);
+            int post_vi = write && (physical >> 20) == 0x44;
+            unsigned handoff = r4300_bus_cycles(r, 6);
+            /* Two VI stores can be outstanding. A read or a different
+             * device waits for both, a store needs only one free slot. */
+            uint64_t ready = now + (post_vi ? handoff : 0);
+            if (r->vi_write_end > ready)
+                cp0_step_cycles(&r->cp0, (unsigned)(r->vi_write_end - ready));
             cycles = write ? R4300_RCP_WRITE_CYCLES : R4300_RCP_READ_CYCLES;
-        else if (!write && physical < 0x00800000)
-            cycles = R4300_UNCACHED_READ_CYCLES + r4300_refresh_latency(r) +
-                r4300_vi_bus_latency(r, physical, 0);
-        cp0_step_cycles(&r->cp0, r4300_bus_cycles(r, cycles));
+            if (physical < 0x04040000)
+                cycles = write ? (physical & 0x1000 ? 9 : 5) : 27;
+            else if (!write && (physical >> 20) == 0x43)
+                cycles = 11; /* MI is local to the CPU interface. */
+            else if (post_vi) {
+                r->vi_write_end = (r->vi_write_end > now ? r->vi_write_end : now) + handoff;
+                cycles = 0;
+            }
+            if (!post_vi) r->vi_write_end = 0;
+        } else if (!write && (physical & 0xfffff800u) == 0x1fc00000u) {
+            /* A serial read cannot start until the pending SI transfer
+             * releases the PIF bus. Event deadlines use COUNT ticks. */
+            const unsigned *end = get_event(&r->cp0.q, SI_INT);
+            if (end) {
+                uint32_t ticks = *end - r->cp0.regs[CP0_COUNT_REG];
+                if ((int32_t)ticks > 0)
+                    cp0_step_cycles(&r->cp0, r4300_bus_cycles(r, ticks * 2) - r->cp0.count_phase);
+            }
+            cycles = 1974 * 3 / 2;
+        } else if (!write && physical < 0x00800000) {
+            cycles = R4300_UNCACHED_READ_CYCLES + r4300_sp_read_latency(r, physical) +
+                r4300_refresh_latency(r) + r4300_vi_bus_latency(r, physical, 0);
+            if (!r->compat_issue_clock && r->vi)
+                cycles += row_turn + (width == 8 ? 2 : 0);
+        } else if (!write && (physical >> 20) == 0x3f && !r->compat_issue_clock) {
+            /* RDRAM device registers return on the memory bus. */
+            cycles = R4300_UNCACHED_READ_CYCLES + (width == 8);
+        }
+        cp0_step_cycles(&r->cp0, r4300_bus_cycles(r, cycles) - overlap);
+        if (!write && physical < 0x00800000 && !r->compat_issue_clock && r->vi) {
+            r->dcache_refill_row = R4300_UNCACHED_GRANT | (physical >> 10);
+            r->dcache_refill_end = 2 * r4300_cpu_clock(r);
+        }
         return 0;
     }
     tag = &r->dcache_tags[(va >> 4) & 511];
     key = (pa & 0x1ffff000) | 1;
     if ((*tag & ~2u) != key) {
-        r4300_dcache_refill(r, va, pa);
+        r4300_dcache_refill(r, va, pa, write);
     }
     if (write) *tag |= 2;
     return 1;
+}
+
+static osal_force_inline int r4300_data_access_cycles_explicit(struct r4300_core* r, uint32_t va,
+                                                              uint32_t pa, int write, int cached)
+{
+    return r4300_data_access_cycles_width(r, va, pa, write, cached, 4);
 }
 
 static osal_force_inline int r4300_data_access_cycles(struct r4300_core* r, uint32_t va,
@@ -388,10 +576,10 @@ static osal_force_inline unsigned int r4300_fetch_cycles_internal(struct r4300_c
                 r4300_icache_forward_writes(r, (va >> 5) & 511, pa);
             uint64_t start=r4300_cpu_clock(r);
             if(r->write_buffer_count&&start<r->write_buffer_end[r->write_buffer_count-1])start=r->write_buffer_end[r->write_buffer_count-1];
-            r->icache_fill_end=start+r4300_icache_fill_cycles(r);r->icache_fill_index=((va>>5)&511)+1;
+            r->icache_fill_end=start+r4300_icache_read_cycles(r, pa);r->icache_fill_index=((va>>5)&511)+1;
             return cycles;
         }
-        return cycles + r4300_icache_fill_cycles(r);
+        return cycles + r4300_icache_read_cycles(r, pa);
     }
     return cycles;
 }
@@ -407,6 +595,34 @@ static osal_force_inline void r4300_fetch_access_cycles(struct r4300_core* r, ui
 {
     unsigned int cycles = r4300_fetch_cycles(r, va);
     if (cycles) cp0_step_cycles(&r->cp0, cycles);
+}
+
+/* An index sweep posts whole lines to the four-entry write buffer. RI
+ * can stream successive writebacks without another read turnaround. */
+static R4300_CACHE_NOINLINE void r4300_index_writeback(struct r4300_core *r, uint32_t va)
+{
+#ifndef N64EMU_USF
+    unsigned index = (va >> 4) & 511;
+    uint32_t pa = (r->dcache_tags[index] & 0x1ffff000) | (va & 0xff0);
+    if (!r->compat_issue_clock && r4300_can_post_rdram_write(r, pa, 16)) {
+        const uint32_t *words = r->dcache_words[index];
+        r->dcache_refill_end = 0;
+        r4300_write_buffer_retire(r, r4300_cpu_clock(r));
+        unsigned setup = 7;
+        if (r->write_buffer_count) {
+            uint32_t prev = r->write_buffer_data[r->write_buffer_count - 1].address;
+            setup = ((pa ^ prev) & ~0x7ffu) ? 12 : 0;
+        }
+        r4300_write_buffer_post(r, r4300_bus_cycles(r, setup + 11), pa,
+            ((uint64_t)words[0] << 32) | words[1], UINT64_MAX);
+        r->write_buffer_data[r->write_buffer_count - 1].cache_writeback = 1;
+        r4300_write_buffer_post(r, r4300_bus_cycles(r, 10), pa + 8,
+            ((uint64_t)words[2] << 32) | words[3], UINT64_MAX);
+        r->write_buffer_data[r->write_buffer_count - 1].cache_writeback = 1;
+        return;
+    }
+#endif
+    r4300_dcache_writeback(r, va);
 }
 
 static inline void r4300_cache_operation(struct r4300_core* r, unsigned op,
@@ -432,7 +648,8 @@ static inline void r4300_cache_operation(struct r4300_core* r, unsigned op,
     case 0x00: *tag = key & ~1u; break;
     case 0x01:
         if (*tag & 1) {
-            if (*tag & 2) { r4300_dcache_writeback(r, va); *tag |= 2; }
+            if (!r->compat_issue_clock) cp0_step_cycles(&r->cp0, 2);
+            if (*tag & 2) { r4300_index_writeback(r, va); *tag |= 2; }
             *tag = (key & ~1u) | (*tag & 2);
         }
         break;

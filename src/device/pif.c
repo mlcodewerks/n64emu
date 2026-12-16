@@ -529,13 +529,12 @@ void write_pif_mem(void* opaque, uint32_t address, uint32_t value, uint32_t mask
         pif->si->regs[SI_STATUS_REG] |= SI_STATUS_DMA_ERROR;
         return;
     }
+    /* SI has no second write slot, including the low word of SD. */
+    if (pif->si->regs[SI_STATUS_REG] & SI_STATUS_IO_BUSY) return;
+
     /* PIF RAM receives the complete shifted CPU bus word, including SB/SH. */
     *(uint32_t*)(&pif->base[addr]) = fromhl(value);
     si_latch_pif_io(pif->si, addr, value);
-
-    /* CPU word writes share one outstanding PIF processing event. Keep every
-     * word of a command while avoiding duplicate SI completion events. */
-    if (pif->si->regs[SI_STATUS_REG] & SI_STATUS_IO_BUSY) return;
 
     pif->si->dma_dir = SI_DMA_WRITE;
 
@@ -551,6 +550,7 @@ void process_pif_ram(struct pif* pif)
     uint8_t clrmask = 0x00;
     size_t k;
 
+    if (pif->si) pif->si->cic_challenge = (flags & 2) != 0;
     if (flags == 0) {
 #ifdef DEBUG_PIF
         core_log(CORE_LOG_INFO, "PIF process pif ram status=0x00");

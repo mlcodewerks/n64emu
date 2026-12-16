@@ -90,6 +90,14 @@ static osal_force_inline int interp_address_valid(struct r4300_core *r, uint64_t
     return r4300_address_valid(r, address, w);
 }
 
+static osal_force_inline void r4300_raise_watch(struct r4300_core *r)
+{
+    r->watch_pending = false;
+    r->cp0.regs[CP0_CAUSE_REG] = (r->cp0.regs[CP0_CAUSE_REG] &
+        ~UINT32_C(0x3000007c)) | CP0_CAUSE_EXCCODE_WATCH;
+    exception_general(r);
+}
+
 static osal_force_inline int interp_resolve_address(struct r4300_core *r,
     uint64_t effective, int w, uint32_t *physical, int *cached)
 {
@@ -98,18 +106,32 @@ static osal_force_inline int interp_resolve_address(struct r4300_core *r,
         if (!(r->cp0.regs[CP0_CAUSE_REG] & CP0_CAUSE_BD)) r->cp0.regs[CP0_EPC_REG] -= 4;
         return 0;
     }
-    if (INTERP_MEM_UNLIKELY(effective != (uint64_t)(int64_t)(int32_t)effective))
-        return r4300_translate_address64(r, effective, w, physical, cached);
-    uint32_t address = (uint32_t)effective;
-    if (INTERP_MEM_UNLIKELY((address & UINT32_C(0xc0000000)) != UINT32_C(0x80000000))) {
-        *physical = interp_translate_address(r, address, w);
-        if (!*physical) return 0;
-    } else *physical = address;
-    *physical &= UINT32_C(0x1fffffff);
-    /* With cache timing disabled, only RCP register reads distinguish a
-     * cached mapping. RAM and cartridge reads use the same access either way. */
-    *cached = !w && !r->cache_timing && (*physical - UINT32_C(0x04000000)) >= UINT32_C(0x01000000) ?
-        0 : r4300_access_cached(r, address);
+    if (INTERP_MEM_UNLIKELY(effective != (uint64_t)(int64_t)(int32_t)effective)) {
+        if (!r4300_translate_address64(r, effective, w, physical, cached)) return 0;
+    } else {
+        uint32_t address = (uint32_t)effective;
+        if (INTERP_MEM_UNLIKELY((address & UINT32_C(0xc0000000)) != UINT32_C(0x80000000))) {
+            *physical = interp_translate_address(r, address, w);
+            if (!*physical) return 0;
+        } else *physical = address;
+        *physical &= UINT32_C(0x1fffffff);
+        /* Only RCP register reads distinguish cached mappings in Off mode. */
+        *cached = !w && !r->cache_timing && (*physical - UINT32_C(0x04000000)) >= UINT32_C(0x01000000) ?
+            0 : r4300_access_cached(r, address);
+    }
+    /* WatchLo compares a physical doubleword before any memory side effect.
+     * During EXL/ERL the access completes and the exception is deferred. */
+    const uint32_t watch = r->cp0.regs[CP0_WATCHLO_REG];
+    if (INTERP_MEM_UNLIKELY((watch & (w ? 1u : 2u)) &&
+        !((watch ^ *physical) & ~7u) && !r->cp0.regs[CP0_WATCHHI_REG])) {
+        if (r->cp0.regs[CP0_STATUS_REG] & (CP0_STATUS_EXL | CP0_STATUS_ERL))
+            r->watch_pending = true;
+        else {
+            r->instruction_pc.addr -= 4;
+            r4300_raise_watch(r);
+            return 0;
+        }
+    }
     return 1;
 }
 
@@ -181,14 +203,16 @@ static osal_force_inline int interp_read_aligned_dword(struct r4300_core* r4300,
     int cached;
     const uint32_t virtual_address = (uint32_t)effective;
     if (!interp_resolve_address(r4300, effective, 0, &address, &cached)) return 0;
+    /* LDL/LDR faults report the original effective address in BadVAddr.
+     * Align the doubleword only after translation and watch checks. */
+    address &= ~UINT32_C(7);
     uint32_t w0, w1;
 
-    if (r4300_data_access_cycles_explicit(r4300, virtual_address, address, 0, cached)) {
+    if (r4300_data_access_cycles_width(r4300, virtual_address, address, 0, cached, 8)) {
         uint32_t* words = r4300->dcache_words[(virtual_address >> 4) & 511];
         *value = ((uint64_t)words[(address >> 2) & 3] << 32) | words[((address >> 2) & 3) + 1];
         return 1;
     }
-    address &= ~UINT32_C(3);
     const struct mem_handler* handler = &r4300->mem->handlers[address >> 16];
     interp_mem_read32(handler, address + 0, &w0);
     interp_mem_read32(handler, address + 4, &w1);
@@ -208,6 +232,17 @@ static osal_force_inline int interp_post_rdram_write(struct r4300_core* r,
 
     unsigned cycles = r->cache_timing ? R4300_UNCACHED_DATA_CYCLES :
         r4300_off_ram_cycles(r->fast_memory_timing);
+    /* Consecutive full doublewords in the same open row can stream
+     * after one address phase. A masked store or a dirty cache eviction
+     * still requires the normal read/modify/write service. */
+    if (r->cache_timing && mask == UINT64_MAX && (address & 2047) && r->write_buffer_count) {
+        unsigned last = r->write_buffer_count - 1;
+        const struct r4300_buffered_write* prev = &r->write_buffer_data[last];
+        if (prev->address + 8 == address && !prev->cache_writeback &&
+            prev->mask[0] == UINT32_MAX && prev->mask[1] == UINT32_MAX &&
+            r->write_buffer_end[last] > r4300_cpu_clock(r))
+            cycles = 18;
+    }
     r4300_write_buffer_post(r, r4300_bus_cycles(r, cycles), address, value, mask);
     return 1;
 #endif
@@ -275,8 +310,11 @@ static osal_force_inline int interp_write_aligned_dword(struct r4300_core* r4300
     if (!cached &&
         interp_mi_repeat(r4300, address, value)) return 1;
     interp_mem_write32(handler, address + 0, (uint32_t)(value >> 32), (uint32_t)(mask >> 32));
-    /* SP memory accepts only the first word of a CPU doubleword store. */
-    if((address&UINT32_C(0xffffe000))==UINT32_C(0x04000000))return 1;
+    /* SP memory and the PI cart latch accept only the first word of SD. */
+    if ((address & UINT32_C(0xffffe000)) == UINT32_C(0x04000000) ||
+        (address >= UINT32_C(0x10000000) && address < UINT32_C(0x1fc00000)) ||
+        (address >= UINT32_C(0x1fd00000) && address <= UINT32_C(0x1fffffff)))
+        return 1;
     interp_mem_write32(handler, address + 4, (uint32_t)value, (uint32_t)mask);
     return 1;
 }

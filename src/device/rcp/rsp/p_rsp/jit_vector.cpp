@@ -605,6 +605,18 @@ void Emitter::emit_vector_program(VectorProgram &p)
 
 void Emitter::vector_transfer(unsigned op,unsigned scalar,unsigned vector,unsigned element)
 {
+    constexpr unsigned bus = offsetof(CPUState,cp2) + offsetof(CP2,control_bus);
+    if (op == 6) {
+        stxi_i(bus, JIT_V0, scalar);
+        if ((vector & 3) == 3) return;
+    } else if (op == 2 && (vector & 3) == 3) {
+        // CFC2 of the undriven selector samples the last control transfer.
+        constexpr unsigned shift = sizeof(HostWord) * 8 - 16;
+        ldxi_i(scalar, JIT_V0, bus);
+        lshi(scalar, scalar, shift);
+        rshi(scalar, scalar, shift);
+        return;
+    }
 #ifdef N64EMU_RSP_JIT32
 #include "jit_vector32_transfer.inc"
 #else
@@ -651,6 +663,7 @@ void Emitter::vector_transfer(unsigned op,unsigned scalar,unsigned vector,unsign
     }
 #endif
 #endif
+    if (op == 2) stxi_i(bus, JIT_V0, scalar);
 }
 
 void Emitter::vector_scalar(unsigned op,unsigned vd,unsigned vs,unsigned vt,unsigned e)

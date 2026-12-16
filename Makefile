@@ -77,6 +77,7 @@ endif
 # Platform aliases select the architecture before compiler/backend detection.
 # Prefer an installed MSYS2 toolchain, with the usual cross prefix elsewhere.
 # Explicit compiler and CROSS_COMPILE overrides retain their normal precedence.
+WIN64_BIN := $(dir $(firstword $(wildcard /mingw64/bin/gcc.exe /ucrt64/bin/gcc.exe)))
 ifeq ($(platform),win32)
 override platform := win
 override ARCH := x86
@@ -85,8 +86,16 @@ WINDOWS_TOOLCHAIN_BIN := $(dir $(CROSS_COMPILE))
 else ifeq ($(platform),win64)
 override platform := win
 override ARCH := x86_64
-CROSS_COMPILE ?= $(if $(wildcard /mingw64/bin/gcc.exe),/mingw64/bin/,x86_64-w64-mingw32-)
+CROSS_COMPILE ?= $(or $(WIN64_BIN),x86_64-w64-mingw32-)
 WINDOWS_TOOLCHAIN_BIN := $(dir $(CROSS_COMPILE))
+else ifeq ($(platform),win)
+# Plain make in the MSYS shell may have only /usr/bin on PATH.
+ifneq (,$(filter x86_64 amd64,$(or $(ARCH),$(shell uname -m))))
+ifeq ($(shell command -v $(CC) 2>/dev/null),)
+CROSS_COMPILE ?= $(WIN64_BIN)
+WINDOWS_TOOLCHAIN_BIN := $(dir $(CROSS_COMPILE))
+endif
+endif
 else ifeq ($(platform),linux-i686)
 override platform := unix
 override ARCH := x86
@@ -169,11 +178,6 @@ TARGET_NAME := n64emu
 CC_AS ?= $(CC)
 NASM  ?= nasm
 
-GIT_VERSION ?= " $(shell git rev-parse --short HEAD || echo unknown)"
-ifneq ($(GIT_VERSION)," unknown")
-	COREFLAGS += -DGIT_VERSION=\"$(GIT_VERSION)\"
-endif
-
 ifneq ($(CORE_NAME),)
 	COREFLAGS += -DCORE_NAME=\""$(CORE_NAME)"\"
 endif
@@ -247,7 +251,6 @@ else ifeq ($(platform),win)
    HAVE_THR_AL = 1
    LLE = 1
    COREFLAGS += -DOS_WINDOWS -DMINGW -DUNICODE
-   CXXFLAGS += -fpermissive
 else
 $(error Unsupported platform "$(platform)"; use win32, win64, win, unix, linux-i686, linux-x86_64, rpi4 or rpi5)
 endif
@@ -356,10 +359,6 @@ CFLAGS      += $(CPUOPTS) $(COREFLAGS) $(INCFLAGS) $(PLATCFLAGS) $(fpic) $(CPUFL
 
 $(CORE_DIR)/src/device/r4300/cpu_ops.o $(CORE_DIR)/src/device/r4300/jit_runtime.o: CFLAGS += -O3
 
-N64EMU_VERSION_FILE := $(CORE_DIR)/VERSION
-$(CORE_DIR)/src/core/runtime.o: $(N64EMU_VERSION_FILE)
-$(CORE_DIR)/src/core/runtime.o: private override CPPFLAGS += -DN64EMU_VERSION='"$(strip $(file <$(N64EMU_VERSION_FILE)))"'
-
 # Keep precise host operations behind an integer ABI; dispatch and guest checks use fast-math.
 $(CORE_DIR)/src/device/r4300/cpu_ops.o: CFLAGS += -ffast-math
 $(CORE_DIR)/src/device/r4300/fpu_native.o: CFLAGS += -O3 -fno-fast-math -fno-math-errno -frounding-math -ffp-contract=off
@@ -368,7 +367,6 @@ LDFLAGS += -lpthread
 
 LDFLAGS += $(fpic) $(CPUOPTS) $(PLATCFLAGS) $(CPUFLAGS)
 
--include $(OBJECTS:.o=.d)
 all: $(TARGET)
 
 # Convenience targets use the same platform settings as explicit builds.
@@ -406,6 +404,7 @@ endif
 
 ifneq ($(N64EMUJIT_DIR),)
 $(N64EMUJIT_SOURCE:.cpp=.o): CXXFLAGS += -O3
+$(N64EMUJIT_DIR)/n64emujit_x64.o $(N64EMUJIT_DIR)/n64emujit_arm64.o: $(N64EMUJIT_DIR)/icache_grant.inc
 $(N64EMUJIT_DIR)/n64emujit_x64.o: $(wildcard $(N64EMUJIT_DIR)/x64/*.inc) $(N64EMUJIT_DIR)/x64/assem_x64.h $(N64EMUJIT_DIR)/x64/xbyak_emit.h $(N64EMUJIT_DIR)/n64emujit.h $(N64EMUJIT_DIR)/code_write_scope.h
 $(N64EMUJIT_DIR)/n64emujit_arm64.o: $(wildcard $(N64EMUJIT_DIR)/arm64/*.inc) $(N64EMUJIT_DIR)/arm64/xbyak_emit.h $(N64EMUJIT_DIR)/n64emujit.h $(N64EMUJIT_DIR)/code_write_scope.h
 $(N64EMUJIT_DIR)/n64emujit_x86.o $(N64EMUJIT_DIR)/n64emujit_arm32.o: $(wildcard $(N64EMUJIT_DIR)/pair32/*.inc) $(CORE_DIR)/src/jit32/assembler.hpp $(N64EMUJIT_DIR)/n64emujit.h $(N64EMUJIT_DIR)/code_write_scope.h
@@ -419,9 +418,7 @@ endif
 -include $(OBJECTS:.o=.d)
 
 clean:
-	find -name "*.o" -type f -delete
-	find -name "*.d" -type f -delete
-	rm -f $(TARGET)
+	$(RM) $(OBJECTS) $(OBJECTS:.o=.d) $(TARGET)
 
 .PHONY: clean
 endif # core build (test-only invocations use tests/unit.mk)

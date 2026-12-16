@@ -95,13 +95,16 @@ static sr_result load_lines(tmem_state *tmem, const sr_memory *memory,
     const uint32_t last_line = block ? first_line : cmd->decoded.load.th >> 2u;
     if (!memory->rdram) return SR_ERROR_INVALID_ARGUMENT;
 
-    /* A 4bpp source takes four texels a step but moves the source on by one
-     * byte, and every step reads the dword it starts in rotated to that byte.
+    /* A 4bpp LoadTile advances by a byte per texel. Each step reads
+     * the same aligned doubleword rotated to that byte. LoadBlock uses
+     * a different horizontal counter and advances four texels at once.
      * A multi-line TLUT loads each line over the same rows. */
     const bool nibble_source = size == RDP_SIZE_4BPP;
     const bool entry_steps = tlut && size == RDP_SIZE_16BPP;
     const uint32_t step_bytes = entry_steps ? 2u : nibble_source ? 1u : 8u;
-    const uint32_t step_texels = entry_steps ? 1u : nibble_source ? 4u : 16u >> size;
+    const bool nibble_tile = nibble_source && cmd->id == RDP_CMD_LOAD_TILE;
+    const uint32_t source_shift = nibble_tile ? 1u : size;
+    const uint32_t step_texels = entry_steps || nibble_tile ? 1u : nibble_source ? 4u : 16u >> size;
     const int32_t step_s = (block ? 0x80 : 0x200) >> size;
     /* DxT is 1.11 lines per step; T holds it in 1/256ths of a 10.5 unit. */
     const int32_t step_t = block ? (int32_t)cmd->decoded.load.dxt : 0;
@@ -140,12 +143,19 @@ static sr_result load_lines(tmem_state *tmem, const sr_memory *memory,
     if (whole_words) {
         for (uint32_t line = first_line; line <= last_line; line++) {
             uint32_t source = state->texture_image.address +
-                (((line * state->texture_image.width + first_texel) << size) >> 1);
+                (((line * state->texture_image.width + first_texel) << source_shift) >> 1);
             uint32_t accumulated = 0;
             for (uint32_t step = 0; step < steps; step++, source += step_bytes) {
                 const uint32_t t = (line - first_line) + (accumulated >> 11);
+                /* The last 13 doublewords of an unsynchronized RGBA16
+                 * upload still use the live destination. Keep source and
+                 * DXT progression, including odd-row halfword ordering. */
+                uint32_t base = base_words;
+                if (block && size == RDP_SIZE_16BPP && cmd->decoded.load.redirected_base &&
+                    steps - step <= 13)
+                    base = cmd->decoded.load.redirected_base - 1;
                 const uint32_t word =
-                    (((line_words * t) & 0x1ffu) + base_words + step) & 0x1ffu;
+                    (((line_words * t) & 0x1ffu) + base + step) & 0x1ffu;
                 const uint64_t data = tlut
                     ? (((uint64_t)load_read_u8(memory, source) << 8) |
                        load_read_u8(memory, source + 1u)) * 0x0001000100010001ull
@@ -163,7 +173,7 @@ static sr_result load_lines(tmem_state *tmem, const sr_memory *memory,
     for (uint32_t line = first_line; line <= last_line; line++) {
         const int32_t t_line = t_origin + (int32_t)(line - first_line) * 32;
         uint32_t source = state->texture_image.address +
-            (((line * state->texture_image.width + first_texel) << size) >> 1);
+            (((line * state->texture_image.width + first_texel) << source_shift) >> 1);
 
         for (uint32_t step = 0; step < steps; step++, source += step_bytes) {
             const int32_t s = ((int32_t)(int16_t)(s_origin +

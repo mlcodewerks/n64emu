@@ -208,7 +208,7 @@ static bool fp_delay_zero_opcode(uint32_t instruction)
 static int native_opcode(enum r4300_opcode op)
 {
     switch (op) {
-    case R4300_OP_NOP: case R4300_OP_SYNC:
+    case R4300_OP_NOP:
     case R4300_OP_ADDIU: case R4300_OP_DADDIU: case R4300_OP_ADDU: case R4300_OP_DADDU:
     case R4300_OP_SUBU: case R4300_OP_DSUBU: case R4300_OP_LUI:
     case R4300_OP_AND: case R4300_OP_ANDI: case R4300_OP_OR: case R4300_OP_ORI:
@@ -234,7 +234,7 @@ static void emit_native(uint32_t instruction, enum r4300_opcode op)
     unsigned rd = (instruction >> 11) & 31, sa = (instruction >> 6) & 31;
     unsigned destination = rd;
     int word = 0;
-    if (op == R4300_OP_NOP || op == R4300_OP_SYNC) return;
+    if (op == R4300_OP_NOP) return;
     if (fp_delay_zero_opcode(instruction)) {
         unsigned fd=(instruction>>6)&31;
         emit_mem(0x8b,1,RDX,RSP,-1,0,40);
@@ -463,6 +463,10 @@ static void emit_prefetched_transfer(uint32_t instruction,unsigned index,unsigne
     emit_region_commit_native(config,index,0,0);patch_jump(free_fetch,out);
     emit_movimm(1,R13);
     emit_mem(0x8b,1,RAX,R12,-1,0,offsetof(struct r4300_core,pipeline_load_mask));
+    if (op == R4300_OP_MFC1 || op == R4300_OP_DMFC1) {
+        emit_mem(0x8b,1,RDX,R12,-1,0,offsetof(struct r4300_core,pipeline_fpu_result_mask));
+        emit_reg_op(0x09,RDX,RAX,1);
+    }
     emit_mov64(RAX,RDX);emit_shift_reg(RDX,5,32,1);
     emit_reg_op(0x85,RDX,RDX,0);auto *fpr_history=emit_jump(5);
     emit_imm_op(4,RAX,rt?(UINT32_C(1)<<rt):0,0);auto *selected=emit_b();
@@ -1046,6 +1050,6 @@ extern "C" unsigned n64emujit_test_resume_guard(struct r4300_core* r,
 #ifdef N64EMUJIT_GUARD_TEST
 extern "C" void n64emujit_debug_boundary(struct n64emujit* s,unsigned wrap)
 {
-    s->used=wrap?CODE_BYTES:SEGMENT_BYTES;
+    s->used = wrap ? (unsigned)CODE_BYTES : (unsigned)SEGMENT_BYTES;
 }
 #endif

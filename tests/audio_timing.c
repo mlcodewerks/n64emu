@@ -48,13 +48,14 @@ static void check_hour(resampler_simd_mask_t mask)
 {
     struct vi_controller vi = {0};
     struct ai_controller ai = {0};
-    const uint64_t count_hz = 46875000, divider = 2213;
+    const uint64_t count_hz = 46875000, divider = 2214;
     const uint64_t end = 3600 * count_hz;
     uint64_t ticks = 0, consumed = 0;
     static const int16_t silence[512 * 2] = {0};
     vi.clock = 48681812;
     ai.vi = &vi;
-    ai.regs[AI_DACRATE_REG] = divider - 1;
+    ai.regs[AI_DACRATE_REG] = 2212; /* even setting shares the next odd period */
+    assert(ai_dac_period(ai.regs[AI_DACRATE_REG]) == divider);
     simd = mask;
     reset_audio_timeline_libretro(&ai);
     delivered = 0;

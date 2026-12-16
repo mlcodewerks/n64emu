@@ -148,6 +148,7 @@ typedef struct rdp_rect_cmd {
 typedef struct rdp_load_cmd {
     uint8_t tile_index;
     uint16_t sl, tl, sh;
+    uint16_t redirected_base; /* TMEM qword plus one, zero for an unmodified tile. */
     union {
         uint16_t th;
         uint16_t dxt;

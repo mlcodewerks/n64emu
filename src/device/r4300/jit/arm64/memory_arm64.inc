@@ -76,7 +76,7 @@ static void emit_icache_prefetch_native(const struct n64emujit_config* config,un
     emit_mem(0x8b,1,T2,STATE,T1,3,offsetof(struct r4300_core,write_buffer_end));
     emit_reg_op(0x39,T2,T0,1);auto *later=emit_jump(3);
     emit_mov64(T2,T0);patch_jump(later,out);patch_jump(empty,out);
-    emit_icache_fill_cycles(T0,unissued);emit_mem(0x89,1,T0,STATE,-1,0,offsetof(struct r4300_core,icache_fill_end));
+    emit_icache_fill_cycles(config, T0, unissued, index);emit_mem(0x89,1,T0,STATE,-1,0,offsetof(struct r4300_core,icache_fill_end));
     if(index==UINT32_MAX){
         emit_mov(TARGET,T2);emit_shift_reg(T2,5,5,0);emit_imm_op(4,T2,511,0);emit_addimm(T2,1,T2);
         emit_mem(0x89,0,T2,STATE,-1,0,offsetof(struct r4300_core,icache_fill_index));
@@ -235,7 +235,7 @@ static void emit_fetch_native(const struct n64emujit_config* config, unsigned in
         JIT(add(assembler->sp,assembler->sp,16));patch_jump(plain,out);
         emit_state_imm(tag, key, 0);
         if(future&&!config->compat_issue_clock)emit_icache_prefetch_native(config,defer_base?0:cycles,(fetch_pc>>5)&511);
-        else emit_icache_fill_cycles(CLOCKS,defer_base?0:cycles);
+        else emit_icache_fill_cycles(config, CLOCKS, defer_base ? 0 : cycles, (fetch_pc >> 5) & 511);
         patch_jump(hit, out);
     }
     if(defer_base){

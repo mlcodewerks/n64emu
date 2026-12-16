@@ -26,13 +26,8 @@ static unsigned char* emit_branch_native(uint32_t instruction, uint32_t pc)
     unsigned char* annul = NULL;
     unsigned rs = (instruction >> 21) & 31, rt = (instruction >> 16) & 31;
     unsigned link = op == R4300_OP_JAL || regimm_link ? 31 : op == R4300_OP_JALR ? (instruction >> 11) & 31 : 0;
-    /* Match the precise handlers when r31 is also the condition source.
-     * BGEZAL samples before linking; the other REGIMM link forms sample
-     * after linking. Likely branches write the link even when annulled. */
-    if (regimm_link && op != R4300_OP_BGEZAL) {
-        regcache_constant(31,uint64_t(int64_t(int32_t(pc+8))));
-        link = 0;
-    }
+    /* Compare the incoming source before publishing the unconditional
+     * link, even when a REGIMM branch uses r31 as its source. */
     if (op == R4300_OP_J || op == R4300_OP_JAL)
         emit_movimm(((pc + 4) & UINT32_C(0xf0000000)) | ((instruction & UINT32_C(0x03ffffff)) << 2), TARGET);
     else if (op == R4300_OP_JR || op == R4300_OP_JALR) emit_state_load(gpr_offset(rs), TARGET);

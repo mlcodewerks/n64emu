@@ -156,6 +156,7 @@ struct r4300_core
         uint32_t address;
         uint32_t data[2];
         uint32_t mask[2];
+        unsigned cache_writeback;
     } write_buffer_data[4];
     unsigned int write_buffer_count;
     unsigned int write_buffer_pending;
@@ -170,10 +171,18 @@ struct r4300_core
     uint64_t irq_writeback_deadline;
     uint32_t irq_writeback_pending;
     bool mmio_changed_gpr;
+    bool watch_pending;
     uint64_t icache_fill_end;
     uint32_t icache_fill_index; /* Cache index plus one; zero means no fill. */
     unsigned fast_memory_timing; /* R4300_RAM_* sampled at the start of a CPU slice. */
     struct vi_controller* vi;
+    struct rsp_core* sp;
+    uint64_t dcache_refill_end; /* half CPU clocks, including the last RI phase */
+    /* Saved RI grant state. Bits 0..12 select a 1 KiB region, 13..21
+     * identify the cache line, 22 records a row conflict, 23..25 carry
+     * fractional service time and 31 marks an outstanding writeback. */
+    uint32_t dcache_refill_row;
+    uint64_t vi_write_end;
 };
 
 static osal_force_inline void r4300_pipeline_reset(struct r4300_core* r)

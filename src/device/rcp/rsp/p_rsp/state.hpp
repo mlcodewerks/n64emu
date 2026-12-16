@@ -112,6 +112,7 @@ struct alignas(64) CP2
 	int16_t div_out;
 	int16_t div_in;
 	int8_t dp_flag;
+	uint32_t control_bus;
 };
 
 struct CPUState
@@ -134,6 +135,8 @@ struct CPUState
 	uint32_t cycle_limit = UINT32_MAX; // Host scheduling boundary; not architectural state.
 	uint32_t dma_write_end = 0; // Exclusive RDRAM end of the preceding DMEM write in this slice.
 	uint32_t dma_write_cycle = 0;
+	uint32_t break_irq_delay_cycle = 0;
+	uint32_t break_irq_previous = 0;
 };
 
 enum ReturnMode

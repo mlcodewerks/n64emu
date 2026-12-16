@@ -57,7 +57,8 @@ enum { DP_DMA_PROGRESS_OFFSET = SP_DMA_PROGRESS_OFFSET + 36, DP_DMA_PROGRESS_TAG
 enum { VI_LINE_STATE_OFFSET = DP_DMA_PROGRESS_OFFSET + 36 + 32 * sizeof(int64_t),
        VI_LINE_STATE_TAG = 0x56494c4e };
 enum { RCP_TEST_STATE_OFFSET = VI_LINE_STATE_OFFSET + 12, RCP_TEST_STATE_TAG = 0x52435453 };
-_Static_assert(RCP_TEST_STATE_OFFSET + 36 + 2 * sizeof(struct rcp_span_buffer) <= 20480,
+enum { REFILL_STATE_TAG = 0x5245464c };
+_Static_assert(RCP_TEST_STATE_OFFSET + 36 + 2 * sizeof(struct rcp_span_buffer) + 44 <= 20480,
     "RCP state exceeds its reserved area");
 enum { RDP_ALPHA_STATE_TAG = 0x5244414cu };
 
@@ -938,6 +939,12 @@ int core_state_load(struct device* dev, const void *data)
     dev->dp.dps_regs[DPS_TEST_MODE_REG] &= 3;
     dev->dp.dps_regs[DPS_BUFTEST_ADDR_REG] &= 0x7f;
     curr = data_0001_0200 + RCP_TEST_STATE_OFFSET;
+    dev->r4300.dcache_refill_end = 0;
+    dev->r4300.dcache_refill_row = 0;
+    dev->r4300.vi_write_end = 0;
+    dev->si.read_beat = 0;
+    dev->si.read_end_clock = 0;
+    dev->sp.imem_write_end = 0;
     if (version >= 0x00011a00 && GETDATA(curr, uint32_t) == RCP_TEST_STATE_TAG) {
         dev->si.regs[SI_IO_WRITE_REG] = GETDATA(curr, uint32_t);
         dev->vi.test_addr = GETDATA(curr, uint32_t) & 0x7f;
@@ -947,6 +954,15 @@ int core_state_load(struct device* dev, const void *data)
         dev->dp.tmem_test.pending = GETDATA(curr, uint32_t) & 0x7fc;
         COPYARRAY(&dev->dp.span_test, curr, uint32_t, sizeof(dev->dp.span_test) / sizeof(uint32_t));
         COPYARRAY(&dev->vi.span_test, curr, uint32_t, sizeof(dev->vi.span_test) / sizeof(uint32_t));
+        if (GETDATA(curr, uint32_t) == REFILL_STATE_TAG) {
+            dev->r4300.dcache_refill_row = GETDATA(curr, uint32_t);
+            COPYARRAY(&dev->r4300.dcache_refill_end, curr, uint64_t, 1);
+            COPYARRAY(&dev->r4300.vi_write_end, curr, uint64_t, 1);
+            unsigned beat = GETDATA(curr, uint32_t);
+            dev->si.read_beat = beat <= 9 ? beat : 0;
+            COPYARRAY(&dev->si.read_end_clock, curr, uint64_t, 1);
+            COPYARRAY(&dev->sp.imem_write_end, curr, int64_t, 1);
+        }
     }
 #ifdef __LIBRETRO__
     n64video_load_noise(data_0001_0200 + 20480);
@@ -1000,6 +1016,8 @@ int core_state_load(struct device* dev, const void *data)
     dev->pi.short_dma_clock = GETDATA(curr, uint32_t) == PI_SHORT_DMA_STATE_TAG ? short_dma_clock : 0;
     curr = data_0001_0200 + DMA_STATE_OFFSET;
     const uint32_t dma_state = GETDATA(curr, uint32_t);
+    dev->si.cic_challenge = (dev->si.dma_dir & 0x80) != 0;
+    dev->si.dma_dir &= 0x7f;
     dev->si.dma_dram_addr = dev->si.regs[SI_DRAM_ADDR_REG] & 0xfffff8;
     dev->pi.pending_dma = PI_NO_DMA;
     dev->pi.write_length_lane = 0;
@@ -1066,22 +1084,27 @@ int core_state_load(struct device* dev, const void *data)
     dev->dp.dma_xbus = dev->dp.dpc_regs[DPC_STATUS_REG] & DPC_STATUS_XBUS_DMEM_DMA;
     dev->dp.dma_quarters = 0;
     dev->dp.command_count = dev->dp.command_decoded = 0;
+    dev->dp.command_held = dev->dp.command_stopped = 0;
+    dev->dp.command_source = NULL;
     dev->dp.timing.observe_fetch = NULL;
     curr = data_0001_0200 + DP_DMA_PROGRESS_OFFSET;
     if (version >= 0x00011a00 && GETDATA(curr, uint32_t) == DP_DMA_PROGRESS_TAG) {
         uint32_t end = GETDATA(curr, uint32_t) & 0xfffff8;
         unsigned beats = GETDATA(curr, uint32_t);
         uint32_t xbus = GETDATA(curr, uint32_t) & DPC_STATUS_XBUS_DMEM_DMA;
-        uint32_t from_rsp = GETDATA(curr, uint32_t) != 0;
+        uint32_t flags = GETDATA(curr, uint32_t);
+        unsigned held = flags >> 2;
         int64_t quarters = GETDATA(curr, int64_t);
         unsigned count = GETDATA(curr, uint32_t);
         unsigned decoded = GETDATA(curr, uint32_t);
-        if (beats <= 10 && count <= 32 && decoded <= count && count - decoded < 22 &&
+        if (beats <= 10 && count <= 32 && decoded <= count && held <= count - decoded && count - decoded - held < 22 &&
             quarters >= 0 && quarters <= INT64_MAX - 32) {
             dev->dp.dma_end = end;
             dev->dp.dma_beats = beats;
             dev->dp.dma_xbus = xbus;
-            dev->dp.dma_from_rsp = from_rsp;
+            dev->dp.dma_from_rsp = flags & 1;
+            dev->dp.command_stopped = (flags >> 1) & 1;
+            dev->dp.command_held = held;
             dev->dp.dma_quarters = quarters;
             dev->dp.command_count = count;
             dev->dp.command_decoded = decoded;
@@ -1102,6 +1125,7 @@ int core_state_load(struct device* dev, const void *data)
     dev->r4300.random_value=dev->r4300.cp0.regs[CP0_RANDOM_REG]&63;
     dev->r4300.random_bound=dev->r4300.cp0.regs[CP0_WIRED_REG]&63;dev->r4300.random_wired_count=0;
     dev->r4300.irq_writeback_pending=0;dev->r4300.irq_writeback_deadline=0;
+    dev->r4300.watch_pending=false;
     dev->r4300.icache_fill_end=0;dev->r4300.icache_fill_index=0;
     dev->r4300.branch_target=dev->r4300.branch_sequence=0;
     memset(dev->r4300.random_wired_deadline,0,sizeof(dev->r4300.random_wired_deadline));memset(dev->r4300.random_wired_value,0,sizeof(dev->r4300.random_wired_value));
@@ -1127,7 +1151,9 @@ int core_state_load(struct device* dev, const void *data)
             COPYARRAY(dev->r4300.random_wired_value,curr,uint32_t,2);
             dev->r4300.random_wired_count=GETDATA(curr,uint32_t);
             dev->r4300.irq_writeback_deadline=GETDATA(curr,uint64_t);
-            dev->r4300.irq_writeback_pending=GETDATA(curr,uint32_t)&1;
+            uint32_t pending=GETDATA(curr,uint32_t);
+            dev->r4300.irq_writeback_pending=pending&1;
+            dev->r4300.watch_pending=(pending&2)!=0;
             if(dev->r4300.random_wired_count>2){free(savestateData);return 0;}
             if(dev->r4300.write_buffer_count>4){free(savestateData);return 0;}
         }
@@ -1140,7 +1166,9 @@ int core_state_load(struct device* dev, const void *data)
             struct r4300_core *cpu = &dev->r4300;
             for (unsigned n = 0; n < cpu->write_buffer_count; ++n) {
                 struct r4300_buffered_write *write = &cpu->write_buffer_data[n];
-                write->address = GETDATA(curr, uint32_t);
+                uint32_t address = GETDATA(curr, uint32_t);
+                write->cache_writeback = address >> 31;
+                write->address = address & UINT32_C(0x7fffffff);
                 COPYARRAY(write->data, curr, uint32_t, 2);
                 COPYARRAY(write->mask, curr, uint32_t, 2);
                 if (!(write->mask[0] | write->mask[1])) continue;
@@ -1527,7 +1555,7 @@ int core_state_save(const struct device* dev, void *data)
                : (int8_t)(dev->pif.channels[i].tx - dev->pif.ram));
     }
 
-    PUTDATA(curr, uint8_t, dev->si.dma_dir);
+    PUTDATA(curr, uint8_t, dev->si.dma_dir | (dev->si.cic_challenge ? 0x80 : 0));
 
     PUTDATA(curr, uint8_t, dev->dp.do_on_unfreeze);
 
@@ -1736,7 +1764,8 @@ int core_state_save(const struct device* dev, void *data)
     PUTDATA(curr, uint32_t, dev->dp.dma_end);
     PUTDATA(curr, uint32_t, dev->dp.dma_beats);
     PUTDATA(curr, uint32_t, dev->dp.dma_xbus);
-    PUTDATA(curr, uint32_t, dev->dp.dma_from_rsp);
+    PUTDATA(curr, uint32_t, dev->dp.dma_from_rsp |
+        (dev->dp.command_stopped << 1) | (dev->dp.command_held << 2));
     PUTDATA(curr, int64_t, dev->dp.dma_quarters);
     PUTDATA(curr, uint32_t, dev->dp.command_count);
     PUTDATA(curr, uint32_t, dev->dp.command_decoded);
@@ -1756,6 +1785,13 @@ int core_state_save(const struct device* dev, void *data)
     PUTDATA(curr, uint32_t, dev->dp.tmem_test.pending);
     PUTARRAY(&dev->dp.span_test, curr, uint32_t, sizeof(dev->dp.span_test) / sizeof(uint32_t));
     PUTARRAY(&dev->vi.span_test, curr, uint32_t, sizeof(dev->vi.span_test) / sizeof(uint32_t));
+    PUTDATA(curr, uint32_t, REFILL_STATE_TAG);
+    PUTDATA(curr, uint32_t, dev->r4300.dcache_refill_row);
+    PUTDATA(curr, uint64_t, dev->r4300.dcache_refill_end);
+    PUTDATA(curr, uint64_t, dev->r4300.vi_write_end);
+    PUTDATA(curr, uint32_t, dev->si.read_beat);
+    PUTDATA(curr, uint64_t, dev->si.read_end_clock);
+    PUTDATA(curr, int64_t, dev->sp.imem_write_end);
     if (!rdp_counters_save(&dev->dp.counters,
             save->data + 16788288 + sizeof(queue) + 4 + RDP_COUNTER_STATE_OFFSET,
             RDP_COUNTER_STATE_BYTES)) { free(save->data); free(save); return 0; }
@@ -1779,12 +1815,12 @@ int core_state_save(const struct device* dev, void *data)
     PUTARRAY(dev->r4300.random_wired_value,curr,uint32_t,2);
     PUTDATA(curr,uint32_t,dev->r4300.random_wired_count);
     PUTDATA(curr,uint64_t,dev->r4300.irq_writeback_deadline);
-    PUTDATA(curr,uint32_t,dev->r4300.irq_writeback_pending);
+    PUTDATA(curr,uint32_t,dev->r4300.irq_writeback_pending | (dev->r4300.watch_pending ? 2u : 0u));
     PUTDATA(curr,uint64_t,dev->r4300.icache_fill_end);
     PUTDATA(curr,uint32_t,dev->r4300.icache_fill_index);
     for (unsigned n = 0; n < dev->r4300.write_buffer_count; ++n) {
         const struct r4300_buffered_write *write = &dev->r4300.write_buffer_data[n];
-        PUTDATA(curr, uint32_t, write->address);
+        PUTDATA(curr, uint32_t, write->address | (write->cache_writeback << 31));
         PUTARRAY(write->data, curr, uint32_t, 2);
         PUTARRAY(write->mask, curr, uint32_t, 2);
     }

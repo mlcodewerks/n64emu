@@ -10,6 +10,7 @@
 
 #include "device/memory.h"
 #include "device/r4300/r4300_core.h"
+#include "device/r4300/timing.h"
 #include "device/rcp/rcp.h"
 #include "device/rcp/rdp/rdp_core.h"
 #include "device/rcp/rcp.h"
@@ -34,6 +35,45 @@ static uint32_t sp_dma_chunk(const struct sp_dma* dma, uint32_t bytes_done, uint
     return bytes < 128 ? bytes : 128;
 }
 
+/* CPU requests include the MMIO handoff. After the first RI grant, the
+ * sustained rates differ for reads and writes. Short rows cannot share
+ * the rest of a grant with the next row. Use cumulative clocks so the
+ * last chunk retires at the same deadline as the descriptor. */
+static uint32_t sp_bus_clocks(const struct sp_dma *dma, uint32_t bytes)
+{
+    const uint32_t length = ((dma->length & 0xfff) | 7) + 1;
+    const uint32_t beats = bytes / 8;
+    const int write = dma->dir == SP_DMA_READ;
+    uint32_t clocks = 18 + beats + ((beats - 1) * (write ? 11 : 14)) / 64;
+    if (length < 128)
+        clocks += ((bytes - 1) / length) * (write ? 8 : 13);
+    return clocks;
+}
+
+/* Native SP requests bypass the CPU handoff. Short rows pay a new
+ * address phase on each row. An RDRAM page boundary can also split a
+ * single request, with an extra partial parcel if it is not aligned. */
+static unsigned sp_native_clocks(const struct sp_dma* dma, unsigned bytes)
+{
+    unsigned length = (dma->length & 0xff8) + 8;
+    unsigned beats = bytes / 8;
+    unsigned write = dma->dir == SP_DMA_READ;
+    unsigned single = !(dma->length & 0xff000);
+    unsigned clocks = (write ? 10 : (single && length < 512 ? 9 : 14)) + beats +
+        (beats - 1) * (write ? 11 : 14) / 64;
+    if (length < 128)
+        clocks += ((bytes - 1) / length) * (write ? 8 : 12);
+    if (length >= 128) {
+        unsigned offset = dma->dramaddr & 2047;
+        unsigned first = bytes < length ? bytes : length;
+        /* A streaming request can overlap part of the page turn with
+         * delivery of the preceding 128-byte parcel. */
+        unsigned recovery = single && length < 512 ? 10 : 12;
+        clocks += ((offset + first - 1) / 2048) * (recovery + ((offset & 127) ? 8 : 0));
+    }
+    return clocks;
+}
+
 static void schedule_sp_dma_chunk(struct rsp_core* sp)
 {
     const struct sp_dma* dma = &sp->fifo[0];
@@ -44,7 +84,11 @@ static void schedule_sp_dma_chunk(struct rsp_core* sp)
     uint32_t payload = end / 8;
     uint32_t cycles;
 
-    if (sp->dma_cycles == rsp_dma_transfer_cycles(length, rows))
+    if (sp->dma_cycles == sp_native_clocks(dma, length * rows))
+        cycles = sp_native_clocks(dma, end);
+    else if (sp->dma_cycles == sp_bus_clocks(dma, length * rows))
+        cycles = sp_bus_clocks(dma, end);
+    else if (sp->dma_cycles == rsp_dma_transfer_cycles(length, rows))
         cycles = 8 + payload;
     else {
         /* Native writes retain their measured per-row issue interval. */
@@ -90,7 +134,9 @@ static void fifo_push(struct rsp_core* sp, uint32_t dir, uint32_t length)
     } else {
         sp->fifo[0] = dma;
         cp0_update_count(sp->mi->r4300);
-        start_sp_dma(sp, sp->mi->r4300->cp0.count_clock, 0, 0);
+        uint32_t bytes = ((length & 0xff8) + 8) * (((length >> 12) & 255) + 1);
+        start_sp_dma(sp, sp->mi->r4300->cp0.count_clock, 0,
+            sp->cycle_timing ? sp_bus_clocks(&dma, bytes) : 0);
     }
 }
 
@@ -103,7 +149,10 @@ static void fifo_pop(struct rsp_core* sp)
         sp->regs[SP_DMA_FULL_REG] = 0;
         sp->regs[SP_STATUS_REG] &= ~SP_STATUS_DMA_FULL;
         /* The next request starts at the preceding transfer's final edge. */
-        start_sp_dma(sp, sp->dma_end_clock, sp->dma_end_overhang, 0);
+        const struct sp_dma* next = &sp->fifo[0];
+        unsigned bytes = ((next->length & 0xff8) + 8) * (((next->length >> 12) & 255) + 1);
+        start_sp_dma(sp, sp->dma_end_clock, sp->dma_end_overhang,
+            sp->cycle_timing && sp->mi->r4300->cache_timing ? sp_native_clocks(next, bytes) : 0);
     } else {
         sp->regs[SP_DMA_BUSY_REG] = 0;
         sp->regs[SP_STATUS_REG] &= ~SP_STATUS_DMA_BUSY;
@@ -128,7 +177,12 @@ static int retire_sp_dma_chunk(struct rsp_core* sp)
     size_t ram_size = sp->ri->rdram->dram_size;
     int to_rdram = dma->dir == SP_DMA_READ;
 
+    /* Preserve any resident I-cache line before DMA replaces the backing
+     * bytes. Framebuffer observers, on the other hand, need the new data. */
+    uint32_t valid = ram < ram_size ? (uint32_t)(ram_size - ram) : 0;
+    if (valid > bytes) valid = bytes;
     if (!to_rdram) rsp_dma_read_memory(sp, ram, bytes);
+    else if (valid) invalidate_r4300_cached_code(sp->mi->r4300, ram, valid);
     if (bytes <= 4096 - offset && ram < ram_size && bytes <= ram_size - ram) {
         if (to_rdram) memcpy(dram + ram, spmem + offset, bytes);
         else memcpy(spmem + offset, dram + ram, bytes);
@@ -140,7 +194,7 @@ static int retire_sp_dma_chunk(struct rsp_core* sp)
             else if (address < ram_size) dram[address] = spmem[local];
         }
     }
-    if (to_rdram) rsp_dma_write_memory(sp, ram, bytes);
+    if (to_rdram && valid) post_framebuffer_write(&sp->dp->fb, ram, valid);
 
     uint32_t length = ((dma->length & 0xfff) | 7) + 1;
     uint32_t rows = ((dma->length >> 12) & 255) + 1;
@@ -210,7 +264,29 @@ void rsp_track_native_dma(void* opaque, unsigned first_cycle, unsigned last_cycl
     unsigned phase = rsp_count_overhang(first_cycle, sp->slice_overhang);
     cp0_update_count(sp->mi->r4300);
     uint32_t cycles = last_cycle - first_cycle;
-    if (sp->cycle_timing) start_sp_dma(sp, start, phase, cycles);
+    if (sp->cycle_timing) {
+        const struct sp_dma* dma = &sp->fifo[0];
+        unsigned length = (dma->length & 0xff8) + 8;
+        unsigned rows = ((dma->length >> 12) & 255) + 1;
+        /* The timed scheduler owns the native DMA, independent of the
+         * instruction's provisional duration in the RSP backend. */
+        if (sp->mi->r4300->cache_timing) {
+            cycles = sp_native_clocks(dma, length * rows);
+            /* The first read request waits for an RI address slot. Carry
+             * this phase through every parcel of the transfer. */
+            if (dma->dir == SP_DMA_WRITE && rows == 1 && length < 512) {
+                /* RI services a 64-byte burst in eight RCP clocks. */
+                unsigned wait = (unsigned)(24 + phase - (start % 6) * 4) % 24;
+                if (length < 128) {
+                    if (start - sp->dma_end_clock > 32) wait += 12; /* closed page */
+                    if (length >= 64) wait += 3; /* second half of the parcel */
+                }
+                start += (wait + 3 - phase) / 4;
+                phase = (phase - wait) & 3;
+            }
+        }
+        start_sp_dma(sp, start, phase, cycles);
+    }
     else {
         /* Untimed native execution has already committed the transfer. */
         struct cp0* cp0 = &sp->mi->r4300->cp0;
@@ -311,6 +387,7 @@ void poweron_rsp(struct rsp_core* sp)
     sp->rsp_task_locked = 0;
     sp->dma_end_clock = 0;
     sp->dma_mem_addr = sp->dma_dram_addr = 0;
+    sp->imem_write_end = 0;
     sp->dma_cycles = sp->dma_bytes_done = 0;
     sp->dma_start_quarters = sp->dma_next_quarters = 0;
     sp->dma_end_overhang = 0;
@@ -329,6 +406,32 @@ void read_rsp_mem(void* opaque, uint32_t address, uint32_t* value)
     struct rsp_core* sp = (struct rsp_core*)opaque;
     uint32_t addr = rsp_mem_address(address);
 
+    /* DMA owns the selected SP memory port until the descriptor retires.
+     * A pending CPU read gets a grant at the descriptor boundary, before
+     * the next queued transfer can overwrite the same word. */
+    const struct sp_dma* dma = &sp->fifo[0];
+    if (sp->dma_cycles && sp->regs[SP_DMA_BUSY_REG] &&
+        !((address ^ dma->memaddr) & 0x1000) && sp->mi->r4300->cache_timing) {
+        struct cp0* cp0 = &sp->mi->r4300->cp0;
+        int64_t start = sp->dma_start_quarters;
+        while (sp->dma_cycles && sp->dma_start_quarters == start &&
+               get_event(&cp0->q, RSP_DMA_EVT)) {
+            /* The scalar unit keeps running during a CPU stall. Its MFC0
+             * may sample the current descriptor or queue a successor. */
+            int64_t next = (sp->dma_next_quarters + 3) / 4;
+            int issue = get_event(&cp0->q, SP_INT) && sp->slice_end_clock < next;
+            int64_t until = (issue ? sp->slice_end_clock : next) - cp0->count_clock;
+            if (until > 0)
+                cp0_step_cycles(cp0, ((uint32_t)until << cp0_cpu_clock_shift(cp0)) - cp0->count_phase);
+            if (issue) {
+                remove_event(&cp0->q, SP_INT);
+                rsp_interrupt_event(sp);
+            } else {
+                remove_event(&cp0->q, RSP_DMA_EVT);
+                retire_sp_dma_chunk(sp);
+            }
+        }
+    }
     *value = sp->mem[addr];
 }
 
@@ -339,6 +442,10 @@ void write_rsp_mem(void* opaque, uint32_t address, uint32_t value, uint32_t mask
 
     /* The SP memory bus ignores CPU byte enables. */
     sp->mem[addr] = value;
+    /* Posted writes to the instruction port can still occupy the SP
+     * interface when a following CPU status load samples it. */
+    if (sp->cycle_timing && (address & 0x1000))
+        sp->imem_write_end = sp->mi->r4300->cp0.count_clock + 14;
 }
 
 
@@ -348,6 +455,10 @@ void read_rsp_regs(void* opaque, uint32_t address, uint32_t* value)
     uint32_t reg = rsp_reg(address);
 
     *value = sp->regs[reg];
+
+    if (reg == SP_STATUS_REG && sp->cycle_timing &&
+        sp->mi->r4300->cp0.count_clock < sp->imem_write_end)
+        *value |= SP_STATUS_IO_FULL;
 
     if (reg == SP_SEMAPHORE_REG)
     {
@@ -373,7 +484,8 @@ void write_rsp_regs(void* opaque, uint32_t address, uint32_t value, uint32_t mas
         uint32_t* latch = reg == SP_MEM_ADDR_REG ? &sp->dma_mem_addr : &sp->dma_dram_addr;
         mask &= reg == SP_MEM_ADDR_REG ? 0x1ff8 : 0xfffff8;
         masked_write(latch, value, mask);
-        if (!sp->regs[SP_DMA_BUSY_REG]) sp->regs[reg] = *latch;
+        /* Address writes stage the next descriptor. Reads keep exposing
+         * the active or most recently completed DMA cursor. */
         return;
     }
     case SP_RD_LEN_REG:
@@ -422,8 +534,10 @@ void write_rsp_regs2(void* opaque, uint32_t address, uint32_t value, uint32_t ma
     masked_write(&sp->regs2[reg], value, mask);
     /* A CPU PC write redirects execution, including while halted between a
      * single-stepped branch and its delay slot. Do not retain that branch. */
-    if (reg == SP_PC_REG && mask)
+    if (reg == SP_PC_REG && mask) {
+        sp->imem_write_end = 0;
         native_rsp_set_pc(sp->regs2[reg]);
+    }
 }
 
 static void do_SP_Task_at(struct rsp_core* sp, int64_t start_clock, uint32_t overhang)
@@ -551,7 +665,10 @@ static void do_SP_Task_at(struct rsp_core* sp, int64_t start_clock, uint32_t ove
 void do_SP_Task(struct rsp_core* sp)
 {
     cp0_update_count(sp->mi->r4300);
-    do_SP_Task_at(sp, sp->mi->r4300->cp0.count_clock, 0);
+    /* Releasing HALT fills the scalar pipeline before the first issue.
+     * Continuations resume via do_SP_Task_at without repeating startup. */
+    unsigned startup = sp->cycle_timing && sp->mi->r4300->cache_timing ? 3 : 0;
+    do_SP_Task_at(sp, sp->mi->r4300->cp0.count_clock + startup, 0);
 }
 
 void rsp_interrupt_event(void* opaque)
@@ -574,8 +691,11 @@ void rsp_interrupt_event(void* opaque)
 
     sp->regs[SP_STATUS_REG] |= sp->rsp_completion_status & (SP_STATUS_HALT | SP_STATUS_BROKE);
 
+    /* A timed native slice has already sampled the BREAK enable. Reading
+     * STATUS again here would apply a subsequent MTC0 retroactively. */
     if ((pending & RSP_PENDING_IRQ_SET) ||
-        ((sp->rsp_completion_status & SP_STATUS_BROKE) &&
+        ((!sp->cycle_timing || !(pending & RSP_PENDING_NATIVE)) &&
+         (sp->rsp_completion_status & SP_STATUS_BROKE) &&
          (sp->regs[SP_STATUS_REG] & SP_STATUS_INTR_BREAK)))
     {
         raise_rcp_interrupt(sp->mi, MI_INTR_SP);

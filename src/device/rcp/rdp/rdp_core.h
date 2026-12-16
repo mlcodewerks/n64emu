@@ -96,6 +96,9 @@ struct rdp_core
     int64_t dma_quarters;
     int64_t command_release[32];
     unsigned command_count, command_decoded;
+    /* Undispatched words occupy the tail of command_release verbatim. */
+    unsigned command_held, command_stopped;
+    const uint32_t *command_source; /* Valid only during a synchronous decode. */
 
     struct fb fb;
 

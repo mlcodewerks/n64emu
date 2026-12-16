@@ -109,6 +109,10 @@ extern "C"
 			*rsp->cp0.cr[rd] = 1; // Atomic semaphore test-and-set, even for r0.
 
 #ifdef PARALLEL_INTEGRATION
+		// The SP samples the DMA controller on the following issue clock.
+		// The ordinary load-to-branch hazard is handled by the pipeline.
+		if (rd == CP0_REGISTER_DMA_BUSY && rsp->cycle_limit != UINT32_MAX)
+			++rsp->cycles;
 		// CPU-owned DMA completes through the CPU event queue in both modes.
 		// A busy/full wait must yield even in the untimed UINT32_MAX slice;
 		// otherwise the CPU cannot advance the event that clears the flag.
@@ -220,6 +224,12 @@ extern "C"
 		else if ((rt & (SP_CLR_SIG7 | SP_SET_SIG7)) == SP_SET_SIG7)
 			status |= SP_STATUS_SIG7;
 
+		// BREAK samples the interrupt enable one clock before retirement.
+		// MFC0 still observes the new value of the status register.
+		if ((previous_status ^ status) & SP_STATUS_INTR_BREAK) {
+			rsp->break_irq_delay_cycle = rsp->cycles + 1;
+			rsp->break_irq_previous = previous_status & SP_STATUS_INTR_BREAK;
+		}
 		*rsp->cp0.cr[CP0_REGISTER_SP_STATUS] = status;
 		/* The CPU scheduler publishes signal writes at a slice boundary.
 		 * End the slice here so a later DPC FullSync cannot interrupt the
@@ -446,10 +456,11 @@ extern "C"
 				} else charge_dma_write(rsp, *rsp->cp0.cr[CP0_REGISTER_DMA_DRAM],
 				                        *rsp->cp0.cr[CP0_REGISTER_DMA_CACHE], length, count);
 				dma_track(dma_scheduler, start, rsp->cycles);
-				// This instruction has charged the transfer through its final beat.
-				// Retire it before resuming the microcode at that clock.
-				const bool dma_changed = sync_dma(rsp, rd);
-				return imem_changed || dma_changed ? MODE_CHECK_FLAGS : MODE_CONTINUE;
+				// MTC0 starts an independent bus transaction. Leave the SP at
+				// its issue clock so it can execute, poll, or queue another
+				// descriptor before the transfer completes.
+				rsp->cycles = start;
+				return MODE_TIMESLICE;
 			}
 			*rsp->cp0.cr[rd] = val;
 			int mode = imem_changed ? MODE_CHECK_FLAGS : MODE_CONTINUE;

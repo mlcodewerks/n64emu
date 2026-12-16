@@ -142,9 +142,7 @@ static void capture_texture_debug(sr_debug_stats *debug, const rdp_state *state,
 
 static sr_result execute_rdp_command(sr_context *ctx, rdp_command *cmd)
 {
-    sr_result result = rdp_decode_command(cmd);
-    if (result == SR_OK)
-        result = rdp_execute_command(&ctx->memory, &ctx->tmem, &ctx->rdp, cmd);
+    sr_result result = rdp_execute_command(&ctx->memory, &ctx->tmem, &ctx->rdp, cmd);
     if (result != SR_OK) {
         capture_texture_debug(&ctx->render_debug, &ctx->rdp, cmd);
         return result;
@@ -159,6 +157,11 @@ static sr_result execute_rdp_command(sr_context *ctx, rdp_command *cmd)
 
 static bool read_command_word(const sr_context *ctx, bool xbus_dma, uint32_t word_index, uint32_t *word)
 {
+    if (ctx->host.dp_fetch && ctx->host.dp_fetch->words) {
+        uint32_t first = read_reg(ctx->host.dp_regs, SR_DP_CURRENT) >> 2;
+        *word = ctx->host.dp_fetch->words[word_index - first];
+        return true;
+    }
     if (xbus_dma) {
         const uint32_t byte_addr = (word_index & 0x3ffu) << 2;
         const uint8_t *dmem = ctx->host.dmem;
@@ -235,7 +238,24 @@ static void replay_run(void *user, uint32_t worker_id, uint32_t worker_count)
             cmd.words[w] = j->words[word + w];
         word += wc;
 
-        sr_result r;
+        sr_result r = rdp_decode_command(&cmd);
+        if (r != SR_OK) {
+            result = r;
+            continue;
+        }
+        /* LoadBlock samples the tile's TMEM destination until its last
+         * write. Look through independent source changes and NOPs only.
+         * A synchronization command or a batch boundary seals the load. */
+        if (cid == RDP_CMD_LOAD_BLOCK) {
+            for (uint32_t at = word; at + 1 < end_word; at += 2) {
+                unsigned next = (j->words[at] >> 24) & 63u;
+                if (next == RDP_CMD_NO_OP || next == RDP_CMD_SET_TEXTURE_IMAGE) continue;
+                if (next == RDP_CMD_SET_TILE &&
+                    ((j->words[at + 1] >> 24) & 7u) == cmd.decoded.load.tile_index)
+                    cmd.decoded.load.redirected_base = (j->words[at] & 511u) + 1;
+                break;
+            }
+        }
         if (worker_id == 0u) {
             /* Lead worker owns the canonical state and debug side effects,
              * matching the single-threaded path exactly. */
@@ -243,9 +263,7 @@ static void replay_run(void *user, uint32_t worker_id, uint32_t worker_count)
             r = execute_rdp_command(ctx, &cmd);
             ctx->render_debug.last_result = r;
         } else {
-            r = rdp_decode_command(&cmd);
-            if (r == SR_OK)
-                r = rdp_execute_command(&ctx->memory, tmem, rdp, &cmd);
+            r = rdp_execute_command(&ctx->memory, tmem, rdp, &cmd);
         }
         if (r != SR_OK)
             result = r;
@@ -943,6 +961,14 @@ static sr_result sr_process_rdp_list_internal(sr_context *ctx)
         return SR_OK;
     }
 
+    /* Separate an END-only append that arrived after the load retired
+     * from one that can still redirect the active tile. */
+    const sr_dp_fetch *fetch = ctx->host.dp_fetch;
+    if (fetch && ctx->load_end_clock && fetch->clock >= ctx->load_end_clock) {
+        if (!ctx->executor || !cmdbuf_cut(ctx)) cmdbuf_flush(ctx);
+        ctx->load_end_clock = 0;
+    }
+
     /* Accumulate complete commands into the batch buffer; the stateful reader
      * carries a command split across list boundaries. Rendering is deferred to
      * cmdbuf_flush, triggered by SYNC_FULL (or an explicit sr_flush). */
@@ -1019,6 +1045,15 @@ static sr_result sr_process_rdp_list_internal(sr_context *ctx)
         }
         bool serial_command = false;
         if (rdp_decode_command(&probe) == SR_OK) {
+            if (fetch && probe.id == RDP_CMD_LOAD_BLOCK &&
+                probe.decoded.load.sh >= probe.decoded.load.sl) {
+                /* The load pipeline walks the tile in texels. The RI
+                 * handoff is once per 64-byte parcel for RGBA16. */
+                unsigned texels = probe.decoded.load.sh - probe.decoded.load.sl + 1;
+                ctx->load_end_clock = fetch->clock + texels + 20 * ((texels + 31) / 32) + 42;
+            } else if (id >= RDP_CMD_SYNC_LOAD && id <= RDP_CMD_SYNC_FULL) {
+                ctx->load_end_clock = 0;
+            }
             serial_command = command_crosses_rows(ctx, &probe);
             if (serial_command || hazard_needs_flush(ctx, &probe)) {
                 if (!ctx->executor || !cmdbuf_cut(ctx)) cmdbuf_flush(ctx);
@@ -1059,6 +1094,11 @@ static sr_result sr_process_rdp_list_internal(sr_context *ctx)
         }
     }
 
+    /* A CPU read after CURRENT reaches END can observe submitted draws
+     * even if the list has no SyncFull. Keep pure uploads in the queue. */
+    if (fetch && fetch->end_of_list &&
+        (ctx->fb_color_write_pending || ctx->fb_depth_write_pending))
+        sr_flush(ctx);
     finish_rdp_list(ctx);
     return SR_OK;
 }

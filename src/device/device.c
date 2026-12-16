@@ -122,21 +122,26 @@ void init_device(struct device* dev,
         { A(MM_RDRAM_DRAM, dram_size-1), CORE_MEMORY_RDRAM, { &dev->rdram, RW(rdram_dram) } },
         { A(MM_RDRAM_REGS, 0xfffff), CORE_MEMORY_RDRAMREG, { &dev->rdram, RW(rdram_regs) } },
         { A(MM_RSP_MEM, 0x3ffff), CORE_MEMORY_RSPMEM, { &dev->sp, RW(rsp_mem) } },
-        { A(MM_RSP_REGS, 0xffff), CORE_MEMORY_RSPREG, { &dev->sp, RW(rsp_regs) } },
-        { A(MM_RSP_REGS2, 0xffff), CORE_MEMORY_RSP, { &dev->sp, RW(rsp_regs2) } },
-        { A(MM_DPC_REGS, 0xffff), CORE_MEMORY_DP, { &dev->dp, RW(dpc_regs) } },
-        { A(MM_DPS_REGS, 0xffff), CORE_MEMORY_DPS, { &dev->dp, RW(dps_regs) } },
-        { A(MM_MI_REGS, 0xffff), CORE_MEMORY_MI, { &dev->mi, RW(mi_regs) } },
-        { A(MM_VI_REGS, 0xffff), CORE_MEMORY_VI, { &dev->vi, RW(vi_regs) } },
-        { A(MM_AI_REGS, 0xffff), CORE_MEMORY_AI, { &dev->ai, RW(ai_regs) } },
-        { A(MM_PI_REGS, 0xffff), CORE_MEMORY_PI, { &dev->pi, RW(pi_regs) } },
-        { A(MM_RI_REGS, 0xffff), CORE_MEMORY_RI, { &dev->ri, RW(ri_regs) } },
-        { A(MM_SI_REGS, 0xffff), CORE_MEMORY_SI, { &dev->si, RW(si_regs) } },
+        /* Each device decodes its own low register bits throughout its
+         * address window. SP subdivides its window into 256 KiB regions. */
+        { A(MM_RSP_REGS, 0x3ffff), CORE_MEMORY_RSPREG, { &dev->sp, RW(rsp_regs) } },
+        { A(MM_RSP_REGS2, 0x3ffff), CORE_MEMORY_RSP, { &dev->sp, RW(rsp_regs2) } },
+        { A(MM_DPC_REGS, 0xfffff), CORE_MEMORY_DP, { &dev->dp, RW(dpc_regs) } },
+        { A(MM_DPS_REGS, 0xfffff), CORE_MEMORY_DPS, { &dev->dp, RW(dps_regs) } },
+        { A(MM_MI_REGS, 0xfffff), CORE_MEMORY_MI, { &dev->mi, RW(mi_regs) } },
+        { A(MM_VI_REGS, 0xfffff), CORE_MEMORY_VI, { &dev->vi, RW(vi_regs) } },
+        { A(MM_AI_REGS, 0xfffff), CORE_MEMORY_AI, { &dev->ai, RW(ai_regs) } },
+        { A(MM_PI_REGS, 0xfffff), CORE_MEMORY_PI, { &dev->pi, RW(pi_regs) } },
+        { A(MM_RI_REGS, 0xfffff), CORE_MEMORY_RI, { &dev->ri, RW(ri_regs) } },
+        { A(MM_SI_REGS, 0xfffff), CORE_MEMORY_SI, { &dev->si, RW(si_regs) } },
         { A(MM_DOM2_ADDR1, 0xffffff), CORE_MEMORY_NOTHING, { NULL, RW(open_bus) } },
         { A(MM_DD_ROM, 0x1ffffff), CORE_MEMORY_NOTHING, { NULL, RW(open_bus) } },
         { A(MM_DOM2_ADDR2, 0x1ffff), CORE_MEMORY_FLASHRAMSTAT, { &dev->cart, RW(cart_dom2)  } },
         { MM_CART_ROM, MM_CART_ROM + CART_ROM_MAX_SIZE - 1, CORE_MEMORY_ROM, { &dev->cart.cart_rom, RW(cart_rom) } },
-        { A(MM_PIF_MEM, 0xffff), CORE_MEMORY_PIF, { &dev->pif, RW(pif_mem) } }
+        { A(MM_PIF_MEM, 0xffff), CORE_MEMORY_PIF, { &dev->pif, RW(pif_mem) } },
+        /* Unpopulated cart space still drives the PI write latch. */
+        { MM_CART_DOM3, UINT32_C(0x1fffffff), CORE_MEMORY_NOTHING,
+          { &dev->cart.cart_rom, read_open_bus, write_cart_rom } }
     };
 
     /* init and map DD if present */
@@ -174,6 +179,7 @@ void init_device(struct device* dev,
             emumode, no_compiled_jump, randomize_interrupt, start_address);
     dev->r4300.cp0.tlb.aleck64 = arcade != ALECK64_NONE;
     dev->r4300.vi=&dev->vi;
+    dev->r4300.sp=&dev->sp;
     init_rdp(&dev->dp, &dev->sp, &dev->mi, &dev->mem, &dev->rdram, &dev->r4300);
 #ifndef N64EMU_USF
     dev->dp.sample_bus = rcp_sample_rdram_bus;

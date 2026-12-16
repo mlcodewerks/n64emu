@@ -208,9 +208,13 @@ static osal_force_inline unsigned int r4300_pipeline_cycles(struct r4300_core* r
     /* COP1 has no EX->EX bypass for a computational result.  The encoded
      * execution rate has already elapsed; a directly dependent arithmetic or
      * compare consumer needs one additional clock for DC->EX forwarding. */
-    if (d && r->pipeline_fpu_result_mask &&
-        (r4300_pipeline_fpu_reads(op, d, fr) & r->pipeline_fpu_result_mask) != 0)
-        ++stalls;
+    if (r->pipeline_fpu_result_mask && cu1 && major == 0x11) {
+        /* MFC1 and DMFC1 also consume fs before a preceding arithmetic
+         * result is available. CFC1 reads the control register instead. */
+        uint64_t reads = d ? r4300_pipeline_fpu_reads(op, d, fr) :
+            rs <= 1 ? r4300_pipeline_fpr(r4300_pipeline_fpr_index(fs, fr)) : 0;
+        if (reads & r->pipeline_fpu_result_mask) ++stalls;
+    }
 
     /* A compare writes the FCR31 condition bit; an immediately following BC1
      * must likewise wait for the result to leave EX. */

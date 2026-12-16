@@ -43,6 +43,37 @@ static void fresh(unsigned timing)
     cpu.cp0.regs[CP0_STATUS_REG]=0;cpu.cp0.cycle_count=-100000;
 }
 
+static void check_watchpoints(unsigned timing)
+{
+    for (unsigned store = 0; store < 2; ++store) {
+        fresh(timing);
+        code[0] = I(store ? 0x2bu : 0x23u, 4);
+        code[0x204 / 4] = 0x1234;
+        cpu.regs[1] = UINT64_C(0xffffffffa0000200);
+        cpu.regs[3] = 0x5678;
+        cpu.cp0.regs[CP0_BADVADDR_REG] = 0x12345678;
+        cpu.cp0.regs[CP0_WATCHLO_REG] = 0x200 | (store ? 1 : 2);
+        r4300_ops_execute_one(&cpu);
+        assert((cpu.cp0.regs[CP0_CAUSE_REG] & 0x7c) == CP0_CAUSE_EXCCODE_WATCH);
+        assert(cpu.cp0.regs[CP0_EPC_REG] == 0x80000000);
+        assert(cpu.cp0.regs[CP0_BADVADDR_REG] == 0x12345678);
+        assert(cpu.regs[3] == 0x5678 && code[0x204 / 4] == 0x1234);
+        assert(!cpu.write_buffer_count);
+    }
+    fresh(timing);
+    code[0] = I(0x23u, 0);
+    code[0x200 / 4] = 0x4321;
+    cpu.regs[1] = UINT64_C(0xffffffffa0000200);
+    cpu.cp0.regs[CP0_WATCHLO_REG] = 0x202;
+    cpu.cp0.regs[CP0_STATUS_REG] = CP0_STATUS_EXL;
+    r4300_ops_execute_one(&cpu);
+    assert(cpu.watch_pending && cpu.regs[3] == 0x4321);
+    cpu.cp0.regs[CP0_STATUS_REG] = 0;
+    r4300_ops_execute_one(&cpu);
+    assert(!cpu.watch_pending && cpu.cp0.regs[CP0_EPC_REG] == 0x80000004);
+    assert((cpu.cp0.regs[CP0_CAUSE_REG] & 0x7c) == CP0_CAUSE_EXCCODE_WATCH);
+}
+
 static unsigned check_kuseg_upper_bits(unsigned native, unsigned store)
 {
     /* A canonical LUT hit for 0x2200 must not hide a different region or
@@ -127,6 +158,27 @@ int main(void)
      * Current On/Off clock contracts live in timing.c and the cache suite. */
     check_behavior();unsigned cases=0;
     for(unsigned timing=0;timing<2;++timing){
+        check_watchpoints(timing);
+        cases += 3;
+        fresh(timing);
+        cpu.cp0.regs[CP0_STATUS_REG] = CP0_STATUS_CU1 | UINT32_C(0x04000000);
+        cpu.cp1.regs[2].float32[0] = -17.0f;
+        code[0] = 0x46000024u | (2u << 11) | (4u << 6); /* CVT.W.S */
+        r4300_ops_execute_one(&cpu);
+        assert(cpu.cp1.regs[4].dword == -17);
+        ++cases;
+
+        fresh(timing);
+        cpu.cp0.regs[CP0_STATUS_REG] = UINT32_C(0x40000000);
+        cpu.regs[1] = UINT64_C(0xffffffffa0000200);
+        code[0x200 / 4] = 0x12345678;
+        code[0x204 / 4] = 0x87654321;
+        code[0] = I(0x37u, 0); /* LD */
+        code[1] = 0x48a00000u; /* DMTC2 zero */
+        code[2] = 0x48240000u; /* DMFC2 r4 */
+        for (unsigned i = 0; i < 3; ++i) r4300_ops_execute_one(&cpu);
+        assert(cpu.regs[4] == INT64_C(0x1234567887654321));
+        ++cases;
         for(unsigned i=0;i<sizeof(vectors)/sizeof(vectors[0]);++i){
             fresh(timing);code[0]=vectors[i].op;cpu.regs[1]=vectors[i].a;cpu.regs[2]=vectors[i].b;
             r4300_ops_execute_one(&cpu);
@@ -142,6 +194,20 @@ int main(void)
             r4300_ops_execute_one(&cpu);
             assert(cpu.instruction_pc.addr==(taken?0x80000010:0x80000008));
             assert(cpu.regs[3]==(taken||m<20));++cases;
+        }
+        /* All conditional link forms test the incoming r31 before
+         * installing the link, including when the slot is annulled. */
+        for (unsigned rt = 16; rt <= 19; ++rt) for (int value = -1; value <= 1; ++value) {
+            fresh(timing);
+            cpu.regs[31] = value;
+            code[0] = (1u << 26) | (31u << 21) | (rt << 16) | 3;
+            code[1] = 0x24630001;
+            int taken = (rt & 1) ? value >= 0 : value < 0;
+            r4300_ops_execute_one(&cpu);
+            assert(cpu.instruction_pc.addr == (taken ? 0x80000010 : 0x80000008));
+            assert(cpu.regs[31] == (int64_t)(int32_t)0x80000008);
+            assert(cpu.regs[3] == (taken || rt < 18));
+            ++cases;
         }
         for(unsigned indirect=0;indirect<2;++indirect){
             fresh(timing);cpu.regs[1]=(int64_t)(int32_t)0x80000040;

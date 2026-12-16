@@ -218,8 +218,11 @@ extern "C"
 		const auto* bytes = reinterpret_cast<const uint8_t*>(rsp->cp2.regs[rt].e);
 		for (unsigned i = 0; i < 8; ++i)
 		{
-		    unsigned byte = e + i * 2;
-		    unsigned value = (bytes[MES(byte & 15)] << 1) | (bytes[MES((byte + 1) & 15)] >> 7);
+		    /* Each starting element wraps, but a halfword starting at
+		     * byte 15 has no following byte to supply the low bit. */
+		    unsigned byte = (e + i * 2) & 15;
+		    unsigned value = bytes[MES(byte)] << 1;
+		    if (byte != 15) value |= bytes[MES(byte + 1)] >> 7;
 		    WRITE_MEM_U8(rsp->dmem, (addr + ((index + i * 2) & 15)) & 0xfff, value);
 		}
 	}

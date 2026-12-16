@@ -113,9 +113,11 @@ static void check_exception_behavior(int cached)
 {
     setup(cached);
     cpu.regs[31] = 1;
-    code[1] = 0x24010007; /* delay slot observes the link */
-    execute_test_op(0x07f00002); /* BLTZAL ra evaluates after writing ra in Ares */
-    assert(cpu.instruction_pc.addr == 0x8000000c && cpu.regs[1] == 7);
+    /* Accu64's conditional-link-aliases checks sample the original ra.
+     * The untaken BLTZAL still publishes its link before the delay slot. */
+    code[1] = 0x03e00825; /* OR r1, ra, zero */
+    execute_test_op(0x07f00002);
+    assert(cpu.instruction_pc.addr == 0x80000008 && cpu.regs[1] == (int32_t)0x80000008);
     assert(cpu.regs[31] == (int32_t)0x80000008);
 
     setup(cached);

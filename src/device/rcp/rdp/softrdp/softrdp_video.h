@@ -99,7 +99,7 @@ void n64video_set_native_lod(bool enable);
 void n64video_set_vi_options(bool filter, bool dedither, bool divot, bool overscan, bool bob);
 int n64video_dps_take(uint32_t words[32]);
 void n64video_update_screen(void);
-void n64video_process_list(void);
+void n64video_process_list(const uint32_t *prefetched, int64_t clock, bool end_of_list);
 void n64video_close(void);
 /* number of parallel batches dispatched so far (tooling) */
 uint32_t n64video_flush_count(void);

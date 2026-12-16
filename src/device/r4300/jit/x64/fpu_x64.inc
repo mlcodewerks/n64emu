@@ -310,7 +310,7 @@ static void emit_fpu_native(uint32_t instruction, unsigned index, const struct n
             emit_imm_op(7,R8,(uint32_t)INT32_MIN,1); unsigned char* too_low = emit_jump(12);
             unsigned char* word_ok = emit_b();
             patch_jump(too_high,out); patch_jump(too_low,out); emit_movimm(32,R9);
-            patch_jump(word_ok,out); emit_mov(R8,R8);
+            patch_jump(word_ok,out); // Retain the signed conversion result in R8.
         }
     }
     for(unsigned i=0;i<exact_count;++i)patch_jump(exact_done[i],out);

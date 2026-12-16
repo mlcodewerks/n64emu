@@ -24,8 +24,11 @@ static int fpu_flags(struct r4300_core* cpu, unsigned int flags)
      * Keep its Off contract identical to the native x64/AArch64 finishes. */
     if (r4300_fpu_omit_inexact_status(cpu->compat_issue_clock, cpu->cp1.fcr31, flags)) return 0;
     unsigned int enabled = (cpu->cp1.fcr31 >> 7) & 31;
-    cpu->cp1.fcr31 |= (flags << 12) | ((flags & ~enabled) << 2);
+    /* A trapping operation publishes the causes but commits neither the
+     * destination nor any sticky flags, even for overflow plus inexact. */
+    cpu->cp1.fcr31 |= flags << 12;
     if (flags & enabled) { fpu_exception(cpu); return 1; }
+    cpu->cp1.fcr31 |= flags << 2;
     return 0;
 }
 
@@ -193,6 +196,7 @@ static N64EMU_FORCE_INLINE void fpu_finish(struct r4300_core* cpu, uint32_t op, 
     }
     if (fpu_flags(cpu, flags)) return;
     if (!to_integer && fpu_output(cpu, &bits, out_single)) return;
+    if ((fn >= 12 && fn <= 15) || fn == 36) bits = (uint64_t)(int64_t)(int32_t)bits;
     cpu->cp1.regs[fd].dword = (int64_t)bits;
     if(r4300_fpu_compatibility_latency(cpu->cache_timing, cpu->compat_issue_clock))cp0_step_cycles(&cpu->cp0,extra);
     cpu->instruction_pc.addr += 4;
