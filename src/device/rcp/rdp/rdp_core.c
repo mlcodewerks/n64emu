@@ -23,7 +23,31 @@
 
 static void observe_busy(void *context, int64_t begin, int64_t end, unsigned mask)
 {
-    rdp_counters_work(&((struct rdp_core *)context)->counters, begin, end, mask);
+    struct rdp_core *dp = context;
+    struct rdp_timing *t = &dp->timing;
+    struct fb *fb = &dp->fb;
+    rdp_counters_work(&dp->counters, begin, end, mask);
+    unsigned op = (t->words[0] >> 24) & 63;
+    if (!(mask & 2) || t->reject || !t->timed_dma) return;
+    if (op == 0x36 || op == 0x24 || op == 0x25) fb->pending.bytes = 0;
+    if (op < 8 || op > 15) return;
+    fb->pending.bytes = 0;
+    if (fb->native_notifications || !fb->rdram || !fb->rdram->dram ||
+        t->fb_size < 2 || !t->fb_width || end <= begin) return;
+    int top = rdp_timing_signed(t->words[1], 14) >> 2;
+    int bottom = (rdp_timing_signed(t->words[0], 14) + 3) >> 2;
+    if (top < 0 || bottom <= top) return;
+    uint32_t stride = t->fb_width << (t->fb_size - 1);
+    uint32_t address = t->fb_address + top * stride;
+    uint32_t bytes = (bottom - top) * stride;
+    if (((stride | address) & 3) || bytes > sizeof(fb->pending.words) ||
+        (uint64_t)address + bytes > fb->rdram->dram_size) return;
+    fb->pending.address = address;
+    fb->pending.bytes = bytes;
+    fb->pending.stride = stride;
+    fb->pending.begin = begin;
+    fb->pending.end = end;
+    memcpy(fb->pending.words, fb->rdram->dram + address / 4, bytes);
 }
 static void attach_timing(struct rdp_core *dp)
 {
@@ -240,10 +264,11 @@ static void process_dpc_commands_at(struct rdp_core* dp, int from_rsp,
     if (dp->instruction_timing && (from_rsp || dp->vi_regs || dp->timing.observe_fetch)) {
         struct rdp_timing_bus bus = {0};
         if (dp->sample_bus) dp->sample_bus(dp->bus_context, &bus);
-        dp->timing.bus = bus.active ? &bus : NULL;
+        dp->timing.bus = bus.active || bus.fill_refresh_load ? &bus : NULL;
         dp->timing.rdram_commands = !(dp->dpc_regs[DPC_STATUS_REG] & DPC_STATUS_XBUS_DMEM_DMA);
         dp->timing.flush_spans = (dp->dpc_regs[DPC_STATUS_REG] & DPC_STATUS_FLUSH) != 0;
         uint32_t begin = dp->dpc_regs[DPC_CURRENT_REG] & 0xfffff8;
+        dp->timing.command_address = begin;
         /* The last fetch before wrap has an exclusive end of 1 << 24. */
         uint32_t end = dp->dpc_regs[DPC_END_REG] & ~7u;
         const uint32_t ram_size = dp->timing.rdram_bytes;
@@ -535,6 +560,15 @@ static void dpc_dma_deliver(struct rdp_core* dp, unsigned beats)
     regs[DPC_STATUS_REG] = (regs[DPC_STATUS_REG] & ~DPC_STATUS_XBUS_DMEM_DMA) | guest_xbus;
 }
 
+static void dpc_cancel_dma_event(struct cp0 *cp0)
+{
+    /* MMIO polling can finish a burst before the event handler runs.
+     * Rebase the CPU scheduler if this removes its next deadline. */
+    if (cp0->q.first && cp0->q.first->data.type == DP_DMA_EVT)
+        remove_interrupt_event(cp0);
+    else remove_event(&cp0->q, DP_DMA_EVT);
+}
+
 static void dpc_dma_advance(struct rdp_core* dp, int64_t now)
 {
     uint32_t* regs = dp->dpc_regs;
@@ -552,7 +586,7 @@ static void dpc_dma_advance(struct rdp_core* dp, int64_t now)
                 if (!get_event(&cp0->q, DP_DMA_EVT)) dpc_dma_schedule(dp, due);
                 break;
             }
-            remove_event(&cp0->q, DP_DMA_EVT);
+            dpc_cancel_dma_event(cp0);
             dpc_dma_deliver(dp, dp->dma_beats);
         }
         if (regs[DPC_CURRENT_REG] == dp->dma_end && (regs[DPC_STATUS_REG] & DPC_STATUS_END_VALID))
@@ -575,7 +609,7 @@ static void dpc_dma_advance(struct rdp_core* dp, int64_t now)
                 if (!get_event(&cp0->q, DP_DMA_EVT)) dpc_dma_schedule(dp, dp->dma_quarters);
                 break;
             }
-            remove_event(&cp0->q, DP_DMA_EVT);
+            dpc_cancel_dma_event(cp0);
             dpc_fifo_retire(dp, dp->dma_quarters);
         }
         uint32_t address = regs[DPC_CURRENT_REG];
@@ -583,6 +617,26 @@ static void dpc_dma_advance(struct rdp_core* dp, int64_t now)
         unsigned page = (2048 - (address & 2047)) / 8;
         if (beats > page) beats = page;
         dp->dma_beats = beats < DPC_BURST_WORDS ? beats : DPC_BURST_WORDS;
+        /* RI grants command reads in bursts. The address and read-return
+         * interval precedes the first beat, including on a restarted list.
+         * Once issued the burst keeps its deadline across CURRENT reads. */
+        if (!dp->dma_xbus && dp->instruction_timing && dp->mi->r4300->cache_timing) {
+            /* A continuous native DMA stream competes for each command
+             * grant. The opening wait already paid for the SP transfer
+             * if this burst starts on its completion edge. */
+            struct rsp_core *sp = dp->sp;
+            if (sp && !(sp->regs[SP_STATUS_REG] & SP_STATUS_HALT) && sp->dma_end_clock &&
+                dp->dma_quarters != sp->dma_end_clock * 4 - sp->dma_end_overhang &&
+                sp->dma_end_clock * 4 + 128 >= now && !(sp->fifo[0].memaddr & 0x1000)) {
+                unsigned beats_sp = ((sp->fifo[0].length & 0xff8) + 8) / 8;
+                if (beats_sp > 64) beats_sp = 64;
+                /* Reserve an additional 128-byte parcel for scanout. */
+                if (dp->vi_regs && dp->vi_regs[VI_H_START_REG] &&
+                    (dp->vi_regs[VI_STATUS_REG] & 3) >= 2) beats_sp += 16;
+                dp->dma_quarters += (beats_sp + 16) * 3;
+            }
+            dp->dma_quarters += 18 * 3;
+        }
     }
 }
 
@@ -809,7 +863,17 @@ static void write_dpc_regs_from(void* opaque, uint32_t address, uint32_t value, 
         }
         dp->dpc_regs[DPC_STATUS_REG] |= DPC_STATUS_START_VALID;
         break;
-    case DPC_END_REG:
+    case DPC_END_REG: {
+        /* A new range can take over the fetch cursor while a terminal
+         * FullSync still owns dispatch. The words ahead of the fence are
+         * already decoded. Allow a FIFO turn to retire them, then prefetch
+         * the successor into the stopped shuffler until another END. */
+        int terminal = dp->fb.rdram && dp->instruction_timing && dp->mi->r4300->cache_timing &&
+            (dp->dpc_regs[DPC_STATUS_REG] & (DPC_STATUS_START_VALID | DPC_STATUS_DMA_BUSY |
+                DPC_STATUS_FREEZE)) == DPC_STATUS_START_VALID &&
+            dp->pipe_sync_deadline > 0 && dp->pipe_sync_deadline * 4 - dp->pipe_sync_overhang > now &&
+            !dp->command_stopped && dp->command_count > DPC_REQUEST_LIMIT &&
+            dp->command_count == dp->command_decoded;
         masked_write(&dp->dpc_regs[reg], value, mask);
         dp->dpc_regs[reg] &= 0x00fffff8;
         if (dp->dpc_regs[DPC_STATUS_REG] & DPC_STATUS_START_VALID) {
@@ -825,7 +889,14 @@ static void write_dpc_regs_from(void* opaque, uint32_t address, uint32_t value, 
             dp->pipe_sync_deadline = -1;
             dp->pipe_sync_overhang = 0;
             if (dp->fb.rdram) {
-                if (dp->command_stopped && !(dp->dpc_regs[DPC_STATUS_REG] & DPC_STATUS_FREEZE)) {
+                if (terminal) {
+                    dp->command_stopped = 1;
+                    /* Bound the handoff by one full FIFO of RI grants. */
+                    int64_t turn = now + 3 * DPC_FIFO_WORDS * 18;
+                    for (unsigned i = 0; i < dp->command_decoded; ++i)
+                        if (dp->command_release[i] > turn)
+                            dp->command_release[i] = turn;
+                } else if (dp->command_stopped && !(dp->dpc_regs[DPC_STATUS_REG] & DPC_STATUS_FREEZE)) {
                     dpc_resume_commands(dp, now);
                     dpc_dma_advance(dp, now);
                 }
@@ -833,6 +904,7 @@ static void write_dpc_regs_from(void* opaque, uint32_t address, uint32_t value, 
             } else process_dpc_commands(dp, from_rsp);
         }
         break;
+    }
     }
 }
 

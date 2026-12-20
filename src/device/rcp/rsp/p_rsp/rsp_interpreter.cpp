@@ -49,6 +49,7 @@ ReturnMode Interpreter::run(uint32_t limit) {
         auto mode = execute_instruction(state, op);
         if (timed && prior_branch) {
             ++state.cycles;
+            ++state.redirects;
             pipeline = {};
             paired = false;
         }

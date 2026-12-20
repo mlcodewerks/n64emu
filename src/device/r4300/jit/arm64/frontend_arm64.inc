@@ -288,14 +288,6 @@ static n64emujit_entry compile_block(struct n64emujit* s, void* block,
                         emit_fetch_native(config, j, i, base_cycles[j], check_line,true);
                         unsigned reservation = r4300_cached_issue_reservation(config->compat_issue_clock, config->cache_timing);
                         if (config->cache_timing && !reservation && pipeline_live) {
-                            if (j == i && j == branch_index && branch_major == 17) {
-                                emit_pending_clocks(config,pending_cycles,pending_fetches);
-                                pending_cycles = pending_fetches = 0;
-                                emit_mem_imm(0x81,0,7,STATE,-1,0,offsetof(r4300_core,pipeline_fpu_cc),0);
-                                auto* no_cc = emit_jump(4);
-                                emit_addimm(CLOCKS,1,CLOCKS);
-                                patch_jump(no_cc,out);
-                            }
                             emit_ldi_native(ops[j], 0, j == i ? 0 : ops[j - 1], j != i);
                             if (!deferred_pipeline(config)) emit_pipeline_clear();
                             pipeline_live = 0;

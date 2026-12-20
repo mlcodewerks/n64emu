@@ -58,7 +58,9 @@ enum { VI_LINE_STATE_OFFSET = DP_DMA_PROGRESS_OFFSET + 36 + 32 * sizeof(int64_t)
        VI_LINE_STATE_TAG = 0x56494c4e };
 enum { RCP_TEST_STATE_OFFSET = VI_LINE_STATE_OFFSET + 12, RCP_TEST_STATE_TAG = 0x52435453 };
 enum { REFILL_STATE_TAG = 0x5245464c };
-_Static_assert(RCP_TEST_STATE_OFFSET + 36 + 2 * sizeof(struct rcp_span_buffer) + 44 <= 20480,
+enum { RCP_LATCH_STATE_TAG = 0x52434c54 };
+_Static_assert(RCP_TEST_STATE_OFFSET + 36 + 2 * sizeof(struct rcp_span_buffer) + 44 + 48 +
+    28 + sizeof(((struct fb *)0)->pending.words) <= 20480,
     "RCP state exceeds its reserved area");
 enum { RDP_ALPHA_STATE_TAG = 0x5244414cu };
 
@@ -944,7 +946,14 @@ int core_state_load(struct device* dev, const void *data)
     dev->r4300.vi_write_end = 0;
     dev->si.read_beat = 0;
     dev->si.read_end_clock = 0;
+    dev->si.command_clock = 0;
+    dev->dp.timing.triangle_z = UINT32_MAX;
+    dev->dp.timing.pipe_overlap = RDP_TIMING_SYNC_OVERLAP_CLOCKS;
+    dev->dp.timing.block_stream = 0;
+    dev->ri.last_refresh_read = 0;
+    dev->ri.deferred_line = 0;
     dev->sp.imem_write_end = 0;
+    dev->vi.blank_current_until = 0;
     if (version >= 0x00011a00 && GETDATA(curr, uint32_t) == RCP_TEST_STATE_TAG) {
         dev->si.regs[SI_IO_WRITE_REG] = GETDATA(curr, uint32_t);
         dev->vi.test_addr = GETDATA(curr, uint32_t) & 0x7f;
@@ -962,6 +971,30 @@ int core_state_load(struct device* dev, const void *data)
             dev->si.read_beat = beat <= 9 ? beat : 0;
             COPYARRAY(&dev->si.read_end_clock, curr, uint64_t, 1);
             COPYARRAY(&dev->sp.imem_write_end, curr, int64_t, 1);
+            if (GETDATA(curr, uint32_t) == RCP_LATCH_STATE_TAG) {
+                COPYARRAY(&dev->vi.blank_current_until, curr, int64_t, 1);
+                dev->dp.timing.triangle_z = GETDATA(curr, uint32_t);
+                COPYARRAY(&dev->si.command_clock, curr, uint64_t, 1);
+                unsigned overlap = GETDATA(curr, uint32_t);
+                if (overlap <= RDP_TIMING_SYNC_OVERLAP_CLOCKS) dev->dp.timing.pipe_overlap = overlap;
+                dev->dp.timing.block_stream = GETDATA(curr, uint32_t) == 1;
+                COPYARRAY(&dev->ri.last_refresh_read, curr, int64_t, 1);
+                COPYARRAY(&dev->ri.deferred_line, curr, uint64_t, 1);
+                struct fb *fb = &dev->dp.fb;
+                COPYARRAY(&fb->pending.begin, curr, int64_t, 1);
+                COPYARRAY(&fb->pending.end, curr, int64_t, 1);
+                fb->pending.address = GETDATA(curr, uint32_t);
+                fb->pending.stride = GETDATA(curr, uint32_t);
+                unsigned bytes = GETDATA(curr, uint32_t);
+                if (bytes && bytes <= sizeof(fb->pending.words) && fb->pending.stride &&
+                    !(bytes % fb->pending.stride) && !((fb->pending.address | fb->pending.stride) & 3) &&
+                    (uint64_t)fb->pending.address + bytes <= dev->rdram.dram_size &&
+                    fb->pending.begin >= 0 && fb->pending.end > fb->pending.begin &&
+                    fb->pending.end - fb->pending.begin <= INT32_MAX) {
+                    fb->pending.bytes = bytes;
+                    COPYARRAY(fb->pending.words, curr, uint32_t, bytes / 4);
+                }
+            }
         }
     }
 #ifdef __LIBRETRO__
@@ -1000,6 +1033,7 @@ int core_state_load(struct device* dev, const void *data)
                 (uint64_t)(dev->dp.dpc_regs[DPC_BUFBUSY_REG + i] & 0xffffff) * 3;
     }
     dev->dp.timing.validate_uniform_ram = 1;
+    if (dev->dp.fb.pending.bytes) protect_framebuffers(&dev->dp.fb);
     curr = data_0001_0200 + RDP_SYNC_STATE_OFFSET;
     if (version >= 0x00011a00 && GETDATA(curr, uint32_t) == RDP_SYNC_STATE_TAG) {
         uint32_t overlap = GETDATA(curr, uint32_t);
@@ -1792,6 +1826,20 @@ int core_state_save(const struct device* dev, void *data)
     PUTDATA(curr, uint32_t, dev->si.read_beat);
     PUTDATA(curr, uint64_t, dev->si.read_end_clock);
     PUTDATA(curr, int64_t, dev->sp.imem_write_end);
+    PUTDATA(curr, uint32_t, RCP_LATCH_STATE_TAG);
+    PUTDATA(curr, int64_t, dev->vi.blank_current_until);
+    PUTDATA(curr, uint32_t, dev->dp.timing.triangle_z);
+    PUTDATA(curr, uint64_t, dev->si.command_clock);
+    PUTDATA(curr, uint32_t, dev->dp.timing.pipe_overlap);
+    PUTDATA(curr, uint32_t, dev->dp.timing.block_stream);
+    PUTDATA(curr, int64_t, dev->ri.last_refresh_read);
+    PUTDATA(curr, uint64_t, dev->ri.deferred_line);
+    PUTDATA(curr, int64_t, dev->dp.fb.pending.begin);
+    PUTDATA(curr, int64_t, dev->dp.fb.pending.end);
+    PUTDATA(curr, uint32_t, dev->dp.fb.pending.address);
+    PUTDATA(curr, uint32_t, dev->dp.fb.pending.stride);
+    PUTDATA(curr, uint32_t, dev->dp.fb.pending.bytes);
+    PUTARRAY(dev->dp.fb.pending.words, curr, uint32_t, dev->dp.fb.pending.bytes / 4);
     if (!rdp_counters_save(&dev->dp.counters,
             save->data + 16788288 + sizeof(queue) + 4 + RDP_COUNTER_STATE_OFFSET,
             RDP_COUNTER_STATE_BYTES)) { free(save->data); free(save); return 0; }

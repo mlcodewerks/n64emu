@@ -34,11 +34,13 @@ enum {
      * as the native region/event bound. Compatibility and audio checks:
      * benchmarks/fast-timing-study/DK64_ACCURATE_REGRESSION.md.
      * This is an approximation of contention, not measured bus arbitration. */
+    R4300_WRITEBACK_GRANT = 1u << 29,
     R4300_UNCACHED_GRANT = 1u << 30,
     R4300_ICACHE_GRANT_WINDOW = 64, /* half CPU clocks */
-    R4300_ICACHE_HANDOFF_CYCLES = 8,
     R4300_ICACHE_ROW_CYCLES = 6,
-    R4300_ICACHE_FILL_IDLE_CYCLES = 36,
+    R4300_ICACHE_FILL_IDLE_CYCLES = 45,
+    /* Fill mode writes color without texture or framebuffer reads. */
+    R4300_ICACHE_FILL_RECT_CYCLES = 80,
     R4300_ICACHE_FILL_BUSY_CYCLES = 128,
     R4300_ICACHE_FILL_CYCLES = R4300_ICACHE_FILL_BUSY_CYCLES,
     R4300_DCACHE_FILL_CYCLES = 41,

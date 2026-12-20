@@ -1,3 +1,4 @@
+#include "../div_word.h"
 /* Xbyak_aarch64 host emitter for the shared n64emuJIT frontend.
  * SPDX-License-Identifier: BSD-3-Clause */
 #include <xbyak_aarch64/xbyak_aarch64.h>

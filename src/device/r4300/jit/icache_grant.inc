@@ -32,7 +32,6 @@ static void emit_icache_grant(const n64emujit_config *config, int cost, int elap
     emit_reg_op(0x31, temp, elapsed, 0);
     emit_imm_op(7, elapsed, 512, 0);
     auto *other_bank = emit_jump(3);
-    emit_addimm(cost, R4300_ICACHE_HANDOFF_CYCLES, cost);
     emit_reg_op(0x85, elapsed, elapsed, 0);
     auto *open = emit_jump(4);
     emit_addimm(cost, R4300_ICACHE_ROW_CYCLES, cost);

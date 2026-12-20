@@ -81,6 +81,12 @@ static void emit_icache_fill_cycles(const n64emujit_config *config, unsigned des
  emit_mem(0x8b,1,RCX,R12,-1,0,offsetof(struct r4300_core,cp0.count_clock));
  emit_reg_op(0x01,RCX,R11,1);
  emit_reg_op(0x39,R11,R10,1);auto *idle=emit_jump(14);emit_movimm(R4300_ICACHE_FILL_BUSY_CYCLES,RDX);
+ emit_mem(0x8b,1,R11,R12,-1,0,offsetof(struct r4300_core,vi));
+ emit_mem(0x8b,1,R11,R11,-1,0,offsetof(struct vi_controller,dp));
+ emit_mem(0x8b,0,R10,R11,-1,0,offsetof(struct rdp_core,timing)+offsetof(struct rdp_timing,cycle_type));
+ emit_addimm(R10,-3,R10);emit_reg_op(0x85,R10,R10,0);auto *other_mode=emit_jump(5);
+ emit_movimm(R4300_ICACHE_FILL_RECT_CYCLES,RDX);
+ patch_jump(other_mode,out);
  patch_jump(idle,out);patch_jump(no_dp,out);patch_jump(no_vi,out);
  if (dest != RAX) JIT(pop(Xbyak::Reg64(RCX)));
  emit_icache_grant(config, RDX, R10, R11, R12, R13, 0, [dest](int line) {
@@ -401,6 +407,11 @@ static void emit_ldi_native(uint32_t instruction, int fp, uint32_t previous, int
     uint32_t candidates = r4300_pipeline_ldi_gprs(instruction);
     if (!fp && !candidates) return;
     emit_mem(0x8b, 1, RAX, R12, -1, 0, offsetof(struct r4300_core, pipeline_load_mask));
+    if (fp && native_store(instruction)) {
+        /* A preceding arithmetic result stalls the store like an FPR load. */
+        emit_mem(0x8b, 1, RDX, R12, -1, 0, offsetof(struct r4300_core, pipeline_fpu_result_mask));
+        emit_reg_op(0x09, RDX, RAX, 1);
+    }
     unsigned char* fpr_history = NULL;
     if (fp) {
         // Restored history can contain both banks. The shared detector gives

@@ -35,15 +35,25 @@ static void check_integer_behavior(int cached)
         uint64_t product = (uint64_t)cpu.regs[1] * (uint64_t)rhs35;
         execute_test_op(0x00220018); /* MULT */
         assert(cpu.lo == (int32_t)product && cpu.hi == (int32_t)(product >> 32));
-        int64_t numerator = (int32_t)cpu.regs[1], denominator = cpu.regs[2];
-        execute_test_op(0x0022001a); /* DIV uses full signed divisor */
+        /* Host division is an oracle only for canonical word divisors.
+         * Exercise malformed inputs separately with hardware results. */
+        int64_t numerator = (int32_t)cpu.regs[1], denominator = (int32_t)cpu.regs[2];
+        cpu.regs[2] = denominator;
+        execute_test_op(0x0022001a);
         assert(cpu.lo == (int32_t)(numerator / denominator));
         assert(cpu.hi == (int32_t)(numerator % denominator));
+        cpu.regs[2] = (int64_t)random;
+        execute_test_op(0x0022001a);
+        assert((uint32_t)cpu.hi + (uint32_t)cpu.lo * (uint32_t)random == (uint32_t)numerator);
         execute_test_op(0x00221807); /* SRAV */
         assert(cpu.regs[3] == (int32_t)(cpu.regs[2] >> (cpu.regs[1] & 31)));
         execute_test_op(0x00021803 | ((i & 31) << 6)); /* SRA */
         assert(cpu.regs[3] == (int32_t)(cpu.regs[2] >> (i & 31)));
     }
+    cpu.regs[1] = 101;
+    cpu.regs[2] = INT64_C(0xfffffffd);
+    execute_test_op(0x0022001a);
+    assert(cpu.lo == -1431655765 && cpu.hi == 102);
     setup(cached);
     cpu.regs[1] = INT32_MAX; cpu.regs[2] = 1;
     execute_test_op(0x00220020); /* ADD $zero must still overflow */

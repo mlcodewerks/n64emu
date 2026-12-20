@@ -303,6 +303,39 @@ static void check_ai_fetch_visibility(struct mi_controller *mi, struct ri_contro
     read_ai_regs(&ai, AI_STATUS_REG * 4, &remaining);
     assert(remaining == 0x01100000);
     write_ai_regs(&ai, AI_STATUS_REG * 4, 0, UINT32_MAX);
+
+    /* Promotion frees the descriptor as soon as its tail is buffered.
+     * The next sample is still due after the complete first buffer. */
+    poweron_ai(&ai);
+    capture.bytes = 0;
+    cp0->count_clock = 0;
+    write_ai_regs(&ai, AI_BITRATE_REG * 4, 1, UINT32_MAX);
+    write_ai_regs(&ai, AI_CONTROL_REG * 4, 1, UINT32_MAX);
+    write_ai_regs(&ai, AI_DACRATE_REG * 4, 999, UINT32_MAX);
+    write_ai_regs(&ai, AI_LEN_REG * 4, 32, UINT32_MAX);
+    write_ai_regs(&ai, AI_DRAM_ADDR_REG * 4, 0x100, UINT32_MAX);
+    write_ai_regs(&ai, AI_LEN_REG * 4, 32, UINT32_MAX);
+    write_ai_regs(&ai, AI_STATUS_REG * 4, 0, UINT32_MAX);
+    cp0->count_clock = 3000;
+    ai_fetch_event(&ai);
+    assert(ai.regs[AI_STATUS_REG] & UINT32_C(0x80000000));
+    cp0->count_clock = 4000;
+    ai_fetch_event(&ai);
+    assert(!(ai.regs[AI_STATUS_REG] & UINT32_C(0x80000000)));
+    assert((mi->regs[MI_INTR_REG] & MI_INTR_AI) && ai.fifo[0].address == 0x100);
+    assert(ai.dma_start_clock == 8000 && capture.bytes == 32);
+    write_ai_regs(&ai, AI_STATUS_REG * 4, 0, UINT32_MAX);
+    /* The final sample is still playing when software sees an empty
+     * slot. A new write must not leave FULL set behind that sample. */
+    cp0->count_clock = 15000;
+    read_ai_regs(&ai, AI_LEN_REG * 4, &remaining);
+    assert(!remaining && ai.last_read == 4);
+    read_ai_regs(&ai, AI_STATUS_REG * 4, &remaining);
+    assert(!(remaining & 0xc0000000u));
+    write_ai_regs(&ai, AI_LEN_REG * 4, 32, UINT32_MAX);
+    assert((ai.regs[AI_STATUS_REG] & 0xc0000000u) == 0x40000000u);
+    assert(ai.dma_start_clock == 16000 && ai.last_read == 32);
+    write_ai_regs(&ai, AI_STATUS_REG * 4, 0, UINT32_MAX);
 }
 
 static void check_shared_sp_dma(struct mi_controller *mi, struct ri_controller *ri, struct rdp_core *dp)
@@ -342,6 +375,23 @@ static void check_shared_sp_dma(struct mi_controller *mi, struct ri_controller *
     assert(!rsp_sync_native_dma(&sp, 39));
     assert(spmem[0x100 / 4] == 0x99aabbcc && !sp.regs[SP_DMA_BUSY_REG]);
 
+    /* A new DMEM grant must move only unretired command slots. The
+     * two decoded slots straddle the SP request and the third is raw. */
+    struct rdp_core busy = {.instruction_timing = 1, .command_decoded = 2,
+        .command_count = 3, .command_release = {100, 360, 0x12345678}};
+    busy.timing.deadline = 200;
+    sp.dp = &busy;
+    sp.slice_start_clock = 40;
+    mi->r4300->cache_timing = 1;
+    assert(!rsp_queue_native_dma(&sp, SP_RD_LEN_REG, 15));
+    rsp_track_native_dma(&sp, 0, 10);
+    assert(busy.timing.deadline > 200 && busy.command_release[0] == 100);
+    assert(busy.command_release[1] == 360 + 4 * (busy.timing.deadline - 200));
+    assert(busy.command_release[2] == 0x12345678);
+    assert(!rsp_sync_native_dma(&sp, 64) && !sp.regs[SP_DMA_BUSY_REG]);
+    sp.dp = dp;
+    mi->r4300->cache_timing = 0;
+
     write_rsp_regs2(&sp, SP_IBIST_REG * 4, 4, UINT32_MAX);
     write_rsp_regs2(&sp, SP_IBIST_REG * 4, 1, UINT32_MAX);
     mi->r4300->cp0.count_clock += 24575;
@@ -371,7 +421,7 @@ static void check_rcp_registers(struct mi_controller* mi, struct ri_controller* 
     mi->ique = 0;
 
     assert(ri->regs[RI_MODE_REG] == 14 && ri->regs[RI_LATENCY_REG] == 15);
-    static const unsigned expected[] = {15, 127, 30, 255, 0x7fffff, 15, 0, 0xff00};
+    static const unsigned expected[] = {15, 127, 30, 255, 0x7fffff, 15, 0, 0xff};
     for (unsigned i = 0; i < RI_REGS_COUNT; ++i)
         write_ri_regs(ri, i * 4, UINT32_MAX, UINT32_MAX);
     for (unsigned i = 0; i < RI_REGS_COUNT; ++i) {
@@ -380,6 +430,14 @@ static void check_rcp_registers(struct mi_controller* mi, struct ri_controller* 
     }
     write_ri_regs(ri, RI_CONFIG_REG * 4, 0, 0x0f);
     assert(ri->regs[RI_CONFIG_REG] == 0x70 && !ri->regs[RI_CURRENT_LOAD_REG]);
+    ri_access_bank(ri, 0x1000, 1, 0);
+    ri_access_bank(ri, 0x101000, 1, 0);
+    ri_access_bank(ri, 0x17fc, 0, 0);
+    assert(ri->regs[RI_WERROR_REG] == 0x3ff);
+    ri_access_bank(ri, 0x1800, 0, 0);
+    assert(ri->regs[RI_WERROR_REG] == 0x2ff);
+    ri_access_bank(ri, 0x100000, 0, 0);
+    assert(ri->regs[RI_WERROR_REG] == 0xff);
 
     struct vi_controller vi = {0};
     init_vi(&vi, 48681812, 60, mi, NULL);
@@ -455,7 +513,7 @@ static void check_vi_line_interrupt(void)
     write_vi_regs(&vi, VI_STATUS_REG * 4, 0, UINT32_MAX);
     uint32_t current;
     read_vi_regs(&vi, VI_CURRENT_REG * 4, &current);
-    assert(current == 0);
+    assert(current & 1u); /* The preceding field is still visible during sync. */
     write_vi_regs(&vi, VI_V_INTR_REG * 4, 0, UINT32_MAX);
     assert(vi_line_pending && vi_line_count == 2007);
     vi_line_pending = false;
@@ -497,6 +555,14 @@ int main(void)
     write_vi_regs(&vi,VI_X_SCALE_REG*4,UINT32_MAX,UINT32_MAX);read_vi_regs(&vi,VI_X_SCALE_REG*4,&value);assert(value==0x0fff0fff);
     cpu.cp0.count_clock=607;read_vi_regs(&vi,VI_CURRENT_REG*4,&value);assert(value==4);
     cpu.cp0.count_clock=608;read_vi_regs(&vi,VI_CURRENT_REG*4,&value);assert(value==6);
+    cpu.cp0.count_clock = 820;
+    write_vi_regs(&vi, VI_STATUS_REG * 4, 0, 3);
+    cpu.cp0.count_clock += 8;
+    read_vi_regs(&vi, VI_CURRENT_REG * 4, &value);
+    assert(value == 8); /* Sampled on blanking, not the last CPU read. */
+    cpu.cp0.count_clock += 8;
+    read_vi_regs(&vi, VI_CURRENT_REG * 4, &value);
+    assert(value == 0);
     struct rdp_core dp={0};struct pi_controller pi;init_pi(&pi,get_cart,NULL,NULL,&mi,&ri,&dp);poweron_pi(&pi);
     for(unsigned direction=0;direction<2;++direction){
         write_pi_regs(&pi,PI_STATUS_REG*4,PI_STATUS_RESET,UINT32_MAX);
@@ -576,6 +642,28 @@ int main(void)
     read_ri_regs(&ri, RI_REFRESH_REG * 4, &value);
     assert(value == 0x10000);
 
+    /* Sustained reads crossing HSYNC occupy the refresh register port.
+     * A second read in that line cannot cancel the same edge twice. */
+    cpu.cache_timing = 1;
+    write_ri_regs(&ri, RI_REFRESH_REG * 4, 0x63634, UINT32_MAX);
+    cpu.cp0.count_clock = 3052;
+    read_ri_regs(&ri, RI_REFRESH_REG * 4, &value);
+    assert(value == 0x63634);
+    cpu.cp0.count_clock = 3073;
+    read_ri_regs(&ri, RI_REFRESH_REG * 4, &value);
+    assert(value == 0x63634);
+    cpu.cp0.count_clock = 3074;
+    read_ri_regs(&ri, RI_REFRESH_REG * 4, &value);
+    assert(value == 0x63634);
+    cpu.cp0.count_clock = 4076;
+    read_ri_regs(&ri, RI_REFRESH_REG * 4, &value);
+    assert(value == 0x63634);
+    cpu.cp0.count_clock = 4097;
+    read_ri_regs(&ri, RI_REFRESH_REG * 4, &value);
+    assert(value == 0x73634);
+    cpu.cache_timing = 0;
+    cpu.cp0.count_clock = 2048;
+
     const uint8_t read_pad[] = { 0xff, 1, 4, 1, 0, 0, 0, 0, 0xfe };
     si.dma_duration = 0;
     for (unsigned connected = 0; connected < 2; ++connected) {
@@ -586,6 +674,26 @@ int main(void)
         assert(event_type == SI_INT);
         if (connected) assert(event_delay >= 28000 && event_delay < 29000);
         else assert(event_delay >= 26000 && event_delay < 27000);
+        si_end_of_dma_event(&si);
+    }
+    /* PIF processing can proceed after WR64B. An early RD64B overlaps
+     * the gap, a late RD64B still owes the entire reply transfer. */
+    unsigned immediate = event_delay;
+    for (unsigned i = 0; i < 16; ++i) dram[64 + i] = fromhl(pif_words[i]);
+    dram[79] = 1;
+    const unsigned gaps[] = {0, 2048, 100000};
+    for (unsigned i = 0; i < 3; ++i) {
+        write_si_regs(&si, SI_DRAM_ADDR_REG * 4, 0x100, UINT32_MAX);
+        write_si_regs(&si, SI_PIF_ADDR_WR64B_REG * 4, 0x1fc007c0, UINT32_MAX);
+        cpu.cp0.count_clock += event_delay;
+        si_end_of_dma_event(&si);
+        cpu.cp0.count_clock += gaps[i];
+        write_si_regs(&si, SI_DRAM_ADDR_REG * 4, 0x100, UINT32_MAX);
+        write_si_regs(&si, SI_PIF_ADDR_RD64B_REG * 4, 0x1fc007c0, UINT32_MAX);
+        if (i == 0) assert(event_delay == immediate);
+        else if (i == 1) assert(event_delay == immediate - (gaps[i] - 128));
+        else assert(event_delay < immediate - 2048 && event_delay > 20000);
+        assert(!si.command_clock);
         si_end_of_dma_event(&si);
     }
     /* The timed SI exposes one doubleword at a time. The controller is
@@ -602,6 +710,7 @@ int main(void)
     uint64_t deadline = si.read_end_clock;
     for (unsigned beat = 1; beat <= 8; ++beat) {
         assert(si.read_beat == beat && event_type == SI_INT && event_delay);
+        if (beat > 1) assert(event_delay == 192);
         cpu.cp0.count_clock += event_delay;
         cpu.cp0.regs[CP0_COUNT_REG] += event_delay;
         si_end_of_dma_event(&si);

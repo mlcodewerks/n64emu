@@ -31,7 +31,14 @@ struct fb
     unsigned int native_refresh_pending;
     core_framebuffer_info infos[FB_INFOS_COUNT];
     unsigned int once;
-    uint32_t timing_address[8], timing_bytes[8];
+    uint32_t timing_address[9], timing_bytes[9];
+    /* The software renderer commits a primitive at once. Keep a bounded
+     * copy of compact targets for CPU reads during the span walk. */
+    struct {
+        int64_t begin, end;
+        uint32_t address, bytes, stride;
+        uint32_t words[128];
+    } pending;
 };
 
 void init_fb(struct fb* fb,

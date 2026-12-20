@@ -208,7 +208,11 @@ static osal_force_inline unsigned int r4300_pipeline_cycles(struct r4300_core* r
     /* COP1 has no EX->EX bypass for a computational result.  The encoded
      * execution rate has already elapsed; a directly dependent arithmetic or
      * compare consumer needs one additional clock for DC->EX forwarding. */
-    if (r->pipeline_fpu_result_mask && cu1 && major == 0x11) {
+    if (r->pipeline_fpu_result_mask && cu1 && (major == 0x39 || major == 0x3d)) {
+        /* A store needs the preceding COP1 result on its data input. */
+        if (r->pipeline_fpu_result_mask & r4300_pipeline_fpr(r4300_pipeline_fpr_index(rt, fr)))
+            ++stalls;
+    } else if (r->pipeline_fpu_result_mask && cu1 && major == 0x11) {
         /* MFC1 and DMFC1 also consume fs before a preceding arithmetic
          * result is available. CFC1 reads the control register instead. */
         uint64_t reads = d ? r4300_pipeline_fpu_reads(op, d, fr) :
@@ -216,11 +220,8 @@ static osal_force_inline unsigned int r4300_pipeline_cycles(struct r4300_core* r
         if (reads & r->pipeline_fpu_result_mask) ++stalls;
     }
 
-    /* A compare writes the FCR31 condition bit; an immediately following BC1
-     * must likewise wait for the result to leave EX. */
-    if (cu1 && r->pipeline_fpu_cc && major == 0x11 && rs == 8)
-        ++stalls;
-
+    /* BC1 sees the preceding compare through FCC forwarding, without
+     * the extra dependency clock charged for an FPR data consumer. */
     {
         /* A load following a non-store cannot incur DCB and cannot leave
          * store history. Its transfer will resolve cacheability itself. */

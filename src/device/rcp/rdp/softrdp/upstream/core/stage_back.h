@@ -660,6 +660,11 @@ static SR_ALWAYS_INLINE sr_result stage_write_color(sr_memory *memory,
     const sr_result result = framebuffer_read_memory_address(
         memory, size, color_address, need_read, sample, &memory_pixel);
     if (result != SR_OK) return result;
+    if (!state->blend.image_read && state->blend.force_blend &&
+        (state->blend.input_mask & RDP_BLENDER_INPUT_MEMORY) && size != RDP_SIZE_4BPP) {
+        memory_pixel.color = memory->memory_color;
+        memory_pixel.color.a = 0xe0u; /* Coverage defaults to full. */
+    }
     const uint8_t memory_coverage = memory_pixel.coverage;
     const bool overflow = ((coverage + memory_coverage) & 8u) != 0u;
     /* The coverage blend also requires the depth test's `farther`: an edge

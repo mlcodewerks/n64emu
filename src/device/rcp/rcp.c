@@ -248,6 +248,15 @@ static void fifo_push(struct ai_controller* ai)
         else
 #endif
         ai->regs[AI_STATUS_REG] |= AI_STATUS_FULL;
+#ifndef N64EMU_USF
+        /* AI_LEN and BUSY drop at the last half-beat. A descriptor
+         * submitted in that window owns the DMA slot immediately. Carry
+         * the final sample's playback deadline through fifo_pop(). */
+        if (ai_dma_enabled(ai) && ai->last_read < 8) {
+            remove_event(&ai->mi->r4300->cp0.q, AI_INT);
+            ai_end_of_dma_event(ai);
+        }
+#endif
     }
     else
     {
@@ -383,7 +392,15 @@ void ai_fetch_event(void* opaque)
     struct ai_controller* ai = (struct ai_controller*)opaque;
     if ((ai->regs[AI_STATUS_REG] & AI_STATUS_BUSY) && ai_dma_enabled(ai)) {
         ai_hand_over_played(ai, get_remaining_dma_length(ai));
-        ai_schedule_fetch(ai);
+        /* The final prefetched doubleword frees the DMA slot before the
+         * DAC consumes it. Keep the next buffer's playback origin at the
+         * old sample deadline so early promotion never changes pitch. */
+        if ((ai->regs[AI_STATUS_REG] & AI_STATUS_FULL) &&
+            ai->fetched == ai->fifo[0].length && ai->last_read &&
+            ai->fifo[0].length > sizeof(ai->prefetch)) {
+            remove_event(&ai->mi->r4300->cp0.q, AI_INT);
+            ai_end_of_dma_event(ai);
+        } else ai_schedule_fetch(ai);
     }
 #else
     (void)opaque;
@@ -1101,9 +1118,13 @@ static const uint32_t ri_reg_mask[RI_REGS_COUNT] = {
 void poweron_ri(struct ri_controller* ri)
 {
     memset(ri->regs, 0, RI_REGS_COUNT*sizeof(uint32_t));
+    ri->last_refresh_read = 0;
+    ri->deferred_line = 0;
+    memset(ri->open_page, 0, sizeof(ri->open_page));
+    memset(ri->dirty_since, 0, sizeof(ri->dirty_since));
     ri->regs[RI_MODE_REG] = 0xe; /* standby, both stop bits set */
     ri->regs[RI_LATENCY_REG] = 0xf;
-    ri->regs[RI_WERROR_REG] = 0xff00; /* all banks dirty, none valid */
+    ri->regs[RI_WERROR_REG] = 0xff; /* initialized banks, no pending writes */
 }
 
 
@@ -1116,11 +1137,8 @@ static uint32_t ri_bank_phase(const struct ri_controller *ri)
     const struct vi_controller *vi = cpu ? cpu->vi : NULL;
     if (!vi || !vi->clock) return 0;
     cp0_update_count(cpu);
-    const uint64_t ticks = cpu->cp0.count_clock;
-    const uint64_t video = ticks / 46875000 * vi->clock +
-        ticks % 46875000 * vi->clock / 46875000;
-    const unsigned period = (vi->regs[VI_H_SYNC_REG] & 0xfff) + 1;
-    return ((video / period) & 1) << 16;
+    const uint64_t video = vi_video_ticks(vi, cpu->cp0.count_clock);
+    return ((video / vi_horizontal_period(vi)) & 1) << 16;
 }
 
 void read_ri_regs(void* opaque, uint32_t address, uint32_t* value)
@@ -1129,8 +1147,55 @@ void read_ri_regs(void* opaque, uint32_t address, uint32_t* value)
     uint32_t reg = ri_reg(address);
 
     *value = ri->regs[reg] & ri_reg_mask[reg];
-    if (reg == RI_REFRESH_REG && (*value & 0x20000))
-        *value ^= ri_bank_phase(ri);
+    if (reg == RI_WERROR_REG && (ri->regs[RI_REFRESH_REG] & 0x20000)) {
+        struct r4300_core *cpu = ri->rdram ? ri->rdram->r4300 : NULL;
+        const struct vi_controller *vi = cpu ? cpu->vi : NULL;
+        if (vi && vi->clock) {
+            cp0_update_count(cpu);
+            unsigned period = vi_horizontal_period(vi);
+            uint64_t line = vi_video_ticks(vi, cpu->cp0.count_clock) / period;
+            unsigned bank = (line ^ (ri->regs[RI_REFRESH_REG] >> 16)) & 1;
+            for (unsigned i = 0; i < 8; ++i) {
+                unsigned bit = 0x100u << i;
+                if (!(*value & bit)) continue;
+                uint64_t written = vi_video_ticks(vi, ri->dirty_since[i]) / period;
+                /* Each horizontal edge services the previously selected
+                 * bank parity. Two edges cover both sets. */
+                if (line - written > 1 || (line != written && (i & 1) != bank))
+                    *value &= ~bit;
+            }
+            ri->regs[reg] = *value;
+        }
+    }
+    if (reg == RI_REFRESH_REG && (*value & 0x20000)) {
+        uint32_t phase = ri_bank_phase(ri);
+        struct r4300_core *cpu = ri->rdram ? ri->rdram->r4300 : NULL;
+        if (cpu && cpu->cache_timing && cpu->vi && cpu->vi->clock) {
+            /* Tight RI polling can miss a bank advance. Estimate the
+             * register-port conflict as five RCP clocks at horizontal
+             * sync, while a previous refresh grant is still live. */
+            int64_t now = cpu->cp0.count_clock;
+            int64_t age = now - ri->last_refresh_read;
+            unsigned delay = ((*value >> (*value & 0x40000 ? 0 : 8)) & 255) + 1;
+            if (ri->last_refresh_read > 0 && age > 0 && age <= delay * 3 / 4) {
+                const struct vi_controller *vi = cpu->vi;
+                unsigned period = vi_horizontal_period(vi);
+                uint64_t line = vi_video_ticks(vi, now) / period;
+                unsigned elapsed = (unsigned)(vi_video_ticks(vi, now) % period);
+                /* A deferred request gets priority at the next HSYNC.
+                 * Polling in phase with the line clock cannot starve RI. */
+                if (line != ri->deferred_line &&
+                    elapsed * UINT64_C(62500000) < 5u * (uint64_t)vi->clock &&
+                    vi_video_ticks(vi, ri->last_refresh_read) / period < line) {
+                    ri->deferred_line = line + 1;
+                    ri->regs[reg] ^= 0x10000;
+                    phase ^= 0x10000;
+                }
+            }
+            ri->last_refresh_read = now;
+        }
+        *value ^= phase;
+    }
     if (reg == RI_CURRENT_LOAD_REG)
         *value = (ri->regs[RI_ERROR_REG] & 1) | 6 |
             (ri->regs[RI_MODE_REG] & 8) | (ri->regs[RI_SELECT_REG] & 16);
@@ -1143,6 +1208,8 @@ void write_ri_regs(void* opaque, uint32_t address, uint32_t value, uint32_t mask
 
     if (reg == RI_REFRESH_REG) {
         uint32_t phase = ri_bank_phase(ri);
+        ri->last_refresh_read = 0;
+        ri->deferred_line = 0;
         if (ri->regs[reg] & 0x20000) ri->regs[reg] ^= phase;
         masked_write(&ri->regs[reg], value, mask & ri_reg_mask[reg]);
         if (ri->regs[reg] & 0x20000) ri->regs[reg] ^= phase;
@@ -1150,7 +1217,7 @@ void write_ri_regs(void* opaque, uint32_t address, uint32_t value, uint32_t mask
     else if (reg == RI_ERROR_REG)
         ri->regs[reg] = 0;
     else if (reg == RI_WERROR_REG)
-        ri->regs[reg] = 0xff00;
+        ri->regs[reg] = 0xff;
     else
         masked_write(&ri->regs[reg], value, mask & ri_reg_mask[reg]);
 }
@@ -1183,6 +1250,8 @@ void rcp_sample_rdram_bus(void *opaque, struct rdp_timing_bus *bus)
     if (cp0->count_clock < 0) return;
     const uint64_t now = (uint64_t)cp0->count_clock * 4;
     const struct vi_controller *vi = &dev->vi;
+    /* Fill writes hide part of refresh in the write handoff. */
+    bus->fill_refresh_load = ri_refresh_load(vi, &dev->ri, 1, 6);
     uint32_t half_lines = (vi->regs[VI_V_SYNC_REG] & 1023) + 1;
     uint64_t field = (uint64_t)vi->field_ticks * 4;
     uint32_t line = (uint32_t)(field * 2 / half_lines);
@@ -1388,14 +1457,26 @@ static unsigned int si_duration(struct si_controller* si, int read)
             clocks = si_packet_clocks(packet, false);
         }
     }
-    return (clocks*3 + 3)/4;
+    unsigned ticks = (clocks*3 + 3)/4;
+    if (read && si->command_clock && !si->cic_challenge) {
+        /* The PIF can work on the command list between the WR interrupt
+         * and RD64B. Only the channel-dependent part can overlap. The
+         * serial reply and the RDRAM beats still have to run on a late RD. */
+        uint64_t now = si->mi->r4300->cp0.count_clock;
+        /* Allow one PIF handoff before the first channel starts. */
+        uint64_t start = si->command_clock + 128;
+        unsigned setup = (si_packet_clocks(si->pif->ram, false) - 9020) * 3 / 4;
+        if (now > start)
+            ticks -= now - start < setup ? (unsigned)(now - start) : setup;
+    }
+    return ticks;
 #endif
 }
 
 /* The 64-byte PIF reply arrives on the serial bus in eight bursts.
  * Spread the data phase over the transfer time of an unprocessed packet.
  * Keep the interrupt edge fixed even when the CPU services a beat late. */
-enum { SI_BEAT_TICKS = 375, SI_TAIL_TICKS = 48 };
+enum { SI_BEAT_TICKS = 192, SI_TAIL_TICKS = 48 };
 static unsigned si_read_remaining(unsigned beat)
 {
     return beat <= 8 ? (8 - beat) * SI_BEAT_TICKS + SI_TAIL_TICKS : 0;
@@ -1410,6 +1491,7 @@ static void start_si_dma(struct si_controller* si, bool to_rdram)
     si->regs[SI_STATUS_REG] |= SI_STATUS_DMA_BUSY;
     struct cp0* cp0 = &si->mi->r4300->cp0;
     unsigned duration = si_duration(si, to_rdram) + add_random_interrupt_time(si->mi->r4300);
+    si->command_clock = 0;
     si->read_beat = 0;
     if (to_rdram && si->mi->r4300->cache_timing && !si->dma_duration &&
         duration > si_read_remaining(1)) {
@@ -1442,6 +1524,7 @@ void poweron_si(struct si_controller* si)
     si->dma_dram_addr = 0;
     si->read_beat = 0;
     si->read_end_clock = 0;
+    si->command_clock = 0;
 }
 
 
@@ -1500,11 +1583,15 @@ void si_end_of_dma_event(void* opaque)
     /* DRAM -> PIF : start the PIF processing */
     if (si->dma_dir == SI_DMA_WRITE) {
         if (si->regs[SI_STATUS_REG] & SI_STATUS_IO_BUSY) {
+            si->command_clock = 0;
             process_pif_ram(si->pif);
         } else {
             copy_pif_rdram(si, 0, PIF_RAM_SIZE);
-            if ((si->regs[SI_PIF_ADDR_WR64B_REG] & SI_PIF_ADDR_MASK) >= PIF_ROM_SIZE)
+            if ((si->regs[SI_PIF_ADDR_WR64B_REG] & SI_PIF_ADDR_MASK) >= PIF_ROM_SIZE) {
+                if (si->pif->ram[PIF_RAM_SIZE - 1] & 1)
+                    si->command_clock = si->mi->r4300->cp0.count_clock;
                 process_pif_ram(si->pif);
+            }
         }
     }
     /* PIF -> DRAM : copy to RDRAM */
@@ -1574,10 +1661,28 @@ static unsigned int vi_v_total(const struct vi_controller* vi)
     return (vi->regs[VI_V_SYNC_REG] & UINT32_C(0x3ff)) + 1u;
 }
 
+/* Progressive scan substitutes one LEAP line at field wrap. The
+ * ordinary lines retain the period programmed in H_SYNC. */
+static int vi_leap_delta(const struct vi_controller* vi)
+{
+    unsigned leap = vi->regs[VI_LEAP_REG] & 0xfff;
+    if (!leap || !vi->clock || !vi->regs[VI_H_SYNC_REG] ||
+        !vi->regs[VI_V_SYNC_REG] || (vi->regs[VI_STATUS_REG] & 0x40)) return 0;
+    return (int)leap - (int)(vi->regs[VI_H_SYNC_REG] & 0xfff);
+}
+
+static unsigned vi_ordinary_ticks(const struct vi_controller* vi)
+{
+    int delta = vi_leap_delta(vi);
+    if (!delta) return vi->field_ticks;
+    int64_t ticks = vi->field_ticks - (int64_t)delta * 46875000 / vi->clock;
+    return ticks > 0 ? (unsigned)ticks : vi->field_ticks;
+}
+
 static int64_t vi_halfline_start(const struct vi_controller* vi, unsigned halfline)
 {
     return vi->field_start_count_clock +
-        vi_halfline_count_offset(halfline, vi_v_total(vi), vi->field_ticks);
+        vi_halfline_count_offset(halfline, vi_v_total(vi), vi_ordinary_ticks(vi));
 }
 
 static void vi_queue_line_interrupt(struct vi_controller* vi, int64_t match)
@@ -1637,8 +1742,8 @@ void vi_restore_line_interrupt(struct vi_controller* vi)
 static uint64_t vi_period_numerator(const struct vi_controller* vi)
 {
     if (vi->regs[VI_H_SYNC_REG] && vi->regs[VI_V_SYNC_REG] && vi->clock)
-        return UINT64_C(46875000) * vi_v_total(vi) *
-               ((vi->regs[VI_H_SYNC_REG] & 0xfff) + 1u);
+        return UINT64_C(46875000) * (vi_v_total(vi) * vi_horizontal_period(vi) +
+               2 * vi_leap_delta(vi));
     return UINT64_C(46875000);
 }
 
@@ -1775,6 +1880,7 @@ void poweron_vi(struct vi_controller* vi)
     vi->field_tick_phase = 0;
     vi->field_start_count_clock = 0;
     vi->field_ticks = 0;
+    vi->blank_current_until = 0;
 }
 
 static const uint32_t vi_reg_mask[VI_REGS_COUNT] = {
@@ -1795,16 +1901,17 @@ void read_vi_regs(void* opaque, uint32_t address, uint32_t* value)
 
     if (reg == VI_CURRENT_REG)
     {
+        struct cp0* cp0 = &vi->mi->r4300->cp0;
+        cp0_update_count(vi->mi->r4300);
         if (!(vi->regs[VI_STATUS_REG] & 3u)) {
-            *value = 0;
+            *value = cp0->count_clock < vi->blank_current_until ?
+                vi->regs[VI_CURRENT_REG] & vi_reg_mask[VI_CURRENT_REG] : 0;
             return;
         }
-        struct cp0* cp0 = &vi->mi->r4300->cp0;
         uint64_t elapsed;
         uint64_t halfline;
         const unsigned int vtotal = vi_v_total(vi);
 
-        cp0_update_count(vi->mi->r4300);
         elapsed = cp0->count_clock > vi->field_start_count_clock
             ? (uint64_t)(cp0->count_clock - vi->field_start_count_clock) : 0;
 
@@ -1819,8 +1926,10 @@ void read_vi_regs(void* opaque, uint32_t address, uint32_t* value)
             field ^= (vi->regs[VI_STATUS_REG] >> 6) & 1;
         }
         if (vi->regs[VI_H_SYNC_REG] && elapsed >= sync_ticks) elapsed -= sync_ticks;
-        halfline = (vi->field_ticks != 0)
-            ? (elapsed * vtotal) / vi->field_ticks : 0;
+        unsigned ordinary = vi_ordinary_ticks(vi);
+        halfline = ordinary ? (elapsed * vtotal) / ordinary : 0;
+        if (ordinary < vi->field_ticks && elapsed < vi->field_ticks && halfline >= vtotal)
+            halfline = vtotal - 1;
 
         if (vtotal != 0)
             halfline %= vtotal;
@@ -1850,6 +1959,15 @@ void write_vi_regs(void* opaque, uint32_t address, uint32_t value, uint32_t mask
         if ((vi->regs[VI_STATUS_REG] & mask) != (value & mask))
         {
             const bool was_active = (vi->regs[VI_STATUS_REG] & 3u) != 0;
+            if (was_active && !(((vi->regs[VI_STATUS_REG] & ~mask) | (value & mask)) & 3u)) {
+                /* Blanking resets the beam before the clear reaches the
+                 * CPU-facing CURRENT latch. Sample the beam even if the CPU
+                 * hasn't read it this line. Allow two synchronizer intervals
+                 * for the control write and the return path. */
+                uint32_t current;
+                read_vi_regs(vi, VI_CURRENT_REG * 4, &current);
+                vi->blank_current_until = vi->mi->r4300->cp0.count_clock + 16;
+            }
             masked_write(&vi->regs[VI_STATUS_REG], value, mask);
             const bool active = (vi->regs[VI_STATUS_REG] & 3u) != 0;
             if (active && !was_active && vi->regs[VI_V_SYNC_REG]) {

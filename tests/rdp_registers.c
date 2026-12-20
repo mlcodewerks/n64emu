@@ -25,6 +25,12 @@ void add_interrupt_event_count(struct cp0* c, int type, unsigned count)
     assert(submitting_dp && c == &submitting_dp->mi->r4300->cp0 && type == DP_DMA_EVT);
     command_dma_count = count;
 }
+void remove_interrupt_event(struct cp0* cp0)
+{
+    assert(cp0->q.first && cp0->q.first->data.type == DP_DMA_EVT);
+    cp0->q.first = cp0->q.first->next;
+    command_dma_count = 0;
+}
 void remove_event(struct interrupt_queue* q, int type)
 {
     (void)q;
@@ -409,16 +415,58 @@ static void check_command_dma(void)
     cpu.cp0.count_clock = cpu.cp0.regs[CP0_COUNT_REG] = 1659;
     read_dpc_regs(&dp, DPC_CURRENT_REG * 4, &value);
     assert(value == 0x200 && command_dma_count == 1660);
+    command_dma_count = 0; /* Pop the event that releases the SP grant. */
     cpu.cp0.count_clock = cpu.cp0.regs[CP0_COUNT_REG] = 1661;
+    read_dpc_regs(&dp, DPC_CURRENT_REG * 4, &value);
+    assert(value == 0x200 && command_dma_count > 1661);
+    cpu.cp0.count_clock = cpu.cp0.regs[CP0_COUNT_REG] = 1675;
     read_dpc_regs(&dp, DPC_CURRENT_REG * 4, &value);
     assert(value == 0x208 && !command_dma_count);
     sp.dma_end_clock = 1800;
     write_dpc_regs(&dp, DPC_STATUS_REG * 4, DPC_SET_XBUS_DMEM_DMA, UINT32_MAX);
     write_dpc_regs(&dp, DPC_START_REG * 4, 0x300, UINT32_MAX);
     write_dpc_regs(&dp, DPC_END_REG * 4, 0x308, UINT32_MAX);
-    cpu.cp0.count_clock = cpu.cp0.regs[CP0_COUNT_REG] = 1662;
+    cpu.cp0.count_clock = cpu.cp0.regs[CP0_COUNT_REG] = 1676;
     read_dpc_regs(&dp, DPC_CURRENT_REG * 4, &value);
     assert(value == 0x308 && !command_dma_count);
+    /* A successor behind a full shuffler and a terminal fence can
+     * advance CURRENT before it has permission to execute. */
+    poweron_rdp(&dp);
+    dp.pipe_sync_deadline = dp.timing.deadline = 3000;
+    dp.command_count = dp.command_decoded = 24;
+    for (unsigned i = 0; i < 24; ++i) dp.command_release[i] = 2990 * 4;
+    commands[0] = 0x37000000;
+    commands[1] = 0x13572468;
+    write_dpc_regs(&dp, DPC_START_REG * 4, 0, UINT32_MAX);
+    write_dpc_regs(&dp, DPC_END_REG * 4, 8, UINT32_MAX);
+    assert(dp.command_stopped && !dp.command_held);
+    cpu.cp0.count_clock = cpu.cp0.regs[CP0_COUNT_REG] = 2500;
+    read_dpc_regs(&dp, DPC_CURRENT_REG * 4, &value);
+    assert(value == 8 && dp.command_held == 1 && !dp.timing.fill_color);
+    commands[1] = 0;
+    cpu.cp0.count_clock = cpu.cp0.regs[CP0_COUNT_REG] = 3100;
+    write_dpc_regs(&dp, DPC_END_REG * 4, 16, UINT32_MAX);
+    assert(!dp.command_held && !dp.command_stopped && dp.timing.fill_color == 0x13572468);
+    /* Before a compact triangle completes, the CPU can still sample
+     * the old contents of its trailing scanlines. */
+    poweron_rdp(&dp);
+    sp.regs[SP_STATUS_REG] = SP_STATUS_HALT;
+    dp.timing.fb_address = 0x800;
+    dp.timing.fb_size = 2;
+    dp.timing.fb_width = 16;
+    dp.timing.right = 64;
+    dp.timing.bottom = 64;
+    const uint32_t tri[] = {0x08800010, 0x00100000, 8u << 16, 0, 0, 0, 8u << 16, 0};
+    memcpy(commands, tri, sizeof(tri));
+    commands[0x860 / 4] = 0x22232223;
+    write_dpc_regs(&dp, DPC_START_REG * 4, 0, UINT32_MAX);
+    write_dpc_regs(&dp, DPC_END_REG * 4, sizeof(tri), UINT32_MAX);
+    cpu.cp0.count_clock = cpu.cp0.regs[CP0_COUNT_REG] = 3120;
+    read_dpc_regs(&dp, DPC_CURRENT_REG * 4, &value);
+    assert(value == sizeof(tri) && dp.fb.pending.bytes == 128);
+    assert(dp.fb.pending.stride == 32 && dp.fb.pending.end > dp.fb.pending.begin);
+    commands[0x860 / 4] = 0;
+    assert(dp.fb.pending.words[0x60 / 4] == 0x22232223);
     cpu.cache_timing = 0;
     poweron_rdp(&dp);
     renderer_signals = 1;
@@ -481,6 +529,35 @@ static void check_dps(struct rdp_core* dp)
     }
 }
 
+static void check_raster_timing(void)
+{
+    struct rdp_timing t = {.timed_dma = 1, .cycle_type = 3, .length = 2,
+        .words = {0x29000000, 0}};
+    unsigned drain = 1 + RDP_TIMING_FULLSYNC_STROBE_CLOCKS + RDP_TIMING_FULLSYNC_RELEASE_CLOCKS;
+    assert(rdp_timing_clocks(&t) == 1 + RDP_TIMING_SYNC_DECODE_CLOCKS + RDP_TIMING_FULLSYNC_RELEASE_CLOCKS);
+    t.sync_overlap = 20;
+    assert(rdp_timing_clocks(&t) == drain);
+    t.sync_overlap = 0;
+    t.right = t.bottom = 256;
+    assert(rdp_timing_clocks(&t) == drain);
+
+    /* The Z coefficients follow the shade payload, and can straddle
+     * any DPC_END boundary. A nonzero derivative invalidates the proof. */
+    uint32_t packet[28] = {0x0d000000, [24] = 1024u << 13};
+    for (unsigned split = 0; split <= 28; ++split) {
+        struct rdp_timing z = {.rdram_bytes = 0x800000, .fb_width = 64, .right = 256,
+            .modes = 0x30, .z_address = 0x10000};
+        rdp_timing_record_uniform(&z, z.z_address, 64, 64, 512);
+        rdp_timing_words(&z, packet, split, 0);
+        rdp_timing_words(&z, packet + split, 28 - split, 0);
+        assert(!z.pos && rdp_timing_triangle_hidden(&z, 0xd, 64));
+        assert(!rdp_timing_triangle_hidden(&z, 0xd, 65));
+        for (unsigned i = 0; i < 28; ++i)
+            rdp_timing_word(&z, i == 26 ? 1 : packet[i], 0);
+        assert(!rdp_timing_triangle_hidden(&z, 0xd, 64));
+    }
+}
+
 int main(void)
 {
     unit_headless();static struct r4300_core cpu;static struct rsp_core sp;
@@ -489,6 +566,7 @@ int main(void)
     check_fullsync_scheduling();
     check_native_rsp_fences();
     check_command_dma();
+    check_raster_timing();
     struct mi_controller mi={0};mi.r4300=&cpu;struct rdp_core dp={0};uint32_t value;
     init_rdp(&dp,&sp,&mi,NULL,NULL,&cpu);poweron_rdp(&dp);
     read_dpc_regs(&dp,DPC_STATUS_REG*4,&value);assert(value==DPC_STATUS_START_GCLK);

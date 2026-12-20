@@ -39,6 +39,10 @@ static int regcache_muldiv(uint32_t instruction, enum r4300_opcode op)
                 if (int64_t(x) < 0) hi -= y;
                 if (int64_t(y) < 0) hi -= x;
             }
+        } else if (word && sign) {
+            uint64_t packed = r4300_div_word(uint32_t(x), y);
+            lo = uint32_t(packed);
+            hi = packed >> 32;
         } else if (!y) {
             lo = sign && int64_t(x) < 0 ? 1 : UINT64_MAX;
             hi = x;

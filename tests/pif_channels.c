@@ -33,7 +33,7 @@ int main(void)
      * Exhaust every remaining length and offset, including stale channels. */
     unsigned malformed=0;
     for(unsigned start=0;start<64;++start)for(unsigned tx=1;tx<64;++tx){
-        if(start+2+tx+3<=64)continue;
+        if(start+2+tx+3<64)continue;
         for(unsigned k=0;k<5;++k)p.channels[k].tx=p.ram+2;
         memset(p.ram,0xff,64);p.ram[start]=(uint8_t)tx;if(start<63)p.ram[start+1]=3;
         unsigned before=setups;setup_channels_format(&p);assert(setups==before);

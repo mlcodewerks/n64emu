@@ -642,6 +642,23 @@ static bool clip_rect_to_scissor(raster_rect *rect, const rdp_state *state)
     return rect->x0 <= rect->x1 && rect->y0 <= rect->y1;
 }
 
+/* Capture the incoming image, before this span overwrites it. Only the
+ * terminal row can supply the next draw's memory-color input. */
+static inline void latch_image_color(sr_memory *memory, const rdp_state *state,
+                                     const rdp_primitive_state *primitive,
+                                     uint32_t x, uint32_t y)
+{
+    if (!primitive->fragment.blend.image_read || state->other_modes.cycle_type >= RDP_CYCLE_COPY ||
+        state->worker_offset >= SR_THREADS_MAX || !memory->rdram)
+        return;
+    const uint32_t slot = framebuffer_slot(memory, &primitive->framebuffer, x, y);
+    rdp_memory_pixel pixel;
+    if (framebuffer_read_memory_address(memory, primitive->framebuffer.store_size,
+            slot, true, sr_sample_of(x, y), &pixel) == SR_OK)
+        memory->last_read[state->worker_offset] =
+            (sr_image_sample){pixel.color, state->primitive_counter, y, true};
+}
+
 sr_result raster_submit_triangle(sr_memory *memory,
                                  tmem_state *tmem,
                                  const rdp_state *state,
@@ -756,6 +773,9 @@ static inline __attribute__((always_inline)) sr_result triangle_rows(
         rdp_span work;
         raster_setup_triangle_span(primitive, span.x0, span.x1, y, &work);
         work.copy_primitive_terminal = y == terminal_y;
+        if (y == terminal_y)
+            latch_image_color(memory, state, primitive,
+                decoded->position.flip ? span.x1 : span.x0, y);
         work.coverage = span.coverage;
         if (peek)
             raster_setup_texel1_peek(primitive, state, &next_cursor, y, yl, &work);
@@ -789,6 +809,7 @@ typedef struct raster_rect_coverage {
     raster_coverage_span all_rows;
     uint32_t y_top;     /* quarter scanlines, inclusive */
     uint32_t y_bottom;  /* quarter scanlines, exclusive */
+    uint32_t last_x, last_y; /* Inclusive raster coordinates for image reads. */
 } raster_rect_coverage;
 
 static void rectangle_coverage_setup(raster_rect_coverage *out,
@@ -823,6 +844,16 @@ static void rectangle_coverage_setup(raster_rect_coverage *out,
     const uint32_t scissor_y1 = scale_scissor(state->scissor_y1);
     out->y_top = rect_top > scissor_y0 ? rect_top : scissor_y0;
     out->y_bottom = rect_bottom < scissor_y1 ? rect_bottom : scissor_y1;
+    /* The inclusive rectangle walker also visits zero-coverage edges.
+     * Latch the last pixel inside the clipped, half-open bounds. */
+    out->last_x = empty ? 0 : (uint32_t)(right - 1) >> 16;
+    out->last_y = UINT32_MAX;
+    if (!empty && out->y_bottom > out->y_top) {
+        uint32_t last = (out->y_bottom - 1) >> 2;
+        if (!scissor_accepts_raster_y(state, last))
+            last = last - last % SOFTRDP_SCALE - 1;
+        if (last >= out->y_top / 4) out->last_y = last;
+    }
 
     int full_x0 = -0x3fffffff;
     int full_x1 = 0x3fffffff;
@@ -996,6 +1027,8 @@ static sr_result submit_texture_rectangle(sr_memory *memory,
         if (edge_coverage) {
             rectangle_coverage_for_y(&work.coverage, &rect_coverage, y);
         }
+        if (edge_coverage && y == rect_coverage.last_y)
+            latch_image_color(memory, state, &primitive, rect_coverage.last_x, y);
         work.texture_coord_shift = 5u;
 #if SR_RECT_NATIVE
         /* rect.x0 is a scaled hardware pixel, so the span's column offset shifts
@@ -1106,6 +1139,8 @@ static sr_result raster_submit_rectangle_internal(sr_memory *memory,
             raster_setup_rectangle_span((int)rect.x0, (int)rect.x1, (int)y,
                                           0, 0, 0, 0, &work);
             rectangle_coverage_for_y(&work.coverage, &rect_coverage, y);
+            if (y == rect_coverage.last_y)
+                latch_image_color(memory, state, &primitive, rect_coverage.last_x, y);
             const sr_result result = kernel_render_span(memory, &primitive, &work);
             if (result != SR_OK) return result;
         }

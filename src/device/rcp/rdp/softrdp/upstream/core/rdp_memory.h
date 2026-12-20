@@ -3,6 +3,8 @@
 
 #include "sr_host.h"
 #include "sr_scale.h"
+#include "sr_threads.h"
+#include "rdp_state.h"
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -21,6 +23,12 @@
  */
 #define SR_HIDDEN_CLEAN 4u
 
+typedef struct sr_image_sample {
+    rdp_color color;
+    uint32_t primitive, row;
+    bool valid;
+} sr_image_sample;
+
 typedef struct sr_memory {
     uint8_t *rdram;
     uint32_t rdram_size;
@@ -32,6 +40,10 @@ typedef struct sr_memory {
      * each phase of its eight-word rotation. Partial 8-bit framebuffer writes
      * consume this state even though the visible byte is otherwise independent. */
     uint8_t copy_hidden_latch[SR_SCALE_SAMPLES][8];
+    /* The blender holds RGB when image reads are turned off. Workers
+     * publish their last sample separately until the dispatch joins. */
+    rdp_color memory_color;
+    sr_image_sample last_read[SR_THREADS_MAX];
 #if SOFTRDP_SCALE > 1
     /*
      * Samples 1..SR_SCALE_SAMPLES-1 of every pixel, as whole extra copies of

@@ -134,6 +134,7 @@ void native_rsp_init(rsp_memory memory);
 void native_rsp_close(void);
 void native_rsp_set_pc(uint32_t pc);
 unsigned native_rsp_execute(unsigned cycles);
+unsigned native_rsp_redirect_cycles(void);
 #ifdef __cplusplus
 }
 #endif

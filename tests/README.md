@@ -98,3 +98,61 @@ Accurate CPU timing is not changed to satisfy these tests. The older standalone
 `benchmarks/cpu_timing.c` main uses a historical flat-clock fixture; this suite
 reuses its architectural checks and verifies current Accurate/Off timing in
 `tests/timing.c` and the existing cache/FPU suites instead.
+
+## External N64 test ROMs
+
+The optional headless runner uses the standalone core, cycle timing on, and
+one controller. Supply your own Accu64 (01878c9 or b1da532), hacktarux Systembench
+(e4ea4d1), or n64-systemtest images. These checks are separate from
+`make test`. From the repository root in PowerShell with MSYS2 UCRT64 installed,
+use the following commands with your local ROM paths.
+
+```powershell
+$env:PATH = 'C:\msys64\ucrt64\bin;C:\msys64\usr\bin;' + $env:PATH
+$out = 'build/rom-tests'
+New-Item -ItemType Directory -Force $out | Out-Null
+python standalone/tools/build_core.py "$out/core.a"
+gcc -O2 -Isrc tests/rom_runner.c "$out/core.a" -static -lstdc++ -lwinpthread -o "$out/rom_runner.exe"
+python tests/run_roms.py --runner "$out/rom_runner.exe" --out $out `
+    --accu roms/accu64.z64 --bench roms/n64-systembench.z64 `
+    --base roms/n64-systemtest.z64 --full roms/n64-systemtest-full.z64
+```
+
+Each suite is optional. The runner presses Start on frames 85–92 for
+Accu64. It writes the IS-Viewer output to a log per ROM. To score an existing
+log without rebuilding, use `python tests/run_roms.py --accu build/rom-tests/accu.log`.
+The scorer writes a CSV for each complete run and exits with 0 for success,
+1 for test failures, or 2 for an incomplete run or an unexpected format.
+
+* Accu64 expects 1,318 unique entries with 247 default skips for 01878c9
+  or 1,438 with 261 default skips for b1da532. The latter also checks
+  the ROM's failure records against the batch. Unexpected skips count as
+  errors. Observations are listed separately. Both timing statuses use
+  inclusive bounds.
+* Systembench expects 104 measurements. The best rating includes the ROM's
+  unit-specific measurement tolerance. The other passing bands are below
+  5%, 10% and 30% absolute error.
+* The extended systemtest includes the 4,663 base tests plus 1,630 timing,
+  13 cycle, and 5 CP0 hazard tests. Its total is 6,311.
+
+### Accuracy regression checks
+
+Compare results by test ID between runs. Keep the logs as well as the CSV
+files since the logs contain individual timing samples and DMA cursors.
+
+| Accu64 IDs | What to check |
+| --- | --- |
+| 380, 382, 384, 1402 | Retrace deadlines, SP sampling, and audio FIFO promotion |
+| 1035, 1037, 1038 | DMEM contention, bank placement, and serial DMA across page boundaries |
+| 1138, 1163, 1431 | CPU pixel reads before FullSync, terminal command ownership, and wrapped command lists |
+| 1154, 1156, 1157, 1464 | Command fetch and raster progress during SP DMA and repeated texture loads |
+| 1505, 1525, 1527 | Cache refill ordering and RI refresh timing during active polling |
+
+After changing refill timing, also check the extended systemtest load-miss
+cases with VI enabled and disabled. They exercise repeated replacements of
+the same cache index, which can regress while sequential refills pass.
+
+The contention costs are empirical. The CPU readback model retains up to
+512 bytes of pre-draw color data for one compact triangle and estimates
+row completion from its raster interval. Larger draws and overlapping
+primitives do not have a complete history of pending pixel writes.

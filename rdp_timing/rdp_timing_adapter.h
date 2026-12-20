@@ -68,6 +68,7 @@ static inline int rdp_timing_adapter_valid(const struct rdp_timing_adapter *a)
         t->left <= 4095 && t->top <= 4095 && t->right <= 4095 && t->bottom <= 4095 &&
         (t->fb_address | t->tex_address | t->z_address) < 0x1000000u &&
         t->atomic_primitive <= 1 && t->reject <= 1 && t->sync_overlap <= RDP_TIMING_SYNC_OVERLAP_CLOCKS &&
+        t->pipe_overlap <= RDP_TIMING_SYNC_OVERLAP_CLOCKS && t->block_stream <= 1 &&
         (!t->pos || (t->length == rdp_timing_packet_words(t->words[0]) && t->pos < t->length));
 }
 

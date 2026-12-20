@@ -631,6 +631,7 @@ void CPU::jit_branch_stall(Emitter *_jit, bool conditional, bool latent, bool il
         skip = _jit->beqi(JIT_REGISTER_NEXT_PC, 0);
     }
     _jit->add_state_word(offsetof(CPUState, cycles), 1);
+    _jit->add_state_word(offsetof(CPUState, redirects), 1);
     if (skip) _jit->patch(skip);
 }
 
@@ -1875,6 +1876,9 @@ void CPU::jit_instruction(Emitter *_jit, uint32_t pc, uint32_t instr,
 		break;
 	}
 
+	// Scalar stores decode width from the low two bits. Both word
+	// encodings use a full store, including unaligned DMEM wrap.
+	case 054:
 	case 050: // SB
 	{
 		jit_emit_store_operation(_jit, pc, instr,
@@ -1885,6 +1889,7 @@ void CPU::jit_instruction(Emitter *_jit, uint32_t pc, uint32_t instr,
 		break;
 	}
 
+	case 055:
 	case 051: // SH
 	{
 		jit_emit_store_operation(_jit, pc, instr,
@@ -1895,6 +1900,9 @@ void CPU::jit_instruction(Emitter *_jit, uint32_t pc, uint32_t instr,
 		break;
 	}
 
+	case 052:
+	case 056:
+	case 057:
 	case 053: // SW
 	{
 		jit_emit_store_operation(_jit, pc, instr,

@@ -22,8 +22,11 @@ static osal_force_inline unsigned r4300_bus_cycles(const struct r4300_core* r, u
 static osal_force_inline unsigned r4300_icache_fill_cycles(const struct r4300_core *r)
 {
     const struct rdp_core *dp = r->vi ? r->vi->dp : NULL;
-    return r4300_bus_cycles(r, dp && dp->timing.deadline > r->cp0.count_clock
-        ? R4300_ICACHE_FILL_BUSY_CYCLES : R4300_ICACHE_FILL_IDLE_CYCLES);
+    unsigned cycles = R4300_ICACHE_FILL_IDLE_CYCLES;
+    if (dp && dp->timing.deadline > r->cp0.count_clock)
+        cycles = dp->timing.cycle_type == 3 ? R4300_ICACHE_FILL_RECT_CYCLES
+                                            : R4300_ICACHE_FILL_BUSY_CYCLES;
+    return r4300_bus_cycles(r, cycles);
 }
 /* A resident D-cache access shares the instruction's issue clock. */
 enum { R4300_DCACHE_HIT_CYCLES = 0 };
@@ -157,27 +160,6 @@ static inline unsigned r4300_vi_bus_latency(const struct r4300_core* r,uint32_t 
     uint32_t address=(vi->regs[VI_ORIGIN_REG]&0xffffff)+row*vi->regs[VI_WIDTH_REG]*((vi->regs[VI_STATUS_REG]&3)==3?4:2);
     return ((address^pa)&0x700000)?0:R4300_VI_BANK_CYCLES;
 }
-/* An uncached read can reach RI during refresh even with scanout disabled.
- * Sample the same bus window as RDP, in quarter COUNT ticks. The CPU sees
- * only the part of the refresh still outstanding when it requests RAM. */
-static inline unsigned r4300_refresh_latency(const struct r4300_core* r)
-{
-    const struct rdp_core* dp = r->vi ? r->vi->dp : NULL;
-    if (r->compat_issue_clock || !dp || !dp->sample_bus) return 0;
-    struct rdp_timing_bus bus = {0};
-    dp->sample_bus(dp->bus_context, &bus);
-    if (!(bus.active & (1u << RDP_BUS_REFRESH))) return 0;
-    const struct rdp_timing_bus_window* window = &bus.client[RDP_BUS_REFRESH];
-    uint64_t now = (uint64_t)r->cp0.count_clock * 4 +
-        ((r->cp0.count_phase * 4) >> cp0_cpu_clock_shift(&r->cp0));
-    if (!window->period || now < window->begin || now >= window->end) return 0;
-    unsigned phase = (unsigned)((now - window->begin) % window->period);
-    if (phase >= window->busy) return 0;
-    uint64_t wait = window->busy - phase;
-    if (wait > window->end - now) wait = window->end - now;
-    return (unsigned)((wait + 1) / 2);
-}
-
 static inline void r4300_icache_fill_wait(struct r4300_core* r)
 {
     if(r->compat_issue_clock||!r->icache_fill_index)return;
@@ -207,12 +189,20 @@ static inline int r4300_can_post_rdram_write(const struct r4300_core* r,
 
 static inline void r4300_dcache_writeback(struct r4300_core* r, uint32_t va)
 {
-    r->dcache_refill_end = 0;
     r4300_icache_fill_wait(r);
     r4300_write_buffer_drain(r);
     unsigned index = (va >> 4) & 511;
     uint32_t pa = (r->dcache_tags[index] & 0x1ffff000) | (va & 0xff0);
-    cp0_step_cycles(&r->cp0, r4300_bus_cycles(r, R4300_DCACHE_WRITEBACK_CYCLES));
+    /* A cache flush can reuse the open row for the next contiguous line.
+     * Overlap four RI clocks of address setup with the posted write. */
+    unsigned cycles = R4300_DCACHE_WRITEBACK_CYCLES;
+    if (!r->compat_issue_clock && (pa & 1023) && r->dcache_refill_end &&
+        r->dcache_refill_row == (R4300_WRITEBACK_GRANT | ((pa - 16) >> 4)) &&
+        2 * r4300_cpu_clock(r) - r->dcache_refill_end <= r4300_bus_cycles(r, 32))
+        cycles -= 6;
+    cp0_step_cycles(&r->cp0, r4300_bus_cycles(r, cycles));
+    r->dcache_refill_row = R4300_WRITEBACK_GRANT | (pa >> 4);
+    r->dcache_refill_end = 2 * r4300_cpu_clock(r);
     if (r->jit) invalidate_r4300_cached_code(r, pa, 16);
     const struct mem_handler* handler = mem_get_handler(r->mem, pa);
     struct rdram* ram = (struct rdram*)handler->opaque;
@@ -229,18 +219,45 @@ static inline void r4300_dcache_writeback(struct r4300_core* r, uint32_t va)
 static inline unsigned r4300_icache_read_cycles(const struct r4300_core* r, uint32_t pa)
 {
     unsigned cycles = r4300_icache_fill_cycles(r);
-    /* An instruction miss immediately following a SysAD read needs
-     * another address grant. A different row in the same bank also
-     * needs precharge and activation. Other banks can overlap this. */
+    /* The base grant includes address handoff. Only a different row in
+     * the same bank needs an additional precharge and activation. */
     if (!r->compat_issue_clock && (r->dcache_refill_row & R4300_UNCACHED_GRANT) &&
         r->dcache_refill_end && 2 * r4300_cpu_clock(r) - r->dcache_refill_end <=
             r4300_bus_cycles(r, R4300_ICACHE_GRANT_WINDOW)) {
         unsigned changed = ((r->dcache_refill_row & 8191) >> 1) ^ ((pa & 0x1fffffff) >> 11);
-        if (changed < 512)
-            cycles += r4300_bus_cycles(r, R4300_ICACHE_HANDOFF_CYCLES +
-                (changed ? R4300_ICACHE_ROW_CYCLES : 0));
+        if (changed && changed < 512)
+            cycles += r4300_bus_cycles(r, R4300_ICACHE_ROW_CYCLES);
     }
     return cycles;
+}
+
+/* RI uses horizontal sync even when VI has no active field. A cache
+ * refill overlaps ten RCP clocks of setup. An uncached request that
+ * loses the grant must wait for the next address and data phases. */
+static inline unsigned r4300_refresh_wait(const struct r4300_core *r, int cached)
+{
+    const struct vi_controller *vi = r->vi;
+    const struct ri_controller *ri = r->sp ? r->sp->ri : NULL;
+    if (!vi || !vi->clock || !ri) return 0;
+    unsigned reg = ri->regs[RI_REFRESH_REG];
+    if (!(reg & 0x20000)) return 0;
+    unsigned delay = ((reg >> (reg & 0x40000 ? 0 : 8)) & 255) + 1;
+    if (cached && delay <= 10) return 0;
+    /* Retain fractional video ticks across the clock conversion. Rounding
+     * to a pixel before testing a grant can shift it by two CPU clocks. */
+    const uint64_t line = UINT64_C(46875000) * vi_horizontal_period(vi);
+    const uint64_t elapsed = ((uint64_t)r->cp0.count_clock % line) * vi->clock % line;
+    if (elapsed >= UINT64_C(46875000) * delay) return 0;
+    unsigned phase = (unsigned)((elapsed * 4) / vi->clock) +
+        ((r->cp0.count_phase * 4) >> cp0_cpu_clock_shift(&r->cp0));
+    unsigned busy = (cached ? delay - 10 : delay) * 3;
+    if (phase >= busy) return 0;
+    if (cached) return busy - phase;
+    /* Restart the ten-clock address phase on an RCP clock edge. */
+    unsigned wait = busy - phase + 10 * 3;
+    unsigned now = (unsigned)((uint64_t)r->cp0.count_clock % 3) +
+        ((r->cp0.count_phase * 4) >> cp0_cpu_clock_shift(&r->cp0));
+    return wait + (3 - (now + wait) % 3) % 3;
 }
 
 /* Approximate the RI grant for consecutive RDRAM line fills. A recent
@@ -266,13 +283,20 @@ static inline unsigned r4300_refill_cycles(struct r4300_core *r, uint32_t pa, in
     const uint32_t previous = r->dcache_refill_row;
     const uint32_t last = previous & 8191;
     const unsigned index = (pa >> 4) & 511;
+    unsigned prev_index = (previous >> 13) & 511;
     const int dirty = previous >> 31;
-    const int recent = !(previous & R4300_UNCACHED_GRANT) && r->dcache_refill_end && elapsed <= 128 * scale;
+    const int recent = !(previous & (R4300_UNCACHED_GRANT | R4300_WRITEBACK_GRANT)) &&
+        r->dcache_refill_end && elapsed <= 512 * scale;
     const int conflict = recent && !write && !((last ^ row) >> 10) &&
         (row - last + 1u > 2u) && elapsed <= 12 * scale;
     unsigned phase = recent ? ((previous >> 23) & 7) : 0;
     if (recent && (replacing_dirty || (!dirty && row - last + 1u <= 2u))) {
         delay = (replacing_dirty || row == last ? 22 : 26) * rcp;
+        /* An immediate request for the following line still has to
+         * wait one RI clock for the previous line to retire. */
+        if (!write && !replacing_dirty && row == last && elapsed <= 6 * scale &&
+            index == ((prev_index + 1) & 511))
+            delay += rcp;
         delay += (rcp - elapsed % rcp) % rcp;
         if (replacing_dirty && dirty && ((previous >> 13) & 511) == index && !write) {
             /* Alternating read/write phases overlap four or five RI clocks. */
@@ -291,7 +315,12 @@ static inline unsigned r4300_refill_cycles(struct r4300_core *r, uint32_t pa, in
     } else if (!write && recent && dirty && !((last ^ row) >> 10)) {
         delay += 2 * scale;
     }
-    unsigned prev_index = (previous >> 13) & 511;
+    /* Linearly advancing into the next row can start setup early.
+     * A non-sequential read must wait for the next RI address slot. */
+    if (!write && recent && !dirty && !replacing_dirty && row != last &&
+        index != prev_index && index != ((prev_index + 1) & 511) && elapsed > 12 * scale &&
+        !((last ^ row) >> 10))
+        delay = 26 * rcp + rcp - elapsed % rcp;
     /* Reallocating the same invalidated line can reuse its open write
      * address. Sequential stores still have to merge the returned data. */
     if (write && !(recent && !dirty && row == last && prev_index == index))
@@ -305,6 +334,11 @@ static inline unsigned r4300_refill_cycles(struct r4300_core *r, uint32_t pa, in
         if (replacing_dirty && dirty && prev_index != index)
             delay += 3 * rcp;
     }
+    /* The closed-page and dirty-victim estimates already include refresh.
+     * Only a streaming open-page grant uses the shorter base service. */
+    if (!write && !dirty && !replacing_dirty &&
+        (!recent || (row == last && index == ((prev_index + 1) & 511))))
+        delay += scale * r4300_refresh_wait(r, 1);
     delay += 2 * scale * r4300_vi_bus_latency(r, pa, 1);
     r->dcache_refill_row = row | (index << 13) | ((unsigned)conflict << 22) |
         ((phase & 7) << 23);
@@ -333,6 +367,7 @@ static R4300_CACHE_NOINLINE void r4300_dcache_refill(struct r4300_core* r,
     r4300_write_buffer_drain(r);
     cp0_step_cycles(&r->cp0, r4300_refill_cycles(r, pa, write, (r->dcache_tags[index] & 3) == 3));
     uint32_t line = pa & 0x1ffffff0;
+    if (r->sp) ri_access_bank(r->sp->ri, line, 0, r->cp0.count_clock);
     const struct mem_handler* handler = mem_get_handler(r->mem, line);
     const struct rdram* ram = (const struct rdram*)handler->opaque;
     unsigned word = rdram_dram_address(line);
@@ -362,18 +397,29 @@ static R4300_CACHE_NOINLINE void r4300_dcache_refill(struct r4300_core* r,
  * grant delays subsequent parcels, never the one already in progress.
  * DMEM and IMEM have different port turnaround. During scanout or raster
  * work, part of the wait overlaps arbitration already charged elsewhere. */
-static inline unsigned r4300_sp_read_latency(struct r4300_core* r, uint32_t physical)
+static inline unsigned r4300_dma_read_latency(struct r4300_core* r, uint32_t physical, int stream)
 {
     struct rsp_core* sp = r->sp;
-    if (!sp || !sp->dma_cycles || r->compat_issue_clock ||
-        sp->dma_end_clock <= r->cp0.count_clock) return 0;
+    if (!sp || r->compat_issue_clock) return 0;
+    const int raster = sp->dp && sp->dp->timing.deadline > r->cp0.count_clock;
+    /* A fill streams framebuffer writes. With SP also requesting the bus,
+     * the CPU shares the SP read grant instead of waiting for both clients. */
+    if (!sp->dma_cycles || sp->dma_end_clock <= r->cp0.count_clock)
+        return stream && raster && sp->dp->timing.cycle_type == 3 ? 20 : 0;
     const unsigned imem = sp->fifo[0].memaddr & 0x1000;
     const struct vi_controller* vi = r->vi;
-    const int raster = sp->dp && sp->dp->timing.deadline > r->cp0.count_clock;
     const int scanout = vi && vi->regs[VI_H_START_REG] && r4300_vi_bus_latency(r, 0, 1);
     const int same_bank = raster && !((physical ^ sp->dp->timing.fb_address) & 0x700000);
-    unsigned wait = imem ? (scanout ? 19 : 17) : raster ? (same_bank ? 14 : 30) : scanout ? 27 : 38;
+    unsigned wait = imem ? (scanout ? 19 : 17) : raster ? (same_bank ? 14 : 30) : scanout ? 27 : stream ? 31 : 38;
     unsigned grant = imem ? (scanout ? 22 : 17) : raster ? (same_bank ? 8 : 9) : scanout ? 9 : 10;
+    /* A CPU read in the streaming SP bank takes priority and the SP
+     * has to reopen its page when it regains the bus. */
+    if (!imem && !raster && !scanout && sp->fifo[0].dir == SP_DMA_WRITE &&
+        (sp->fifo[0].length & 0xff000) &&
+        !((physical ^ sp->regs[SP_DRAM_ADDR_REG]) & 0x700000)) {
+        wait = stream ? 28 : 22;
+        grant = 18;
+    }
     int64_t next = (sp->dma_next_quarters + 3) / 4;
     if (next < sp->dma_end_clock) {
         sp->dma_start_quarters += 4 * grant;
@@ -408,6 +454,7 @@ static osal_force_inline int r4300_data_access_cycles_width(struct r4300_core* r
         unsigned cycles = R4300_UNCACHED_DATA_CYCLES;
         unsigned overlap = 0;
         unsigned row_turn = 0;
+        int stream = 0;
         /* RCP register transactions use SysAD without occupying RDRAM. */
         if (physical < 0x00800000) {
             if (!write && (r->dcache_refill_row & R4300_UNCACHED_GRANT) &&
@@ -417,6 +464,8 @@ static osal_force_inline int r4300_data_access_cycles_width(struct r4300_core* r
                  * device pay a precharge and activate interval. */
                 unsigned changed = (r->dcache_refill_row ^ (physical >> 10)) & 8191;
                 if (changed >= 2 && changed < 1024) row_turn = width == 8 ? 7 : 9;
+                stream = 2 * r4300_cpu_clock(r) - r->dcache_refill_end <= r4300_bus_cycles(r, 4);
+                if (width == 4 && stream && changed < 1024) overlap = r4300_bus_cycles(r, 1);
             }
             r->dcache_refill_end = 0;
             r4300_icache_fill_wait(r);
@@ -450,6 +499,8 @@ static osal_force_inline int r4300_data_access_cycles_width(struct r4300_core* r
                 cycles = write ? (physical & 0x1000 ? 9 : 5) : 27;
             else if (!write && (physical >> 20) == 0x43)
                 cycles = 11; /* MI is local to the CPU interface. */
+            else if (!write && (physical >> 20) == 0x47 && !r->compat_issue_clock)
+                ++cycles; /* RI register return crosses the memory clock. */
             else if (post_vi) {
                 r->vi_write_end = (r->vi_write_end > now ? r->vi_write_end : now) + handoff;
                 cycles = 0;
@@ -466,16 +517,25 @@ static osal_force_inline int r4300_data_access_cycles_width(struct r4300_core* r
             }
             cycles = 1974 * 3 / 2;
         } else if (!write && physical < 0x00800000) {
-            cycles = R4300_UNCACHED_READ_CYCLES + r4300_sp_read_latency(r, physical) +
-                r4300_refresh_latency(r) + r4300_vi_bus_latency(r, physical, 0);
-            if (!r->compat_issue_clock && r->vi)
+            cycles = R4300_UNCACHED_READ_CYCLES + r4300_dma_read_latency(r, physical, stream);
+            if (!r->compat_issue_clock && r->vi) {
+                cycles += (r4300_refresh_wait(r, 0) + 1) / 2;
+                cycles += r4300_vi_bus_latency(r, physical, 0);
                 cycles += row_turn + (width == 8 ? 2 : 0);
+                /* A doubleword arriving from SI takes a bus slot if
+                 * the read straddles its transfer deadline. */
+                const struct node *event = r->cp0.q.first;
+                if (event && event->data.type == SI_INT &&
+                    event->data.count - r->cp0.regs[CP0_COUNT_REG] < cycles / 2)
+                    cycles += 6;
+            }
         } else if (!write && (physical >> 20) == 0x3f && !r->compat_issue_clock) {
             /* RDRAM device registers return on the memory bus. */
             cycles = R4300_UNCACHED_READ_CYCLES + (width == 8);
         }
         cp0_step_cycles(&r->cp0, r4300_bus_cycles(r, cycles) - overlap);
         if (!write && physical < 0x00800000 && !r->compat_issue_clock && r->vi) {
+            if (r->sp) ri_access_bank(r->sp->ri, physical, 0, r->cp0.count_clock);
             r->dcache_refill_row = R4300_UNCACHED_GRANT | (physical >> 10);
             r->dcache_refill_end = 2 * r4300_cpu_clock(r);
         }
@@ -668,11 +728,22 @@ static inline void r4300_cache_operation(struct r4300_core* r, unsigned op,
         if (!hit && (*tag & 3) == 3) r4300_dcache_writeback(r, va);
         *tag = key | (hit ? (*tag & 2) : 0);
         break;
-    case 0x10: case 0x11: if (hit) *tag &= ~1u; break;
-    case 0x14:
-        cp0_step_cycles(&r->cp0, r4300_icache_fill_cycles(r)); *tag = key;
+    case 0x10: case 0x11:
+        if (hit) {
+            /* Hit Invalidate D writes the matching tag after lookup. */
+            if (op == 0x11 && !r->compat_issue_clock) cp0_step_cycles(&r->cp0, 2);
+            *tag &= ~1u;
+        }
+        break;
+    case 0x14: {
+        /* Explicit Fill waits for a read grant without restarting a
+         * stalled instruction stream. */
+        unsigned cycles = r4300_icache_fill_cycles(r);
+        unsigned limit = r4300_bus_cycles(r, R4300_ICACHE_FILL_RECT_CYCLES);
+        cp0_step_cycles(&r->cp0, cycles < limit ? cycles : limit); *tag = key;
         r4300_icache_materialize(r,(va>>5)&511);
         break;
+    }
     case 0x15:
         if (hit) {
             if (*tag & 2) { r4300_dcache_writeback(r, va); *tag |= 2; }

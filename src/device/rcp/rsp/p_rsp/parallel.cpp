@@ -109,6 +109,7 @@ extern "C"
 	{
 		auto &state = RSP::cpu.get_state();
 		state.cycles = 0;
+		state.redirects = 0;
 		state.dma_write_end = 0;
 		state.break_irq_delay_cycle = 0;
 	}
@@ -175,6 +176,11 @@ extern "C"
 		// CPU restarts with the correct SIGs.
 
 		return cycles;
+	}
+
+	unsigned int native_rsp_redirect_cycles(void)
+	{
+		return RSP::cpu.get_state().redirects;
 	}
 
 	unsigned int parallelRSPExecutedCycles(void)

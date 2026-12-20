@@ -232,16 +232,20 @@ static osal_force_inline int interp_post_rdram_write(struct r4300_core* r,
 
     unsigned cycles = r->cache_timing ? R4300_UNCACHED_DATA_CYCLES :
         r4300_off_ram_cycles(r->fast_memory_timing);
-    /* Consecutive full doublewords in the same open row can stream
+    /* Consecutive full words or doublewords in the same open row can stream
      * after one address phase. A masked store or a dirty cache eviction
      * still requires the normal read/modify/write service. */
-    if (r->cache_timing && mask == UINT64_MAX && (address & 2047) && r->write_buffer_count) {
+    if (r->cache_timing && (address & 2047) && r->write_buffer_count) {
         unsigned last = r->write_buffer_count - 1;
         const struct r4300_buffered_write* prev = &r->write_buffer_data[last];
-        if (prev->address + 8 == address && !prev->cache_writeback &&
+        if (mask == UINT64_MAX && prev->address + 8 == address && !prev->cache_writeback &&
             prev->mask[0] == UINT32_MAX && prev->mask[1] == UINT32_MAX &&
             r->write_buffer_end[last] > r4300_cpu_clock(r))
             cycles = 18;
+        else if (mask == (UINT64_C(0xffffffff) << 32) && prev->address + 4 == address &&
+            !prev->cache_writeback && prev->mask[0] == UINT32_MAX && !prev->mask[1] &&
+            r->write_buffer_end[last] > r4300_cpu_clock(r))
+            cycles = 15;
     }
     r4300_write_buffer_post(r, r4300_bus_cycles(r, cycles), address, value, mask);
     return 1;

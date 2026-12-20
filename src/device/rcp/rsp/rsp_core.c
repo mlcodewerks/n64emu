@@ -68,8 +68,12 @@ static unsigned sp_native_clocks(const struct sp_dma* dma, unsigned bytes)
         unsigned first = bytes < length ? bytes : length;
         /* A streaming request can overlap part of the page turn with
          * delivery of the preceding 128-byte parcel. */
-        unsigned recovery = single && length < 512 ? 10 : 12;
+        unsigned recovery = single ? (length < 512 ? 10 : 12) : 5;
         clocks += ((offset + first - 1) / 2048) * (recovery + ((offset & 127) ? 8 : 0));
+        /* Long rows turn the page within each row, even on a single
+         * descriptor. Count only boundaries within the delivered prefix. */
+        if (length > 2048 && bytes > length)
+            clocks += ((bytes - 1) / length - 1 + (unsigned)((bytes - 1) % length >= 2048)) * recovery;
     }
     return clocks;
 }
@@ -98,6 +102,13 @@ static void schedule_sp_dma_chunk(struct rsp_core* sp)
     }
 
     struct cp0* cp0 = &sp->mi->r4300->cp0;
+    struct r4300_core* cpu = sp->mi->r4300;
+    if (cpu->cache_timing && sp->dma_cycles >= 4000 && rows > 1) {
+        /* Distribute the correction over all parcels so the progress
+         * registers and final BUSY transition use the same time base. */
+        int load = ri_refresh_load(cpu->vi, sp->ri, dma->dir == SP_DMA_READ, 0);
+        cycles += (int32_t)((int64_t)cycles * load / 65536);
+    }
     sp->dma_next_quarters = sp->dma_start_quarters + (int64_t)cycles * 3;
     int64_t deadline = (sp->dma_next_quarters + 3) / 4;
     add_interrupt_event_count(cp0, RSP_DMA_EVT, cp0->regs[CP0_COUNT_REG] +
@@ -115,6 +126,12 @@ static void start_sp_dma(struct rsp_core* sp, int64_t start, unsigned overhang, 
     sp->dma_start_quarters = start * 4 - overhang;
     sp->dma_end_clock = start + rsp_count_ticks(sp->dma_cycles, overhang);
     sp->dma_end_overhang = rsp_count_overhang(sp->dma_cycles, overhang);
+    if (sp->mi->r4300->cache_timing && sp->dma_cycles >= 4000 && rows > 1) {
+        int load = ri_refresh_load(sp->mi->r4300->vi, sp->ri, dma->dir == SP_DMA_READ, 0);
+        uint32_t adjusted = sp->dma_cycles + (int32_t)((int64_t)sp->dma_cycles * load / 65536);
+        sp->dma_end_clock = start + rsp_count_ticks(adjusted, overhang);
+        sp->dma_end_overhang = rsp_count_overhang(adjusted, overhang);
+    }
     sp->regs[SP_MEM_ADDR_REG] = dma->memaddr;
     sp->regs[SP_DRAM_ADDR_REG] = dma->dramaddr;
     sp->regs[SP_RD_LEN_REG] = sp->regs[SP_WR_LEN_REG] = (dma->length & 0xff8ffff8) | (length - 8);
@@ -195,6 +212,7 @@ static int retire_sp_dma_chunk(struct rsp_core* sp)
         }
     }
     if (to_rdram && valid) post_framebuffer_write(&sp->dp->fb, ram, valid);
+    if (valid) ri_access_bank(sp->ri, ram, to_rdram, sp->mi->r4300->cp0.count_clock);
 
     uint32_t length = ((dma->length & 0xfff) | 7) + 1;
     uint32_t rows = ((dma->length >> 12) & 255) + 1;
@@ -208,7 +226,20 @@ static int retire_sp_dma_chunk(struct rsp_core* sp)
     sp->regs[SP_RD_LEN_REG] = sp->regs[SP_WR_LEN_REG] = (dma->length & 0xff800000) |
         (row < rows ? ((rows - row - 1) << 12) | (remaining - 8) : 0xff8);
 
-    if (row < rows) schedule_sp_dma_chunk(sp);
+    if (row < rows) {
+        /* Scanout takes an RI slot between full DMEM read parcels. Shift
+         * both endpoints so subsequent grants keep the same RCP phase. */
+        struct r4300_core *cpu = sp->mi->r4300;
+        if (!bank && !to_rdram && rows > 1 && bytes == 128 && cpu->cache_timing &&
+            cpu->vi && cpu->vi->regs[VI_H_START_REG] && r4300_vi_bus_latency(cpu, ram, 1)) {
+            /* Three service clocks plus the average slot alignment. */
+            const unsigned quarters = 11;
+            sp->dma_start_quarters += quarters;
+            sp->dma_end_clock += (quarters + 3 - sp->dma_end_overhang) / 4;
+            sp->dma_end_overhang = (sp->dma_end_overhang - quarters) & 3;
+        }
+        schedule_sp_dma_chunk(sp);
+    }
     else {
         if (imem_changed)
             rsp_capture_imem((const unsigned char*)sp->mem + 0x1000,
@@ -257,6 +288,45 @@ int rsp_queue_native_dma(void* opaque, unsigned reg, uint32_t value)
     return 0;
 }
 
+/* Raster work can be decoded well before the next SP request is issued.
+ * A sustained DMEM stream takes RI grants from the unfinished part of
+ * that work. Keep the FIFO, busy counters and terminal fence together. */
+static void sp_delay_raster(struct rsp_core *sp, int64_t start, unsigned length)
+{
+    struct rdp_core *dp = sp->dp;
+    if (!dp || !dp->instruction_timing || dp->timing.deadline <= start ||
+        dp->timing.deadline > INT64_MAX / 4 || !sp->dma_end_clock ||
+        start - sp->dma_end_clock > 32) return;
+    const struct sp_dma *dma = &sp->fifo[0];
+    if (dma->memaddr & 0x1000) return;
+    struct r4300_core *cpu = sp->mi->r4300;
+    struct cp0 *cp0 = &cpu->cp0;
+    unsigned clocks = length / 8 + (length < 32 ? 6 : 4);
+    if ((dma->dramaddr & 2047) + length > 2048) clocks += 9;
+    if (cpu->vi && cpu->vi->regs[VI_H_START_REG] && r4300_vi_bus_latency(cpu, 0, 1))
+        clocks += dma->dir == SP_DMA_READ ? (clocks + 3) / 4 : clocks / 8;
+    unsigned ticks = (clocks * 3 + 2) / 4;
+    const int64_t now = start * 4, stall = ticks * 4;
+    dp->timing.deadline += ticks;
+    for (unsigned i = 0; i < dp->command_decoded; ++i)
+        if (dp->command_release[i] > now) dp->command_release[i] += stall;
+    for (size_t i = 0; i < dp->counters.work_count; ++i) {
+        struct rdp_counter_interval *w = &dp->counters.work[i];
+        if (w->begin > now) w->begin += stall;
+        if (w->end > now) w->end += stall;
+    }
+    if (dp->pipe_sync_deadline > start) {
+        dp->pipe_sync_deadline += ticks;
+        const unsigned *event = get_event(&cp0->q, DP_INT);
+        if (event && (int32_t)(*event - cp0->regs[CP0_COUNT_REG]) > start - cp0->count_clock) {
+            uint32_t due = *event + ticks;
+            if (cp0->q.first->data.type == DP_INT) remove_interrupt_event(cp0);
+            else remove_event(&cp0->q, DP_INT);
+            add_interrupt_event_count(cp0, DP_INT, due);
+        }
+    }
+}
+
 void rsp_track_native_dma(void* opaque, unsigned first_cycle, unsigned last_cycle)
 {
     struct rsp_core* sp = (struct rsp_core*)opaque;
@@ -272,6 +342,28 @@ void rsp_track_native_dma(void* opaque, unsigned first_cycle, unsigned last_cycl
          * instruction's provisional duration in the RSP backend. */
         if (sp->mi->r4300->cache_timing) {
             cycles = sp_native_clocks(dma, length * rows);
+            if (rows == 1) {
+                sp_delay_raster(sp, start, length);
+                /* A scanout grant delays posted writes to RDRAM. */
+                if (dma->dir == SP_DMA_READ && sp->dp &&
+                    sp->dp->timing.deadline > start && sp->mi->r4300->vi &&
+                    sp->mi->r4300->vi->regs[VI_H_START_REG] &&
+                    r4300_vi_bus_latency(sp->mi->r4300, dma->dramaddr, 1))
+                    start += length < 128 ? 4 : length / 64;
+                /* Streaming page-sized parcels reuse the preceding request's
+                 * setup. Align the return to a ten-CPU-clock grant slot,
+                 * retaining the longer page turn for cold requests. */
+                if (length >= 512 && length <= 2048 && sp->dma_end_clock &&
+                    start - sp->dma_end_clock <= 32 && !(dma->memaddr & 0x1000)) {
+                    int split = (dma->dramaddr & 2047) + length > 2048;
+                    int wait = (int)((20 + phase - (start % 5) * 4) % 20);
+                    int adjust = dma->dir == SP_DMA_WRITE ? wait - 9 - (split ? 28 : 0)
+                                                         : split ? wait - 27 : 0;
+                    int64_t grant = start * 4 - phase + adjust;
+                    start = (grant + 3) / 4;
+                    phase = (unsigned)-grant & 3;
+                }
+            }
             /* The first read request waits for an RI address slot. Carry
              * this phase through every parcel of the transfer. */
             if (dma->dir == SP_DMA_WRITE && rows == 1 && length < 512) {
@@ -513,8 +605,29 @@ void read_rsp_regs2(void* opaque, uint32_t address, uint32_t* value)
     }
     *value = reg < SP_REGS2_COUNT ? sp->regs2[reg] : 0;
 
-    if (reg == SP_PC_REG)
+    if (reg == SP_PC_REG) {
         *value &= 0xffc;
+        /* Sampling a running SP through the CPU register bus also
+         * arbitrates with an outstanding DP transfer. Account for one
+         * RCP clock on the memory side, preserving the SP issue rate. */
+        struct rdp_core* dp = sp->dp;
+        if (sp->rsp_task_locked && dp && dp->pipe_sync_deadline > 0 &&
+            sp->mi->r4300->cache_timing && dp->timing.deadline == dp->pipe_sync_deadline) {
+            struct cp0* cp0 = &sp->mi->r4300->cp0;
+            cp0_update_count(sp->mi->r4300);
+            unsigned *irq = get_event(&cp0->q, DP_INT);
+            if (irq && dp->pipe_sync_deadline > cp0->count_clock &&
+                (int32_t)(*irq - cp0->regs[CP0_COUNT_REG]) == dp->pipe_sync_deadline - cp0->count_clock) {
+                if (dp->timing.clock_overhang < 3) {
+                    unsigned next = *irq + 1;
+                    remove_event(&cp0->q, DP_INT);
+                    add_interrupt_event_count(cp0, DP_INT, next);
+                    dp->pipe_sync_deadline = ++dp->timing.deadline;
+                }
+                dp->pipe_sync_overhang = dp->timing.clock_overhang = (dp->timing.clock_overhang + 1) & 3;
+            }
+        }
+    }
 }
 
 void write_rsp_regs2(void* opaque, uint32_t address, uint32_t value, uint32_t mask)
@@ -607,6 +720,22 @@ static void do_SP_Task_at(struct rsp_core* sp, int64_t start_clock, uint32_t ove
     }
 
 #if defined(HAVE_PARALLEL_RSP)
+    /* A wrapping IMEM stream repeatedly overwrites the instruction bank.
+     * Estimate one fetch slot in five under sustained DMA. Taken-branch
+     * redirects consume an issue clock without requesting another word. */
+    const struct sp_dma* active = &sp->fifo[0];
+    if (native_execution && sp->cycle_timing && sp->mi->r4300->cache_timing && sp->dma_cycles &&
+        active->dir == SP_DMA_WRITE && (active->memaddr & 0x1000) &&
+        ((active->length & 0xff8) + 8) * (((active->length >> 12) & 255) + 1) > 4096) {
+        int64_t elapsed = start_clock * 4 - overhang - sp->dma_start_quarters;
+        if (elapsed >= 0 && elapsed < (int64_t)sp->dma_cycles * 3) {
+            unsigned remaining = sp->dma_cycles - (unsigned)elapsed / 3;
+            unsigned redirects = native_rsp_redirect_cycles();
+            unsigned fetches = executed_cycles > redirects ? executed_cycles - redirects : 0;
+            if (fetches > remaining / 5) fetches = remaining / 5;
+            executed_cycles += fetches * 4;
+        }
+    }
     uint32_t task_ticks = rsp_count_ticks(executed_cycles, overhang);
     if (sp->cycle_timing) sp_delay_time = task_ticks;
 #endif

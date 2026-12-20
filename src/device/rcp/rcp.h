@@ -245,9 +245,29 @@ enum ri_registers
 struct ri_controller
 {
     uint32_t regs[RI_REGS_COUNT];
+    int64_t last_refresh_read;
+    uint64_t deferred_line;
+    uint32_t open_page[8];
+    uint64_t dirty_since[8];
 
     struct rdram* rdram;
 };
+
+/* One open 2 KiB page per MiB bank. Changing the row writes back its
+ * contents. A read of the open page retains the dirty latch. */
+static osal_inline void ri_access_bank(struct ri_controller *ri, uint32_t address,
+                                      int write, uint64_t clock)
+{
+    if (!ri || address >= 0x800000) return;
+    unsigned bank = address >> 20, page = address >> 11;
+    unsigned bit = 0x100u << bank;
+    if (write) {
+        ri->regs[RI_WERROR_REG] |= bit;
+        ri->dirty_since[bank] = clock;
+    } else if (ri->open_page[bank] != page)
+        ri->regs[RI_WERROR_REG] &= ~bit;
+    ri->open_page[bank] = page;
+}
 
 static osal_inline uint32_t ri_reg(uint32_t address)
 {
@@ -312,6 +332,7 @@ struct si_controller
     unsigned char dma_dir;
     unsigned char read_beat; /* 1..8 transfer data, 9 signals completion */
     uint64_t read_end_clock;
+    uint64_t command_clock; /* Start of PIF processing after WR64B. */
     bool cic_challenge;
     uint32_t dma_dram_addr;
 
@@ -387,12 +408,40 @@ struct vi_controller
     uint64_t field_tick_phase;
     int64_t field_start_count_clock;
     uint32_t field_ticks;
+    int64_t blank_current_until;
 
     struct mi_controller* mi;
     struct rdp_core* dp;
     uint32_t test_addr;
     struct rcp_span_buffer span_test;
 };
+
+/* RI follows the horizontal oscillator even with scanout disabled. */
+static osal_inline unsigned vi_horizontal_period(const struct vi_controller *vi)
+{
+    const unsigned total = vi->regs[VI_H_SYNC_REG] & 0xfff;
+    return total ? total + 1 : vi->expected_refresh_rate == 50 ? 3178 : 3094;
+}
+
+static osal_inline uint64_t vi_video_ticks(const struct vi_controller *vi, uint64_t ticks)
+{
+    return ticks / 46875000 * vi->clock + ticks % 46875000 * vi->clock / 46875000;
+}
+
+/* Sustained transfer rates already include normal horizontal refresh.
+ * Return the change in occupied bus time in Q16 for long transfers. */
+static osal_inline int ri_refresh_load(const struct vi_controller *vi,
+    const struct ri_controller *ri, int write, unsigned overlap)
+{
+    if (!vi || !vi->clock || !ri || !ri->regs[RI_REFRESH_REG]) return 0;
+    unsigned reg = ri->regs[RI_REFRESH_REG];
+    unsigned delay = ((reg >> (write || !(reg & 0x40000) ? 8 : 0)) & 255) + 1;
+    unsigned normal = vi->expected_refresh_rate == 50 ? 3178 : 3094;
+    unsigned period = vi_horizontal_period(vi);
+    uint64_t busy = (uint64_t)(delay > overlap ? delay - overlap : 0) * vi->clock * 65536 / 62500000;
+    int actual = (reg & 0x20000) ? (int)(busy / period) : 0;
+    return (actual < 65536 ? actual : 65536) - (int)(busy / normal);
+}
 
 static osal_inline uint32_t vi_reg(uint32_t address)
 {

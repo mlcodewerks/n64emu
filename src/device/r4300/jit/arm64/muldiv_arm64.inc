@@ -6,6 +6,20 @@ static void emit_muldiv(uint32_t instruction,enum r4300_opcode op)
     int multiply=op==R4300_OP_MULT || op==R4300_OP_MULTU || op==R4300_OP_DMULT || op==R4300_OP_DMULTU;
     emit_state_load(gpr_offset((instruction>>21)&31),T0);
     emit_state_load(gpr_offset((instruction>>16)&31),T1);
+    unsigned char* divided = nullptr;
+    if (op == R4300_OP_DIV) {
+        JIT(sxtw(XReg(T2), WReg(T1)));
+        emit_reg_op(0x39, T2, T1, 1);
+        auto *canonical = emit_jump(4);
+        emit_mov(T0, ARG1_REG);
+        emit_mov64(T1, ARG2_REG);
+        emit_helper_call((const void*)r4300_div_word);
+        emit_mov64(ARG1_REG, T0);
+        emit_mov64(T0, T2);
+        emit_shift_reg(T2, 5, 32, 1);
+        divided = emit_b();
+        patch_jump(canonical, out);
+    }
     if(multiply) {
         if(word && sign) { emit_shift_reg(T1,4,29,1); emit_shift_reg(T1,7,29,1); }
         else if(word) { emit_mov(T0,T0); emit_mov(T1,T1); }
@@ -28,6 +42,7 @@ static void emit_muldiv(uint32_t instruction,enum r4300_opcode op)
         } else emit_movimm64(-1,T0);
         patch_jump(done,out);
     }
+    if (divided) patch_jump(divided, out);
     if(word) { emit_sign_extend_word(); JIT(sxtw(XReg(T2),WReg(T2))); }
     emit_state_store(offsetof(struct r4300_core,lo),T0);
     emit_state_store(offsetof(struct r4300_core,hi),T2);

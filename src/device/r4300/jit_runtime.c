@@ -35,6 +35,7 @@
 #include "device/r4300/idec.h"
 #include "device/r4300/cpu_ops.h"
 #include "device/r4300/r4300_core.h"
+#include "div_word.h"
 #include "device/r4300/tlb.h"
 
 #if defined(__GNUC__) || defined(__clang__)
@@ -623,26 +624,9 @@ static CI_COLD_NOINLINE void ci_execute_fast_op(struct r4300_core* r4300, uint8_
     }
     case CI_FAST_DIV:
     {
-        const int64_t lhs = (int32_t)(uint32_t)regs[rs];
-        const int64_t rhs = regs[rt];
-        if (rhs != 0)
-        {
-            if (lhs == INT32_MIN && rhs == -1)
-            {
-                r4300->lo = ci_se32((uint32_t)lhs);
-                r4300->hi = 0;
-            }
-            else
-            {
-                r4300->lo = ci_se32((uint32_t)(lhs / rhs));
-                r4300->hi = ci_se32((uint32_t)(lhs % rhs));
-            }
-        }
-        else
-        {
-            r4300->lo = lhs < 0 ? 1 : -1;
-            r4300->hi = ci_se32((uint32_t)lhs);
-        }
+        const uint64_t result = r4300_div_word(regs[rs], regs[rt]);
+        r4300->lo = (int32_t)result;
+        r4300->hi = (int32_t)(result >> 32);
         break;
     }
     case CI_FAST_DIVU:

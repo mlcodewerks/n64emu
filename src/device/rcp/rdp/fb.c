@@ -92,6 +92,8 @@ static int framebuffer_fast_page(void* opaque, uint32_t address, int query)
     }
     int write = query == MEMORY_NOTIFICATION_FAST_WRITE_PAGE;
     uint64_t begin = (uint64_t)page << 12, end = begin + 4096;
+    if (fb->pending.bytes && begin < fb->pending.address + fb->pending.bytes &&
+        end > fb->pending.address) return 0;
     if (write && fb->timing) for (unsigned i = 0; i < 8; ++i) {
         const struct rdp_uniform_depth* u = &fb->timing->uniform[i];
         uint64_t last = (uint64_t)u->address + (uint64_t)u->width * u->height * 2;
@@ -177,6 +179,8 @@ void pre_framebuffer_read_range(struct fb* fb, uint32_t address, uint32_t length
 
 static void framebuffer_write_notification(struct fb* fb, uint32_t address, uint32_t length)
 {
+    if (fb->pending.bytes && address < fb->pending.address + fb->pending.bytes &&
+        (uint64_t)address + length > fb->pending.address) fb->pending.bytes = 0;
     if (fb->timing && length) rdp_timing_invalidate_range(fb->timing, address, length);
     if (fb->native_notifications) {
         const uint64_t limit = (uint64_t)FB_DIRTY_PAGES_COUNT << CORE_FB_PAGE_SHIFT;
@@ -269,6 +273,7 @@ void poweron_fb(struct fb* fb)
     memset(fb->infos, 0, FB_INFOS_COUNT*sizeof(fb->infos[0]));
     fb->once = 1;
     memset(fb->timing_bytes, 0, sizeof(fb->timing_bytes));
+    fb->pending.bytes = 0;
     framebuffer_guard_changed(fb, 0, RDRAM_MAX_SIZE);
 }
 
@@ -276,6 +281,17 @@ void read_rdram_fb(void* opaque, uint32_t address, uint32_t* value)
 {
     struct fb* fb = (struct fb*)opaque;
     pre_framebuffer_read(fb, address);
+    uint32_t offset = address - fb->pending.address;
+    if (offset < fb->pending.bytes) {
+        unsigned rows = fb->pending.bytes / fb->pending.stride;
+        unsigned row = offset / fb->pending.stride;
+        int64_t release = fb->pending.begin +
+            (fb->pending.end - fb->pending.begin) * (row + 1) / rows;
+        if (fb->r4300->cp0.count_clock * 4 < release) {
+            *value = fb->pending.words[offset / 4];
+            return;
+        }
+    }
     read_rdram_dram(fb->rdram, address, value);
 }
 
@@ -357,7 +373,7 @@ void write_rdram_fb(void* opaque, uint32_t address, uint32_t value, uint32_t mas
 static void unprotect_timing_ranges(struct fb *fb)
 {
     struct mem_mapping mapping = {0, 0, CORE_MEMORY_RDRAM, {fb->rdram, RW(rdram_dram)}};
-    for (unsigned i = 0; i < 8; ++i) if (fb->timing_bytes[i]) {
+    for (unsigned i = 0; i < 9; ++i) if (fb->timing_bytes[i]) {
         mapping.begin = fb->timing_address[i];
         mapping.end = mapping.begin + fb->timing_bytes[i] - 1;
         apply_mem_mapping(fb->mem, &mapping);
@@ -455,6 +471,14 @@ void protect_framebuffers(struct fb* fb)
                 if (!fb->mem->cpu_fastmem) invalidate_r4300_cached_code(fb->r4300, 0, 0);
             }
         }
+    }
+    if (fb->pending.bytes && fb->r4300->cp0.count_clock * 4 >= fb->pending.end)
+        fb->pending.bytes = 0;
+    if (!fb->native_notifications && fb->pending.bytes) {
+        fb_mapping.begin = fb->timing_address[8] = fb->pending.address;
+        fb->timing_bytes[8] = fb->pending.bytes;
+        fb_mapping.end = fb_mapping.begin + fb->pending.bytes - 1;
+        apply_mem_mapping(fb->mem, &fb_mapping);
     }
     /* Timing proofs need CPU store notifications even on backends without
      * FBInfo. Preserve the mapped ranges separately: a CPU store can discard

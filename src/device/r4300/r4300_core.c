@@ -178,6 +178,7 @@ void r4300_write_buffer_retire(struct r4300_core* r, uint64_t deadline)
         const struct r4300_buffered_write* write = &r->write_buffer_data[retired++];
         if (!(write->mask[0] | write->mask[1])) continue;
         uint32_t address = write->address;
+        if (r->sp) ri_access_bank(r->sp->ri, address, 1, r->cp0.count_clock);
         invalidate_r4300_cached_code(r, address, write->mask[1] ? 8 : 4);
         for (unsigned i = 0; i < 2; ++i) {
             uint32_t word = address + i * 4;

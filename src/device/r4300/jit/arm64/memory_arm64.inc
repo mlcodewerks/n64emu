@@ -329,6 +329,11 @@ static void emit_ldi_native(uint32_t instruction, int fp, uint32_t previous, int
     uint32_t candidates = r4300_pipeline_ldi_gprs(instruction);
     if (!fp && !candidates) return;
     emit_mem(0x8b, 1, T0, STATE, -1, 0, offsetof(struct r4300_core, pipeline_load_mask));
+    if (fp && native_store(instruction)) {
+        /* A preceding arithmetic result stalls the store like an FPR load. */
+        emit_mem(0x8b, 1, T2, STATE, -1, 0, offsetof(struct r4300_core, pipeline_fpu_result_mask));
+        emit_reg_op(0x09, T2, T0, 1);
+    }
     unsigned char* fpr_history = NULL;
     if (fp) {
         /* Match the precise detector's FPR priority in restored mixed-bank

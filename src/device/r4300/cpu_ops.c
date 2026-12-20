@@ -22,6 +22,7 @@
 #include "core/frontend.h"
 #include "core/types.h"
 #include "device/r4300/r4300_core.h"
+#include "div_word.h"
 #include "osal/preproc.h"
 
 #if (defined(__GNUC__) || defined(__clang__)) && !defined(N64EMU_DISABLE_COMPUTED_GOTO)
@@ -1152,16 +1153,9 @@ DECLARE_INSTRUCTION(DMULTU)
 DECLARE_INSTRUCTION(DIV)
 {
     DECLARE_R4300
-    if (rrt)
-    {
-        r4300->lo = SE32((int64_t)rrs32 / rrt);
-        r4300->hi = SE32((int64_t)rrs32 % rrt);
-    }
-    else
-    {
-        r4300->lo = rrs32 < 0 ? 1 : -1;
-        r4300->hi = SE32(rrs32);
-    }
+    const uint64_t result = r4300_div_word(rrs32, rrt);
+    r4300->lo = (int32_t)result;
+    r4300->hi = (int32_t)(result >> 32);
     ADD_TO_PC(1);
 }
 

@@ -542,7 +542,8 @@ static void flush_span_checks(void)
     normal.right = normal.bottom = 4095;
     flushed = reference = normal;
     flushed.flush_spans = 1;
-    struct rdp_timing_sync normal_sync = {0}, flushed_sync = {0}, reference_sync = {0};
+    struct rdp_timing_sync normal_sync = {0, 0, 0, 0, 0, 0, 0};
+    struct rdp_timing_sync flushed_sync = normal_sync, reference_sync = normal_sync;
     const unsigned words = sizeof(commands) / sizeof(*commands);
     rdp_timing_words_sync_at(&normal, commands, words, 0, 0, &normal_sync);
     rdp_timing_words_sync_at(&flushed, commands, words, 0, 0, &flushed_sync);

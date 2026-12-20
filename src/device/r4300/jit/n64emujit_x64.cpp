@@ -1,3 +1,4 @@
+#include "../div_word.h"
 /* Xbyak host emitter for n64emuJIT's shared precise frontend.
  * Derived from Ari64's emitter, Copyright (C) 2009-2011 Ari64.
  * SPDX-License-Identifier: BSD-3-Clause */

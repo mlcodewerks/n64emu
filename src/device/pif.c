@@ -440,7 +440,8 @@ void setup_channels_format(struct pif* pif)
                 continue;
             }
 
-            if (2u + (pif->ram[i] & 0x3f) + (pif->ram[i+1] & 0x3f) > PIF_RAM_SIZE - i) {
+            /* The last byte is the PIF control latch, never reply data. */
+            if (2u + (pif->ram[i] & 0x3f) + (pif->ram[i+1] & 0x3f) >= PIF_RAM_SIZE - i) {
                 core_log(CORE_LOG_WARNING, "Truncated PIF payload ! Stopping PIF channel processing");
                 i = PIF_RAM_SIZE;
                 continue;

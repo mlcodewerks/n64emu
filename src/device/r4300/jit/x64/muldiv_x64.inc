@@ -6,6 +6,29 @@ static void emit_muldiv(uint32_t instruction, enum r4300_opcode op)
     int sign = op == R4300_OP_MULT || op == R4300_OP_DMULT || op == R4300_OP_DIV || op == R4300_OP_DDIV;
     int multiply = op == R4300_OP_MULT || op == R4300_OP_MULTU || op == R4300_OP_DMULT || op == R4300_OP_DMULTU;
     emit_state_load(gpr_offset(rs), RAX); emit_state_load(gpr_offset(rt), RCX);
+    unsigned char* divided = nullptr;
+    if (op == R4300_OP_DIV) {
+        /* Keep native division for canonical signed words. */
+        JIT(movsxd(Xbyak::Reg64(RDX), Xbyak::Reg32(RCX)));
+        emit_reg_op(0x39, RDX, RCX, 1);
+        auto *canonical = emit_jump(4);
+        const int saved[] = {R8, R9, R10, R11};
+        for (int reg : saved) JIT(push(Xbyak::Reg64(reg)));
+#ifdef _WIN32
+        JIT(sub(Xbyak::Reg64(RSP), 32));
+#endif
+        emit_mov64(RCX, ARG2_REG);
+        emit_mov(RAX, ARG1_REG);
+        emit_helper_call((const void*)r4300_div_word);
+#ifdef _WIN32
+        JIT(add(Xbyak::Reg64(RSP), 32));
+#endif
+        for (unsigned i = 4; i--;) JIT(pop(Xbyak::Reg64(saved[i])));
+        emit_mov64(RAX, RDX);
+        emit_shift_reg(RDX, 5, 32, 1);
+        divided = emit_b();
+        patch_jump(canonical, out);
+    }
     if (multiply) {
         if (word) {
             if (sign) {
@@ -49,6 +72,7 @@ static void emit_muldiv(uint32_t instruction, enum r4300_opcode op)
         } else emit_movimm64(UINT64_MAX, RAX);
         patch_jump(normal_done, out); if (overflow_done) patch_jump(overflow_done, out);
     }
+    if (divided) patch_jump(divided, out);
     if (word) {
         emit_sign_extend_word();
         JIT(movsxd(Xbyak::Reg64(RDX),Xbyak::Reg32(RDX)));

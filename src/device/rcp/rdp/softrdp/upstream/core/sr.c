@@ -23,6 +23,7 @@ typedef struct sr_state_snapshot {
     rdp_state rdp;
     uint32_t vi_frame_count;
     uint8_t copy_hidden_latch[16][8];
+    rdp_color memory_color; /* In the old zero padding before aligned TMEM. */
     /* TMEM's bytes only, laid out exactly as the tmem_state the format was
      * defined with, so existing dumps keep loading. */
     _Alignas(64) uint8_t tmem[SR_TMEM_SIZE];
@@ -30,6 +31,9 @@ typedef struct sr_state_snapshot {
     uint32_t cmd_words_loaded;
     uint32_t cmd_current_address;
 } sr_state_snapshot;
+_Static_assert(offsetof(sr_state_snapshot, tmem) ==
+               ((offsetof(sr_state_snapshot, memory_color) + 63u) & ~63u),
+               "Memory color must fit the existing snapshot padding");
 
 #define DP_STATUS_XBUS_DMA 0x001u
 #define DP_STATUS_FLUSH 0x004u
@@ -57,6 +61,7 @@ sr_result sr_save_state(const sr_context *ctx, void *data, size_t size)
     snapshot.size = (uint32_t)sizeof(snapshot);
     snapshot.rdp = ctx->rdp;
     snapshot.vi_frame_count=ctx->vi_frame_count;
+    snapshot.memory_color = ctx->memory.memory_color;
     memcpy(snapshot.copy_hidden_latch,ctx->memory.copy_hidden_latch,sizeof(ctx->memory.copy_hidden_latch));
     memcpy(snapshot.tmem, ctx->tmem.bytes, sizeof(snapshot.tmem));
     snapshot.cmd_words_loaded = ctx->cmd_words_loaded;
@@ -95,6 +100,7 @@ sr_result sr_load_state(sr_context *ctx, const void *data, size_t size)
         memcpy(ctx->memory.reference,ctx->memory.rdram,ctx->memory.rdram_size);
 #endif
     ctx->vi_frame_count=snapshot.vi_frame_count;
+    ctx->memory.memory_color = snapshot.memory_color;
     memcpy(ctx->memory.copy_hidden_latch,snapshot.copy_hidden_latch,sizeof(ctx->memory.copy_hidden_latch));
     ctx->vi_plan_prepared=false;
     memcpy(ctx->tmem.bytes, snapshot.tmem, sizeof(snapshot.tmem));
@@ -481,6 +487,17 @@ static void execute_batch(void *opaque)
         sr_threads_run(replay_run, &job);
     }
 
+    /* Resolve by command order, independent of worker completion order. */
+    sr_image_sample last = {0};
+    for (uint32_t i = 0; i < workers; ++i) {
+        sr_image_sample *read = &ctx->memory.last_read[i];
+        if (read->valid && (!last.valid || (int32_t)(read->primitive - last.primitive) > 0 ||
+            (read->primitive == last.primitive && read->row > last.row)))
+            last = *read;
+        read->valid = false;
+    }
+    if (last.valid) ctx->memory.memory_color = last.color;
+
     /* replay_run leaves worker 0's split on the canonical state; restore the
      * whole-frame stride for anything reading rdp outside a replay. */
     ctx->rdp.worker_offset = 0u;
@@ -610,6 +627,11 @@ static bool hazard_needs_flush(const sr_context *ctx, const rdp_command *cmd)
      * belong to the current target. The depth buffer counts too, so each batch
      * carries the correct destination range for first-use preparation. */
     switch (cmd->id) {
+    case RDP_CMD_SET_OTHER_MODES:
+        /* A forced blend without a new image read can consume another
+         * worker's last memory color. Join that segment before the draw. */
+        return ctx->fb_color_write_pending && cmd->decoded.set_other_modes.force_blend &&
+               !cmd->decoded.set_other_modes.image_read;
     case RDP_CMD_SET_COLOR_IMAGE:
         return cmd->decoded.set_color_image.address != ctx->fb_addr ||
                cmd->decoded.set_color_image.width != ctx->fb_width ||

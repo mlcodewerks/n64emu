@@ -198,8 +198,34 @@ static void check_raster(unsigned scale, unsigned workers)
         CHECK(sr_debug_read_sample(ctx, FILL, sample) == 0);
         CHECK(sr_debug_read_sample(ctx, FILL + 2, sample) == 0x07c1);
     }
+    /* The last image read supplies the next forced blend. Alternate
+     * input rows so picking a worker by completion order is observable.
+     * The latch must hold the input color, before the first blend. */
+    enum { BLEND = 0x3200 };
+    static const uint32_t blend_commands[] = {
+        0x3f100007, BLEND,
+        0x2d000000, 0x00020040,           /* 8 x 16 pixels. */
+        0x3c000000, (3u << 6) | 3u,      /* Primitive RGB and alpha. */
+        0x3a000000, 0x00000080,           /* Half-transparent black. */
+        0x2f000cf0, 0x00504548,           /* Force blend, image read. */
+        0x36020020, 0,
+        0x2f000cf0, 0x00504508,           /* Same blend, image read off. */
+        0x36020040, 0x00000020,
+        0x29000000, 0,
+    };
+    for (unsigned y = 0; y < 8; ++y)
+        for (unsigned x = 0; x < 4; ++x)
+            ram[BLEND / 4 + 4 * y + x] = (y & 1) ? 0xf801f801 : 0x003f003f;
+    memcpy(ram, blend_commands, sizeof(blend_commands));
+    current = status = mi_irq = 0;
+    end = sizeof(blend_commands);
+    CHECK(sr_process_rdp_list(ctx) == SR_OK && (mi_irq & 0x20));
+    for (unsigned sample = 0; sample < scale * scale; ++sample) {
+        uint32_t value = sr_debug_read_sample(ctx, BLEND + 8 * 16, sample);
+        CHECK((value >> 11) >= 15 && (value >> 11) <= 16 && !(value & 0x7fe));
+    }
     sr_destroy(ctx);
-    printf("Copy alpha compare, perspective texture clamp and DPC flush: %ux, %u workers passed.\n",
+    printf("Copy alpha compare, perspective texture clamp, memory color and DPC flush: %ux, %u workers passed.\n",
            scale, workers);
 }
 

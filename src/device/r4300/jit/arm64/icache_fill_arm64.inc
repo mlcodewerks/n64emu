@@ -20,6 +20,12 @@ static void emit_icache_fill_cycles(const n64emujit_config *config, unsigned des
     emit_movimm(R4300_ICACHE_FILL_IDLE_CYCLES,T1);
     emit_reg_op(0x39,T0,T2,1);auto *idle=emit_jump(14);
     emit_movimm(R4300_ICACHE_FILL_BUSY_CYCLES,T1);
+    emit_mem(0x8b,1,T0,STATE,-1,0,offsetof(struct r4300_core,vi));
+    emit_mem(0x8b,1,T0,T0,-1,0,offsetof(struct vi_controller,dp));
+    emit_mem(0x8b,0,T2,T0,-1,0,offsetof(struct rdp_core,timing)+offsetof(struct rdp_timing,cycle_type));
+    emit_addimm(T2,-3,T2);emit_reg_op(0x85,T2,T2,0);auto *other_mode=emit_jump(5);
+    emit_movimm(R4300_ICACHE_FILL_RECT_CYCLES,T1);
+    patch_jump(other_mode,out);
     patch_jump(idle,out);patch_jump(no_dp,out);patch_jump(no_vi,out);
     emit_icache_grant(config, T1, T0, T2, STATE, CLOCKS, unissued, [index](int line) {
         if (index == UINT32_MAX) {
