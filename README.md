@@ -24,6 +24,9 @@ This includes:
 - Cartridge ROM images up to 252 MiB.
 - Aleck64 arcade cartridges and iQue Player game images.
 - USF playback support.
+- Audio DSP support.
+- libretro Slang postprocess shader support via librashader.
+- RetroArch cheat support.
 
 Many bits of info was gleaned from CEN64 and Ares. \
 SoftRDP is used for the RDP renderer. RSP emulator derived from parallel-rsp. \
@@ -32,10 +35,11 @@ Thanks to [LongplayArchive](https://www.youtube.com/user/Longplayarchive) for th
 Thanks also to kev4cards for the verified-as-hardware YouTube recordings for real game analysis.
 
 This emulator fork is based on  **very** extensive tests such as:
-- Lemmy's nemu64-test
-- Wiseguy's cache timing tests
-- Thar0's RDP timing/CPU instruction tests
-- Dillonb's rsp-ruination
+- Lemmy’s nemu64-test (Hacktarux’ fork)
+- rcombs’ Accu64
+- Wiseguy’s cache timing tests
+- Thar0’s RDP timing/CPU instruction tests
+- Dillonb’s rsp-ruination
 - Various demoscene demos which exercise RDP/RSP/main CPU timing, and weird Nintendo 64 hardware quirks.
 
 ## Building
