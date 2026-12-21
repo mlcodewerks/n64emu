@@ -385,6 +385,7 @@ int main() {
                 if (finish_directory_setup) directory_setup_pending = false;
             };
             uint64_t iteration = 0;
+            uint64_t missing_frames = 0, last_shortage = 0;
             Timer timer;
             FramePacing pacing;
             pacing.reset(native_nanoseconds());
@@ -748,6 +749,13 @@ int main() {
                 if (ImGui::GetIO().WantSaveIniSettings)
                     save_layout();
                 ++iteration;
+                if (hidden && core.audio.running()) {
+                    const auto missing = core.audio.underruns.load();
+                    if (missing != missing_frames) {
+                        missing_frames = missing;
+                        last_shortage = iteration;
+                    }
+                }
                 if (!capture.empty() && ((capture_interval && iteration % capture_interval == 0) ||
                                          (limit && iteration == limit))) {
                     auto path = capture;
@@ -768,6 +776,17 @@ int main() {
             }
             if (verify && !video.verified_frames)
                 throw std::runtime_error("No software video frames were verified");
+            if (hidden && core.audio.running()) {
+                char stats[192];
+                std::snprintf(stats, sizeof(stats),
+                              "AUDIO missing_frames=%llu last_shortage_at=%llu shortage_events=%llu dropped_frames=%llu producer_timeouts=%llu\n",
+                              static_cast<unsigned long long>(missing_frames),
+                              static_cast<unsigned long long>(last_shortage),
+                              static_cast<unsigned long long>(core.audio.shortage_events.load()),
+                              static_cast<unsigned long long>(core.audio.dropped.load()),
+                              static_cast<unsigned long long>(core.audio.producer_timeouts.load()));
+                append_log(stats);
+            }
             core.unload();
             input = nullptr;
             char result[256];

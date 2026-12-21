@@ -1,4 +1,5 @@
 #include "audio_playback.h"
+#include "audio_recovery.h"
 #include "dsp_chain.h"
 #include "frame_pacing.h"
 #include "frame_times.h"
@@ -72,6 +73,32 @@ int main() {
         require(!playback.ready(queue), "same-rate restart still waits for 192 ms");
         playback.reset(8000);
         require(playback.ready(queue), "new endpoint starts with the base 160 ms reserve");
+
+        AudioRecovery recovery;
+        std::vector<int16_t> wave(800 * 2);
+        for (int i = 0; i < 800; ++i) {
+            wave[i * 2] = int16_t(16000 * std::sin(i * 6.283185307179586 / 100));
+            wave[i * 2 + 1] = -wave[i * 2];
+        }
+        require(!recovery.extend(wave.data(), 800, 48000, 0, false) &&
+                !recovery.extend(wave.data(), 800, 48000, 5376, true),
+                "startup and healthy playback do not stretch audio");
+        require(!recovery.extend(wave.data(), 64, 48000, 0, true), "short queue fragment passes through");
+        const auto added = recovery.extend(wave.data(), 800, 48000, 0, true);
+        require(added == 500, "match whole periods of a 480 Hz tone");
+        for (size_t i = 0; i < 2 * (800 + added); ++i)
+            require(recovery.data()[i] == wave[i % 200], "overlap preserves pitch and stereo phase");
+        recovery.reset();
+        require(!recovery.extend(wave.data(), 800, 48000, 5300, true), "reset discards prior demand");
+        // A 60 Hz source taking 24 ms per field would exhaust 160 ms of
+        // queued audio in 22 fields. Model the endpoint draining at 48 kHz.
+        size_t reserve = 7680;
+        for (unsigned field = 0; field < 120; ++field) {
+            require(reserve >= 1152, "sustained slow frames keep the endpoint supplied");
+            reserve -= 1152;
+            reserve += 800 + recovery.extend(wave.data(), 800, 48000, reserve, true);
+            require(reserve <= 7680, "recovery stays below the startup reserve");
+        }
 
         dsp_chain dsp;
         std::vector<int16_t> scratch;

@@ -144,21 +144,28 @@ size_t Audio::push(const int16_t *samples, size_t frames) {
         return frames;
     std::lock_guard<std::mutex> producer(producer_mutex);
     uint64_t batch;
+    size_t queued;
+    bool playing;
     {
         std::lock_guard<std::mutex> lock(mutex);
         if (!active || !capped)
             return frames;
         batch = generation;
+        queued = queue.frames();
+        playing = device_started;
         if (converter_generation != batch)
             ratio = rate / source_rate;
     }
     if (converter_generation != batch) {
+        recovery.reset();
         reset_converter();
         converter_generation = batch;
     }
     const auto limit = Clock::now() + write_timeout;
     const auto deadline = write_deadline == Clock::time_point{} ? limit : std::min(limit, write_deadline);
-    const auto pcm = dsp.process(samples, frames, processed);
+    auto pcm = dsp.process(samples, frames, processed);
+    if (const auto extra = recovery.extend(pcm.samples, pcm.frames, rate, queued, playing))
+        pcm = {recovery.data(), pcm.frames + extra};
     std::array<float, period_batch * 2> input;
     // The clock correction is bounded to 0.5%, with room for a fractional
     // nominal rate and the converter's carried frame phase.

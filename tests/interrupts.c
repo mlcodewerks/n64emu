@@ -43,6 +43,23 @@ int main(void)
         }
         r4300_check_interrupt(&cpu,CP0_CAUSE_IP2,0);assert(!(cpu.cp0.regs[CP0_CAUSE_REG]&CP0_CAUSE_IP2));++cases;
     }
+    /* ACK can lower live IP2 after the CPU sampled the request. Only a
+     * delivered interrupt pays the redirect cost and preserves EPC. */
+    for (unsigned enabled = 0; enabled <= 1; ++enabled) {
+        fresh(100);
+        cpu.cache_timing = 1;
+        cpu.compat_issue_clock = 0;
+        cpu.instruction_pc.addr = 0x80000054;
+        cpu.cp0.regs[CP0_STATUS_REG] = CP0_CAUSE_IP2 | (enabled ? CP0_STATUS_IE : 0);
+        cpu.cp0.regs[CP0_CAUSE_REG] = 0;
+        add_interrupt_event(&cpu.cp0, AI_ADMISSION_EVT, 0);
+        gen_interrupt(&cpu);
+        assert(!get_event(&cpu.cp0.q, AI_ADMISSION_EVT));
+        assert(cpu.cp0.count_clock == 5000 + 2 * enabled);
+        assert(cpu.instruction_pc.addr == (enabled ? 0x80000180 : 0x80000054));
+        if (enabled) assert(cpu.cp0.regs[CP0_EPC_REG] == 0x80000054);
+        ++cases;
+    }
     for(unsigned delay=0;delay<2;++delay){
         fresh(0);cpu.cp0.regs[CP0_STATUS_REG]=CP0_STATUS_IE|CP0_CAUSE_IP7;
         cpu.instruction_pc.addr=0x80000000+4*delay;cpu.delay_slot=delay;

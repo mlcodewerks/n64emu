@@ -943,7 +943,7 @@ int core_state_load(struct device* dev, const void *data)
     curr = data_0001_0200 + RCP_TEST_STATE_OFFSET;
     dev->r4300.dcache_refill_end = 0;
     dev->r4300.dcache_refill_row = 0;
-    dev->r4300.vi_write_end = 0;
+    dev->r4300.rcp_write_end = 0;
     dev->si.read_beat = 0;
     dev->si.read_end_clock = 0;
     dev->si.command_clock = 0;
@@ -966,7 +966,7 @@ int core_state_load(struct device* dev, const void *data)
         if (GETDATA(curr, uint32_t) == REFILL_STATE_TAG) {
             dev->r4300.dcache_refill_row = GETDATA(curr, uint32_t);
             COPYARRAY(&dev->r4300.dcache_refill_end, curr, uint64_t, 1);
-            COPYARRAY(&dev->r4300.vi_write_end, curr, uint64_t, 1);
+            COPYARRAY(&dev->r4300.rcp_write_end, curr, uint64_t, 1);
             unsigned beat = GETDATA(curr, uint32_t);
             dev->si.read_beat = beat <= 9 ? beat : 0;
             COPYARRAY(&dev->si.read_end_clock, curr, uint64_t, 1);
@@ -1822,7 +1822,7 @@ int core_state_save(const struct device* dev, void *data)
     PUTDATA(curr, uint32_t, REFILL_STATE_TAG);
     PUTDATA(curr, uint32_t, dev->r4300.dcache_refill_row);
     PUTDATA(curr, uint64_t, dev->r4300.dcache_refill_end);
-    PUTDATA(curr, uint64_t, dev->r4300.vi_write_end);
+    PUTDATA(curr, uint64_t, dev->r4300.rcp_write_end);
     PUTDATA(curr, uint32_t, dev->si.read_beat);
     PUTDATA(curr, uint64_t, dev->si.read_end_clock);
     PUTDATA(curr, int64_t, dev->sp.imem_write_end);

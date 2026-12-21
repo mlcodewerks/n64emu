@@ -161,6 +161,7 @@ struct cached_block
     uint8_t has_delay;
     uint8_t idle_end;
     uint8_t ram_poll;
+    uint8_t timing_profile;
     uint32_t delay_op;
     r4300_op_handler delay_handler;
     /* Execution reads one compact descriptor. Handler pointers stay cold
@@ -870,6 +871,18 @@ static void ci_snapshot_icache_page(struct r4300_core* r, uint32_t physical_page
         }
     }
 }
+/* A cacheless run starts with cached boot code. Even when the guest words
+ * still match, restoring a block compiled for the other timing mode would
+ * make every region fail its native entry guard. */
+static uint8_t ci_timing_profile(const struct r4300_core* r)
+{
+    unsigned ram = r->fast_memory_timing;
+#if defined(__x86_64__) || defined(_M_X64)
+    if (ram == R4300_RAM_IDLE) ram = R4300_RAM_COMPATIBLE;
+#endif
+    return (uint8_t)(r->cache_timing | (r->compat_issue_clock << 1) | (ram << 3));
+}
+
 static CI_COLD_NOINLINE struct cached_block* ci_build_block(struct r4300_core* r4300, uint32_t pc, uint32_t physical_page)
 {
     struct r4300_jit_state* state = r4300->jit;
@@ -899,6 +912,7 @@ static CI_COLD_NOINLINE struct cached_block* ci_build_block(struct r4300_core* r
     block->has_delay = 0;
     block->idle_end = 0;
     block->ram_poll = 0;
+    block->timing_profile = ci_timing_profile(r4300);
     block->successors[0] = block->successors[1] = NULL;
     block->next_successor = 0;
 
@@ -992,6 +1006,10 @@ static CI_COLD_NOINLINE struct cached_block* ci_build_block(struct r4300_core* r
         interp_thread_poll_getter(r4300, pc, op_ptr)) block->ram_poll = 2;
     if(!block->ram_poll && block->has_delay && (block->count==2 || block->count==3) && page_count>block->count &&
         interp_simple_poll_decode(&block->simple_poll,pc,op_ptr,block->count+1))block->ram_poll=3;
+    if (block->count == 1 && block->has_delay &&
+        interp_counter_loop_decode(pc, op_ptr[0], block->delay_op)) block->ram_poll = 4;
+    if (!r4300->cache_timing && block->count == 7 && op_ptr[0] == 0x27bdffd8 &&
+        interp_empty_receive_code(r4300, pc)) block->ram_poll = 5;
     block->virtual_pc = pc;
     /* Keep the lookahead used by idle/delay decoding as well as the body.
      * Dirty code is reusable only after comparing every dependent word. */
@@ -1028,7 +1046,7 @@ static CI_FORCE_INLINE int ci_mapping_matches(struct r4300_core* r4300, const st
 static CI_COLD_NOINLINE int ci_verify_dirty_block(struct r4300_core* r, struct cached_block* block,
     uint32_t pc, uint32_t physical_page)
 {
-    if (!block->valid || block->ram_poll ||
+    if (!block->valid || block->ram_poll || block->timing_profile != ci_timing_profile(r) ||
         block->virtual_pc != pc || block->physical_page != physical_page) return 0;
     if (block->epoch == r->jit->epoch &&
         block->page_generation == r->jit->page_generation[physical_page]) return 1;
@@ -1501,7 +1519,7 @@ static CI_FORCE_INLINE int ci_jit_step_finished(struct r4300_core* r, struct cac
 {
     struct r4300_jit_state* state = r->jit;
     r->regs[0] = 0;
-    r4300_finish_irq_writeback(r);
+    if (r->irq_writeback_pending) r4300_finish_irq_writeback(r);
     const bool mmio_changed_gpr = r->mmio_changed_gpr;
     r->mmio_changed_gpr = false;
     if (!r->delay_slot && r->cp0.cycle_count >= 0) {
@@ -1548,6 +1566,88 @@ static CI_FORCE_INLINE int ci_jit_nop_step(struct r4300_core* r, struct cached_b
 #include <assert.h>
 #include "jit/alu_region.h"
 
+/* The emitter guarantees a single base, displacements increasing by eight
+ * without signed wrap, distinct adjacent targets and no base overwrite.
+ * Validate the whole range before touching architectural state. */
+static int ci_register_bank(struct r4300_core* r, struct cached_block* block,
+                            unsigned i, unsigned count)
+{
+    const uint32_t pc = block->virtual_pc + i * 4;
+    const uint32_t first = block->instructions[i].op;
+    const int store = first >> 26 == 63;
+    if (breakloop || r->skip_jump || r->stop || r->pc_extension ||
+        (r->cache_timing && (r->cache_timing != 1 || r->compat_issue_clock)) ||
+        (r->cp0.regs[CP0_STATUS_REG] & CP0_STATUS_MODE_MASK) ||
+        (store && (r->mi->regs[MI_INIT_MODE_REG] & 0x80)) ||
+        r->cp0.cycle_count >= -(int64_t)(count + 3)) return 0;
+    uint64_t effective = (uint64_t)r->regs[(first >> 21) & 31] + (int64_t)(int16_t)first;
+    uint32_t va = (uint32_t)effective;
+    if (effective != (uint64_t)(int64_t)(int32_t)va || (va & 7) ||
+        (va & 4095) + count * 8 > 4096) return 0;
+    uint32_t page = va;
+    if ((va & 0xc0000000u) != 0x80000000u) {
+        page = store ? r->cp0.tlb.LUT_w[va >> 12] : r->cp0.tlb.LUT_r[va >> 12];
+        if (!page) return 0;
+    }
+    page &= 0x1ffff000u;
+    const struct mem_handler* h = &r->mem->handlers[page >> 16];
+    if (!r->rdram || h->opaque != r->rdram || page + 4096 > r->rdram->dram_size ||
+        (store ? h->write32 != write_rdram_dram : h->read32 != read_rdram_dram) ||
+        (store && ci_page_is_cached(r->jit, page >> 12))) return 0;
+    unsigned clocks;
+    if (!r->cache_timing) {
+        /* Bypass the data cache, but leave pending writes and uncached
+         * stores to the precise FIFO path. No event may split the run. */
+        clocks = count * (1 + r4300_cached_issue_reservation(r->compat_issue_clock, 0) +
+                          r4300_off_ram_cycles(r->fast_memory_timing));
+        if (r->write_buffer_count || (store && !r4300_access_cached(r, va)) ||
+            clocks > cp0_cycles_before_event(&r->cp0)) return 0;
+        uint32_t* words = r->rdram->dram + ((page | (va & 4095)) >> 2);
+        for (unsigned n = 0; n < count; ++n, words += 2) {
+            unsigned rt = (block->instructions[i+n].op >> 16) & 31;
+            if (store) {
+                words[0] = (uint64_t)r->regs[rt] >> 32;
+                words[1] = (uint32_t)r->regs[rt];
+            } else r->regs[rt] = (int64_t)(((uint64_t)words[0] << 32) | words[1]);
+        }
+        r4300_pipeline_reset(r);
+        goto commit;
+    }
+    if (!r4300_access_cached(r, va) || !r4300_access_cached(r, pc)) return 0;
+    uint32_t key = page | 1;
+    for (unsigned line = va >> 4; line <= (va >> 4) + ((va & 15) + 8 * count - 1) / 16; ++line)
+        if ((r->dcache_tags[line & 511] & ~2u) != key) return 0;
+    /* Include the two sequential prefetches within the same translation. */
+    unsigned last = (pc & 4095) + count * 4 + 7;
+    if (last > 4095) last = 4095;
+    for (unsigned off = pc & 4095; (off >> 5) <= (last >> 5); off += 32) {
+        unsigned line = ((pc & 0x3000) + off) >> 5;
+        if (r->icache_fill_index == line + 1 ||
+            r->icache_tags[line] != ((block->physical_page << 12) | 1)) return 0;
+    }
+
+    clocks = r4300_fetch_cycles(r, pc) + count;
+    clocks += r4300_pipeline_cycles(r, first);
+    if (store) clocks += count - 1; /* consecutive cached store interlocks */
+    for (unsigned n = 0; n < count; ++n, va += 8) {
+        unsigned rt = (block->instructions[i+n].op >> 16) & 31;
+        unsigned line = (va >> 4) & 511;
+        uint32_t* words = &r->dcache_words[line][(va >> 2) & 3];
+        if (store) {
+            r->dcache_tags[line] |= 2;
+            words[0] = (uint64_t)r->regs[rt] >> 32;
+            words[1] = (uint32_t)r->regs[rt];
+        } else r->regs[rt] = (int64_t)(((uint64_t)words[0] << 32) | words[1]);
+    }
+    if (!store) r->pipeline_load_mask = r4300_pipeline_gpr((block->instructions[i+count-1].op >> 16) & 31);
+commit:
+    cp0_step_cycles(&r->cp0, clocks);
+    r->instruction_pc.addr = pc + count * 4;
+    r->retired_ops += count;
+    r->jit->jit_fast_commits += count;
+    return 1;
+}
+
 static int ci_jit_step(struct r4300_core* r, void* opaque, unsigned i, unsigned phase)
 {
     struct cached_block* block = opaque;
@@ -1556,6 +1656,7 @@ static int ci_jit_step(struct r4300_core* r, void* opaque, unsigned i, unsigned 
     if (state->fastmem) n64emujit_fault_resolve(state->jit, r, i < block->count ? block->instructions[i].op : 0);
 
     unsigned count = (phase >> 8) & 63;
+    if ((phase & 255) == 13) return ci_register_bank(r, block, i, count);
     if ((phase & 255) == 12) {
         unsigned base=0;
         for(unsigned n=0;n<count;++n)base+=block->instructions[i+n].cycles;
@@ -1735,7 +1836,9 @@ static void ci_execute_jit(struct r4300_core* r, int one)
 #ifndef WTFN64_DISABLE_RAM_POLL
     if (!one && ((block->ram_poll == 1 && interp_ram_poll_advance(r, &block->poll)) ||
         (block->ram_poll == 2 && interp_thread_poll_advance(r, pc)) ||
-        (block->ram_poll == 3 && interp_simple_poll_advance(r,&block->simple_poll)))) return;
+        (block->ram_poll == 3 && interp_simple_poll_advance(r,&block->simple_poll)) ||
+        (block->ram_poll == 4 && interp_counter_loop_advance(r, pc, block->delay_op)) ||
+        (block->ram_poll == 5 && interp_empty_receive(r, pc)))) return;
 #endif
     n64emujit_entry* entry = one ? &block->native_one_entry : &block->native_entry;
     uint64_t* generation = one ? &block->native_one_generation : &block->native_generation;
@@ -1758,6 +1861,7 @@ static void ci_execute_jit(struct r4300_core* r, int one)
         config.fetch_cache=&state->fetch_cache[(block->virtual_pc>>12)&31];
         config.data_cache=state->data_cache;
         config.alu_regions=1;
+        config.register_banks = 1;
         config.entries = NULL; config.linked_entries = NULL; config.direct_links = &state->jit_direct_links;
 #ifdef N64EMUJIT_PROFILE
         config.profile = 1;
@@ -1877,8 +1981,11 @@ void run_r4300(struct r4300_core* r4300, const struct pi_controller* pi)
             vi->dp->timing.deadline, pi->short_dma_clock, vi->field_ticks, interlaced_scanout);
         if (r4300->fast_memory_timing != profile) {
             r4300->fast_memory_timing = profile;
-            /* Native blocks and their event bounds embed the RAM allowance. */
+#if !defined(__x86_64__) && !defined(_M_X64)
+            /* The x64 emitter samples both the charge and the event bound
+             * at region entry. Other backends may embed the allowance. */
             r4300_jit_invalidate(r4300, 0, 0);
+#endif
         }
     }
 #else

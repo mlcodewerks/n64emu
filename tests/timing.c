@@ -3,6 +3,7 @@
 #define main unused_legacy_timing_main
 #include "../benchmarks/cpu_timing.c"
 #undef main
+#include "device/r4300/interp_thread_poll.h"
 
 void read_rdram_dram(void *opaque, uint32_t address, uint32_t *value)
 {
@@ -43,6 +44,151 @@ static void signal_sp_irq(void *opaque)
 {
     rcp_progress(opaque);
     raise_maskable_interrupt(&cpu, CP0_CAUSE_IP2);
+}
+
+static void check_register_banks(unsigned accurate, unsigned profile)
+{
+    static uint32_t data[2048];
+    struct rdram ram = {0};
+    ram.dram = data;
+    ram.dram_size = sizeof(data);
+    const unsigned finish = accurate ? 24 : 16 + 8 * r4300_off_ram_cycles(profile);
+    for (unsigned ticks = 5; ticks <= finish; ticks += finish - 5) {
+        uint64_t reference[5];
+        for (unsigned native = 0; native <= 1; ++native) {
+            setup(native);
+            memset(data, 0, sizeof(data));
+            cpu.rdram = &ram;
+            memory.handlers[0] = (struct mem_handler){&ram, read_rdram_dram, write_rdram_dram};
+            cpu.cache_timing = accurate;
+            cpu.compat_issue_clock = !accurate;
+            cpu.fast_memory_timing = profile;
+            cpu.cp0.regs[CP0_CONFIG_REG] = 3;
+            cpu.regs[1] = (int64_t)(int32_t)0x80001008;
+            for (unsigned n = 0; n < 8; ++n) {
+                cpu.icache_tags[n] = 1;
+                cpu.dcache_tags[256+n] = 0x1001;
+                cpu.regs[2+n] = (int64_t)0x1234567800000000 + n;
+                code[n] = 0xfc200000 | ((2+n) << 16) | (8*n);
+                code[8+n] = 0xdc200000 | ((10+n) << 16) | (8*n);
+            }
+            cpu.cp0.interrupt_handlers[4].callback = stop_event;
+            add_interrupt_event(&cpu.cp0, PI_INT, ticks);
+            if (native) r4300_jit_run(&cpu);
+            else while (!breakloop) r4300_ops_execute_one(&cpu);
+            uint64_t observed[] = {cpu.instruction_pc.addr, cpu.retired_ops, r4300_cpu_clock(&cpu),
+                cpu.pipeline_cached_store, cpu.dcache_tags[260]};
+            if (!native) memcpy(reference, observed, sizeof(reference));
+            else assert(!memcmp(reference, observed, sizeof(reference)));
+            if (ticks == finish)
+                for (unsigned n = 0; n < 8; ++n) assert(cpu.regs[10+n] == cpu.regs[2+n]);
+        }
+    }
+}
+
+static void check_counter_loop(void)
+{
+    for (unsigned wide = 0; wide < 2; ++wide)
+        for (unsigned phase = 0; phase < 2; ++phase) {
+            setup(1);
+            cpu.cache_timing = 1;
+            cpu.cp0.count_phase = phase;
+            cpu.icache_tags[0] = 1;
+            cpu.regs[4] = INT32_MAX - 3;
+            code[0] = 0x1000ffff; /* BEQ zero, zero, self */
+            code[1] = wide ? 0x64840001 : 0x24840001;
+            cpu.cp0.interrupt_handlers[4].callback = stop_event;
+            add_interrupt_event(&cpu.cp0, PI_INT, 20);
+            r4300_jit_run(&cpu);
+            assert(cpu.regs[4] == (wide ? (int64_t)INT32_MAX + 17 : INT32_MIN + 16));
+            assert(cpu.retired_ops == 40 && cpu.instruction_pc.addr == 0x80000000);
+            assert(cpu.cp0.count_clock == 20 && cpu.cp0.count_phase == phase);
+        }
+}
+
+static void check_empty_receive(unsigned profile)
+{
+    static uint32_t data[2048];
+    static const uint32_t receive[] = {
+        0x27bdffd8,0xafbf001c,0xafa40028,0xafa5002c,0xafa60030,0xafb10018,
+        0x0c000080,0xafb00014,0x8fae0028,0x00408025,0x8dcf0008,0x15e00012,0,
+        0x8fb80030,0x17000005,0,0x0c000090,0x02002025,0x10000036,0x2402ffff
+    };
+    static const uint32_t end[] = {0x8fbf001c,0x8fb00014,0x8fb10018,0x03e00008,0x27bd0028};
+    struct rdram ram = {0};
+    ram.dram = data;
+    ram.dram_size = sizeof(data);
+    int64_t regs[32];
+    uint64_t clocks, latch, bus;
+    for (unsigned fast = 0; fast <= 1; ++fast) {
+        setup(0);
+        memset(data, 0, sizeof(data));
+        memcpy(data, receive, sizeof(receive));
+        memcpy(data + 0x124/4, end, sizeof(end));
+        memcpy(data + 0x200/4, disable_ops, sizeof(disable_ops));
+        memcpy(data + 0x240/4, restore_ops, sizeof(restore_ops));
+        memory.base = data;
+        memory.handlers[0] = (struct mem_handler){&ram, read_rdram_dram, write_rdram_dram};
+        cpu.cache_timing = 0;
+        cpu.compat_issue_clock = R4300_ISSUE_RELAXED_FP_STATUS;
+        cpu.fast_memory_timing = profile;
+        cpu.cp0.regs[CP0_STATUS_REG] = CP0_STATUS_CU1 | CP0_STATUS_IE;
+        cpu.cp0.regs[CP0_CAUSE_REG] = 0;
+        cpu.cp0.regs[CP0_CONFIG_REG] = 3;
+        cpu.cp0.cycle_count = -1000;
+        cpu.regs[29] = (int32_t)0x80001200;
+        uint32_t* stack = data + (0x1200-40)/4;
+        stack[5] = cpu.regs[16] = 77;
+        stack[6] = cpu.regs[17] = 88;
+        stack[7] = cpu.regs[31] = (int32_t)0x80000300;
+        stack[10] = cpu.regs[4] = (int32_t)0x80001000;
+        stack[11] = cpu.regs[5] = (int32_t)0x80001100;
+        if (!fast) {
+            while (cpu.instruction_pc.addr != 0x80000300 && cpu.retired_ops < 41)
+                r4300_ops_execute_one(&cpu);
+            memcpy(regs, cpu.regs, sizeof(regs));
+            clocks = r4300_cpu_clock(&cpu);
+            latch = cpu.cp0.latch;
+            bus = cpu.cp2_latch;
+        } else {
+            data[0x1008/4] = 1;
+            assert(!interp_empty_receive(&cpu, 0x80000000));
+            data[0x1008/4] = 0;
+            cpu.cp0.cycle_count = -20;
+            assert(!interp_empty_receive(&cpu, 0x80000000));
+            cpu.cp0.cycle_count = -1000;
+            data[0x240/4] ^= 1;
+            assert(!interp_empty_receive(&cpu, 0x80000000));
+            data[0x240/4] ^= 1;
+            assert(interp_empty_receive(&cpu, 0x80000000));
+            assert(!memcmp(regs, cpu.regs, sizeof(regs)));
+            assert(clocks == r4300_cpu_clock(&cpu) && latch == cpu.cp0.latch && bus == cpu.cp2_latch);
+        }
+        assert(cpu.retired_ops == 40 && cpu.instruction_pc.addr == 0x80000300);
+    }
+}
+
+static void check_cached_boot_transition(void)
+{
+    setup(1);
+    cpu.cache_timing = 0;
+    cpu.compat_issue_clock = R4300_ISSUE_RELAXED_FP_STATUS;
+    cpu.fast_memory_timing = R4300_RAM_COMPATIBLE;
+    cpu.cp0.cycle_count = -1000;
+    code[0] = 0x24210001; /* ADDIU at,at,1 */
+    r4300_set_cached_boot(&cpu, true);
+    cpu.icache_tags[0] = 1;
+    cpu.execute_one(&cpu);
+    uint64_t before[2], after[2];
+    r4300_jit_optimization_stats(&cpu, before);
+    r4300_set_cached_boot(&cpu, false);
+    cpu.instruction_pc.addr = 0x80000000;
+    uint64_t start = r4300_cpu_clock(&cpu);
+    cpu.execute_one(&cpu);
+    r4300_jit_optimization_stats(&cpu, after);
+    assert(cpu.regs[1] == 2 && r4300_cpu_clock(&cpu) == start + 2);
+    /* Unchanged code must still execute natively after leaving cached boot. */
+    assert(after[0] == before[0] + 1);
 }
 
 static void check_jit_rcp_progress(void)
@@ -345,6 +491,17 @@ static void check_dirty_victim(void)
 int main(void)
 {
     unit_headless();unsigned cases=0;
+    check_empty_receive(R4300_RAM_COMPATIBLE);
+    check_empty_receive(R4300_RAM_IDLE);
+    cases += 2;
+    check_cached_boot_transition();
+    ++cases;
+    check_register_banks(1, R4300_RAM_DEFAULT);
+    check_register_banks(0, R4300_RAM_COMPATIBLE);
+    check_register_banks(0, R4300_RAM_IDLE);
+    cases += 6;
+    check_counter_loop();
+    cases += 4;
     check_jit_rcp_progress();
     ++cases;
     for (unsigned accurate = 0; accurate <= 1; ++accurate)
@@ -433,6 +590,52 @@ int main(void)
         r4300_data_access_cycles_explicit(&cpu,0xa4040010,0x04040010,write,0);
         assert(r4300_cpu_clock(&cpu)-before==(write?8:21));++cases;
     }
+    /* Register return phase follows the scheduler across Count writes,
+     * wraps and CPU overclocking. Off keeps a fixed transaction cost. */
+    const uint32_t ports[] = {0x0410000c, 0x04400010, 0x04600004, 0x04300008};
+    const unsigned latency[][3] = {{22, 21, 21}, {11, 10, 11}};
+    for (unsigned shift = 0; shift <= 2; ++shift)
+    for (unsigned accurate = 0; accurate <= 1; ++accurate)
+    for (unsigned phase = 0; phase < 3; ++phase)
+    for (unsigned i = 0; i < 4; ++i) {
+        fresh(accurate, 0);
+        cpu.cp0.overclock_shift = shift;
+        cpu.cp0.count_clock = 1002;
+        cp0_step_cycles(&cpu.cp0, phase << shift);
+        cpu.cp0.regs[CP0_COUNT_REG] = UINT32_MAX;
+        uint64_t before = r4300_cpu_clock(&cpu);
+        r4300_data_access_cycles_explicit(&cpu, 0xa0000000 | ports[i], ports[i], 0, 0);
+        unsigned cost = accurate ? latency[i == 3][phase] : 21;
+        assert(r4300_cpu_clock(&cpu) - before == (cost << shift));
+        ++cases;
+    }
+    for (unsigned accurate = 0; accurate <= 1; ++accurate)
+    for (unsigned ai = 0; ai <= 1; ++ai) {
+        fresh(accurate, 0);
+        uint32_t port = ai ? 0x04500004 : 0x0430000c;
+        uint64_t before = r4300_cpu_clock(&cpu);
+        r4300_data_access_cycles_explicit(&cpu, 0xa0000000 | port, port, 1, 0);
+        assert(r4300_cpu_clock(&cpu) - before == (accurate ? 0 : 8));
+        /* The MI read samples phase after the handoff, once only. */
+        cp0_step_cycles(&cpu.cp0, 1);
+        r4300_data_access_cycles_explicit(&cpu, 0xa4300008, 0x04300008, 0, 0);
+        assert(r4300_cpu_clock(&cpu) - before == (accurate ? (ai ? 23 : 12) : 30));
+        assert(!cpu.rcp_write_end);
+        ++cases;
+    }
+    /* The temporary cached IPL in Off mode must not switch the RCP
+     * register schedule before the game opens the display window. */
+    fresh(0, 1);
+    r4300_set_cached_boot(&cpu, true);
+    assert(cpu.cache_timing && !r4300_accurate_rcp_timing(&cpu));
+    uint64_t boot_start = r4300_cpu_clock(&cpu);
+    r4300_data_access_cycles_explicit(&cpu, 0xa4600010, 0x04600010, 0, 0);
+    assert(r4300_cpu_clock(&cpu) - boot_start == 21);
+    r4300_data_access_cycles_explicit(&cpu, 0xa4500004, 0x04500004, 1, 0);
+    assert(r4300_cpu_clock(&cpu) - boot_start == 29 && !cpu.rcp_write_end);
+    r4300_set_cached_boot(&cpu, false);
+    assert(!cpu.cache_timing);
+    ++cases;
     for (unsigned shift = 1; shift <= 2; ++shift) {
         unsigned divider = 2u << shift;
         for (unsigned accurate = 0; accurate <= 1; ++accurate) {

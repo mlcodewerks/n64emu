@@ -641,6 +641,23 @@ static n64emujit_entry compile_block(struct n64emujit* s, void* block,
 #endif
     unsigned char* chain_entry = out;
     JIT(endbr64());
+    // A context switch often saves/restores a bank of registers on one
+    // page. Keep the ordinary native region as the miss path.
+    unsigned bank[MAX_INSTRUCTIONS] = {};
+    if (optimized && config && config->register_banks && !scaled_clock &&
+        (!config->cache_timing || (config->cache_timing == 1 && !config->compat_issue_clock))) {
+        for (unsigned j = count; j-- > 0;) {
+            if (j >= branch_index || (decoded_ops[j] != R4300_OP_LD && decoded_ops[j] != R4300_OP_SD)) continue;
+            unsigned rt = (ops[j] >> 16) & 31;
+            if (!rt || (decoded_ops[j] == R4300_OP_LD && rt == ((ops[j] >> 21) & 31))) continue;
+            bank[j] = 1;
+            if (j + 1 < count && (int16_t)ops[j] <= INT16_MAX - 8 &&
+                (ops[j] >> 21) == (ops[j+1] >> 21) &&
+                (int16_t)ops[j+1] == (int16_t)ops[j] + 8 &&
+                ((ops[j+1] >> 16) & 31) != rt)
+                bank[j] += bank[j+1];
+        }
+    }
     for (unsigned i = 0; i < count;) {
         enum r4300_opcode op = decoded_ops[i];
         if (scaled_clock) {
@@ -669,12 +686,19 @@ static n64emujit_entry compile_block(struct n64emujit* s, void* block,
             if (optimized) {
                 int memory_region = native_ram_opcode(op);
                 while (end < count) {
+                    if (bank[i] >= 5 ? end == i + bank[i] : bank[end] >= 5) break;
                     if((ram_delay || fpu_zero_delay) && end==branch_index)break;
                     enum r4300_opcode next = decoded_ops[end];
                     if (!native_opcode(next) && end != branch_index && !(config && native_ram_opcode(next)) &&
                         !(fpu_zero_delay && end==branch_index+1) &&
                         !(N64EMUJIT_X64_GUARDED_ADDI && next==R4300_OP_ADDI)) break;
                     memory_region |= native_ram_opcode(next); ++end;
+                }
+                unsigned char* bank_done = nullptr;
+                if (bank[i] >= 5) {
+                    emit_step_call(block, i, (bank[i] << 8) | 13, step);
+                    emit_reg_op(0x85,RAX,RAX,0);
+                    bank_done = emit_jump(5);
                 }
                 unsigned base = 0, memory_count = 0, memory_flags = 0;
                 bool trapping_region=false;
@@ -837,6 +861,7 @@ static n64emujit_entry compile_block(struct n64emujit* s, void* block,
                 if(itlb_miss)patch_jump(itlb_miss,out);
                 exits[exit_count++] = emit_step(block, i, ((ram_delay && branch_region ? 1 : end-i) << 8) | 5, step);
                 patch_jump(done, out);
+                if (bank_done) patch_jump(bank_done, out);
                 for (unsigned n = 0; n < memory_exit_count; ++n)
                     if (memory_exits[n].start == i) memory_exits[n].region_end = out;
             } else {

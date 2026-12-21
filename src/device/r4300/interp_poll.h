@@ -118,6 +118,43 @@ static int interp_ram_poll_advance(struct r4300_core* r, const struct interp_ram
     return 1;
 }
 
+/* Unconditional self-branch with an ADDIU/DADDIU counter in the slot.
+ * Both operations are nontrapping, and each full pair clears the pipeline.
+ * Leave the event-crossing pair to ordinary branch/delay execution. */
+static int interp_counter_loop_decode(uint32_t pc, uint32_t branch, uint32_t slot)
+{
+    unsigned major = slot >> 26, rt = (slot >> 16) & 31;
+    return (pc & 0xe0000000u) == 0x80000000u && branch == 0x1000ffffu &&
+        (major == 9 || major == 25) && rt && ((slot >> 21) & 31) == rt;
+}
+
+static int interp_counter_loop_advance(struct r4300_core* r, uint32_t pc, uint32_t slot)
+{
+    if (breakloop || r->stop || r->skip_jump || r->delay_slot || r->regs[0] ||
+        r->cp0.cycle_count >= 0 ||
+        r->pipeline_load_mask || r->pipeline_fpu_result_mask ||
+        r->pipeline_fpu_cc || r->pipeline_cached_store) return 0;
+    if (r->cache_timing) {
+        /* Include sequential prefetches within this translation. */
+        unsigned words = (4096 - (pc & 4095)) / 4;
+        if ((r->cp0.regs[CP0_CONFIG_REG] & 7) == 2 ||
+            r->icache_fill_index == ((pc >> 5) & 511) + 1 ||
+            r->icache_fill_index == (((pc + 4) >> 5) & 511) + 1 ||
+            !interp_ram_poll_fetch_hits(r, pc, words < 4 ? words : 4)) return 0;
+    }
+    unsigned clocks = 2 * (1 + r4300_cached_issue_reservation(r->compat_issue_clock, r->cache_timing));
+    uint64_t iterations = cp0_cycles_before_event(&r->cp0) / clocks;
+    if (iterations > (UINT32_MAX - 7) / clocks) iterations = (UINT32_MAX - 7) / clocks;
+    if (!iterations) return 0;
+    unsigned rt = (slot >> 16) & 31;
+    uint64_t value = (uint64_t)r->regs[rt] + iterations * (uint64_t)(int64_t)(int16_t)slot;
+    r->regs[rt] = (slot >> 26) == 9 ? (int64_t)(int32_t)value : (int64_t)value;
+    r->retired_ops += iterations * 2;
+    r->cp0.last_addr = pc;
+    cp0_step_cycles(&r->cp0, (unsigned)iterations * clocks);
+    return 1;
+}
+
 /* A stable RAM load followed by a zero-test backedge and NOP. An optional
  * LUI establishes its base on every iteration. The plan contains guest words,
  * never a ROM identity, and every skipped iteration ends at the same state. */

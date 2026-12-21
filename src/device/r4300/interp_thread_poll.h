@@ -46,6 +46,91 @@ static uint32_t interp_thread_poll_call(uint32_t pc, uint32_t op)
     return ((pc + 4) & UINT32_C(0xf0000000)) | ((op & UINT32_C(0x03ffffff)) << 2);
 }
 
+static const uint32_t disable_ops[] = {0x40086000,0x2401fffe,0x01014824,0x40896000,0x31020001,0,0x03e00008,0};
+static const uint32_t restore_ops[] = {0x40086000,0x01044025,0x40886000,0,0,0x03e00008,0};
+
+/* Code may live behind the TLB. Only inspect ranges contained in one
+ * readable translation, with ordinary RAM backing. */
+static const uint32_t* interp_poll_code(const struct r4300_core* r, uint32_t pc, unsigned words)
+{
+    if ((pc & 4095) + 4 * words > 4096) return NULL;
+    if ((pc & 0xc0000000u) != 0x80000000u) {
+        uint32_t map = r->cp0.tlb.LUT_r[pc >> 12];
+        if (!map) return NULL;
+        pc = 0x80000000u | (map & 0x1ffff000u) | (pc & 4095);
+    }
+    return interp_thread_poll_ram(r, pc, words, 0);
+}
+
+/* SDK nonblocking receive with an empty queue. Verify every executed
+ * instruction, including the interrupt helpers and the return sequence.
+ * The paths for delivered messages and blocking waits stay in the JIT. */
+static int interp_empty_receive_code(const struct r4300_core* r, uint32_t pc)
+{
+    static const uint32_t prefix[] = {
+        0x27bdffd8,0xafbf001c,0xafa40028,0xafa5002c,0xafa60030,0xafb10018
+    };
+    static const uint32_t probe[] = {
+        0xafb00014,0x8fae0028,0x00408025,0x8dcf0008,0x15e00012,0,
+        0x8fb80030,0x17000005,0
+    };
+    static const uint32_t empty[] = {0x02002025,0x10000036,0x2402ffff};
+    static const uint32_t finish[] = {0x8fbf001c,0x8fb00014,0x8fb10018,0x03e00008,0x27bd0028};
+    const uint32_t* code = interp_poll_code(r, pc, 20);
+    if (!code || memcmp(code, prefix, sizeof(prefix)) || code[6] >> 26 != 3 ||
+        memcmp(code+7, probe, sizeof(probe)) || code[16] >> 26 != 3 ||
+        memcmp(code+17, empty, sizeof(empty))) return 0;
+    const uint32_t* disable = interp_poll_code(r, interp_thread_poll_call(pc+24, code[6]), 8);
+    const uint32_t* restore = interp_poll_code(r, interp_thread_poll_call(pc+64, code[16]), 7);
+    const uint32_t* end = interp_poll_code(r, pc+0x124, 5);
+    return disable && restore && end && !memcmp(disable, disable_ops, sizeof(disable_ops)) &&
+        !memcmp(restore, restore_ops, sizeof(restore_ops)) && !memcmp(end, finish, sizeof(finish));
+}
+
+static int interp_empty_receive(struct r4300_core* r, uint32_t pc)
+{
+    const unsigned clocks = 40 * (1 + r4300_cached_issue_reservation(r->compat_issue_clock, 0)) +
+        2 * (r4300_base_cycles(0x40896000, 0) - 1) +
+        r4300_bus_cycles(r, 12 * r4300_off_ram_cycles(r->fast_memory_timing));
+    uint32_t status = r->cp0.regs[CP0_STATUS_REG];
+    uint32_t sp = (uint32_t)r->regs[29], queue = (uint32_t)r->regs[4];
+    if (r->cache_timing || !r->compat_issue_clock || breakloop || r->stop || r->skip_jump ||
+        r->delay_slot || r->branch_sequence || r->regs[0] || (uint32_t)r->regs[6] ||
+        r->cp0.cycle_count >= 0 || clocks > cp0_cycles_before_event(&r->cp0) ||
+        r->write_buffer_count || !r->mi || (r->mi->regs[MI_INIT_MODE_REG] & 0x80) ||
+        (status & (CP0_STATUS_MODE_MASK | ~0xff77ffffu)) ||
+        (sp >> 29) != 4 || (queue >> 29) != 4 || !r4300_access_cached(r, sp) ||
+        r->regs[29] != (int64_t)(int32_t)sp || (r->regs[31] & 3)) return 0;
+    unsigned pending = r->mi->regs[MI_INTR_REG] & r->mi->regs[MI_INTR_MASK_REG];
+    uint32_t cause = r->cp0.regs[CP0_CAUSE_REG];
+    if (!!(cause & CP0_CAUSE_IP2) != !!pending || (status & cause & 0xff00)) return 0;
+    const uint32_t* q = interp_thread_poll_ram(r, queue, 3, 0);
+    const uint32_t* stack = interp_thread_poll_ram(r, sp-40, 13, 1);
+    /* Only repeated calls whose six stack stores are already visible.
+     * No skipped store can change code, queue contents, or a device. */
+    if (!q || q[2] || !stack || stack[5] != (uint32_t)r->regs[16] ||
+        stack[6] != (uint32_t)r->regs[17] || stack[7] != (uint32_t)r->regs[31] ||
+        stack[10] != queue || stack[11] != (uint32_t)r->regs[5] || stack[12] ||
+        !interp_empty_receive_code(r, pc)) return 0;
+
+    r->regs[1] = -2;
+    r->regs[2] = -1;
+    r->regs[4] = status & 1;
+    r->regs[8] = (int32_t)status;
+    r->regs[9] = (int32_t)(status & ~1u);
+    r->regs[14] = (int32_t)queue;
+    r->regs[15] = r->regs[24] = 0;
+    r->regs[16] = (int32_t)stack[5];
+    r->regs[17] = (int32_t)stack[6];
+    r->regs[31] = (int32_t)stack[7];
+    r->cp0.latch = r->cp2_latch = (uint64_t)r->regs[8];
+    r4300_pipeline_reset(r);
+    r->instruction_pc.addr = r->cp0.last_addr = stack[7];
+    cp0_step_cycles(&r->cp0, clocks);
+    r->retired_ops += 40;
+    return 1;
+}
+
 /* Decode all three SDK routines before classifying a block as a poll. The
  * five-word caller alone also matches ordinary gameplay calls; marking those
  * as polls would unnecessarily prevent native successor links. Runtime
@@ -65,8 +150,6 @@ static const uint32_t* interp_thread_poll_getter(const struct r4300_core* r,
         getter[15] != 0x27bd0028) return NULL;
     const uint32_t* disable = interp_thread_poll_ram(r, interp_thread_poll_call(getter_pc + 8, getter[2]), 8, 0);
     const uint32_t* restore = interp_thread_poll_ram(r, interp_thread_poll_call(getter_pc + 36, getter[9]), 7, 0);
-    static const uint32_t disable_ops[] = {0x40086000,0x2401fffe,0x01014824,0x40896000,0x31020001,0,0x03e00008,0};
-    static const uint32_t restore_ops[] = {0x40086000,0x01044025,0x40886000,0,0,0x03e00008,0};
     if (!disable || !restore || memcmp(disable, disable_ops, sizeof(disable_ops)) ||
         memcmp(restore, restore_ops, sizeof(restore_ops))) return NULL;
     return getter;

@@ -1,5 +1,6 @@
 #pragma once
 #include "audio_playback.h"
+#include "audio_recovery.h"
 #include "common.h"
 #include "dsp_chain.h"
 #include <atomic>
@@ -33,6 +34,7 @@ class Audio {
     HANDLE stop_event = nullptr, control_event = nullptr;
     AudioQueue queue;
     AudioPlayback playback;
+    AudioRecovery recovery;
     std::vector<int16_t> processed;
     bool capped = true, device_started = false, flush_pending = false;
     uint64_t generation = 0, converter_generation = 0;

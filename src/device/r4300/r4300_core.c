@@ -87,7 +87,7 @@ void poweron_r4300(struct r4300_core* r4300)
     r4300->icache_fill_end=0;r4300->icache_fill_index=0;
     r4300->dcache_refill_end = 0;
     r4300->dcache_refill_row = 0;
-    r4300->vi_write_end = 0;
+    r4300->rcp_write_end = 0;
     r4300->fast_memory_timing = R4300_RAM_DEFAULT;
     memset(r4300->random_wired_deadline,0,sizeof(r4300->random_wired_deadline));memset(r4300->random_wired_value,0,sizeof(r4300->random_wired_value));
     r4300->cache_timing = 1;

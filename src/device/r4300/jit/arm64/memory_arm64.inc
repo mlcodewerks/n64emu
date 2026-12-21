@@ -329,11 +329,6 @@ static void emit_ldi_native(uint32_t instruction, int fp, uint32_t previous, int
     uint32_t candidates = r4300_pipeline_ldi_gprs(instruction);
     if (!fp && !candidates) return;
     emit_mem(0x8b, 1, T0, STATE, -1, 0, offsetof(struct r4300_core, pipeline_load_mask));
-    if (fp && native_store(instruction)) {
-        /* A preceding arithmetic result stalls the store like an FPR load. */
-        emit_mem(0x8b, 1, T2, STATE, -1, 0, offsetof(struct r4300_core, pipeline_fpu_result_mask));
-        emit_reg_op(0x09, T2, T0, 1);
-    }
     unsigned char* fpr_history = NULL;
     if (fp) {
         /* Match the precise detector's FPR priority in restored mixed-bank
@@ -358,6 +353,22 @@ static void emit_ldi_native(uint32_t instruction, int fp, uint32_t previous, int
     emit_addimm(CLOCKS, 1, CLOCKS);
     patch_jump(no_load, out);
     if (fpr_history) patch_jump(fpr_history, out);
+    if (fp && native_store(instruction)) {
+        // Arithmetic history is independent of the load's register bank.
+        // Only the store data operand can consume a preceding COP1 result.
+        emit_mem(0x8b, 1, T0, STATE, -1, 0, offsetof(struct r4300_core, pipeline_fpu_result_mask));
+        emit_movimm64(UINT64_C(1) << (32 + rt), T2);
+        if (rt & 1) {
+            emit_mem_imm(0xf7, 0, 0, STATE, -1, 0, offsetof(struct r4300_core, cp0.regs[CP0_STATUS_REG]), CP0_STATUS_FR);
+            auto* fr = emit_jump(5);
+            emit_movimm64(UINT64_C(1) << (31 + rt), T2);
+            patch_jump(fr, out);
+        }
+        emit_reg_op(0x85, T2, T0, 1);
+        auto* independent = emit_jump(4);
+        emit_addimm(CLOCKS, 1, CLOCKS);
+        patch_jump(independent, out);
+    }
 }
 /* Match the authoritative TLB-entry scan, including overlapping entries,
  * global mappings, ASID and cache mode. Read it live rather than caching an

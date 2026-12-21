@@ -22,7 +22,7 @@
 #include "device/pif.h"
 #include "device/r4300/cp0.h"
 #include "device/r4300/r4300_core.h"
-#include "device/rcp/rcp.h"
+#include "device/r4300/timing.h"
 #include "device/rcp/rcp.h"
 #include "main/main.h"
 
@@ -371,13 +371,12 @@ void r4300_check_interrupt(struct r4300_core* r4300, uint32_t cause_ip, int set_
     }
 }
 
-void raise_maskable_interrupt(struct r4300_core* r4300, uint32_t cause_ip)
+static void deliver_maskable_interrupt(struct r4300_core* r4300, uint32_t sampled_ip)
 {
     uint32_t* cp0_regs = r4300_cp0_regs(&r4300->cp0);
-    cp0_regs[CP0_CAUSE_REG] |= cause_ip;
     if(r4300->irq_writeback_pending)return;
 
-    if (!(cp0_regs[CP0_STATUS_REG] & cp0_regs[CP0_CAUSE_REG] & UINT32_C(0xff00))) {
+    if (!(cp0_regs[CP0_STATUS_REG] & (cp0_regs[CP0_CAUSE_REG] | sampled_ip) & UINT32_C(0xff00))) {
         return;
     }
 
@@ -386,7 +385,17 @@ void raise_maskable_interrupt(struct r4300_core* r4300, uint32_t cause_ip)
     }
 
     cp0_regs[CP0_CAUSE_REG] &= ~UINT32_C(0x3000007c);
+    /* For an already sampled request the admission deadline selects
+     * EPC. The pipeline redirect still precedes the first vector fetch. */
+    if (sampled_ip && r4300_accurate_rcp_timing(r4300))
+        cp0_step_cycles(&r4300->cp0, 4);
     exception_general(r4300);
+}
+
+void raise_maskable_interrupt(struct r4300_core* r4300, uint32_t cause_ip)
+{
+    r4300->cp0.regs[CP0_CAUSE_REG] |= cause_ip;
+    deliver_maskable_interrupt(r4300, 0);
 }
 
 void r4300_finish_irq_writeback(struct r4300_core* r)
@@ -533,6 +542,13 @@ void gen_interrupt(struct r4300_core* r4300)
         case CHECK_INT:
             remove_interrupt_event(&r4300->cp0);
             call_interrupt_handler(&r4300->cp0, 2);
+            break;
+
+        case AI_ADMISSION_EVT:
+            remove_interrupt_event(&r4300->cp0);
+            /* An intervening ACK clears the live MI and Cause bits, but
+             * cannot withdraw an interrupt the CPU has already sampled. */
+            deliver_maskable_interrupt(r4300, CP0_CAUSE_IP2);
             break;
 
         case SI_INT:

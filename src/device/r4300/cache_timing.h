@@ -428,6 +428,60 @@ static inline unsigned r4300_dma_read_latency(struct r4300_core* r, uint32_t phy
     return wait;
 }
 
+/* A posted command releases the issuing instruction, but a subsequent
+ * register access must wait for the handoff. VI can queue a second store.
+ * The deadline is in CPU clocks, the return value in stock bus timings. */
+static inline unsigned r4300_rcp_access_cycles(struct r4300_core* r, uint32_t physical, int write)
+{
+    const unsigned device = physical >> 20;
+    const int post_vi = write && device == 0x44;
+    const unsigned handoff = r4300_bus_cycles(r, 6);
+    uint64_t now = r4300_cpu_clock(r);
+    const uint64_t ready = now + (post_vi ? handoff : 0);
+    if (r->rcp_write_end > ready) {
+        cp0_step_cycles(&r->cp0, (unsigned)(r->rcp_write_end - ready));
+        now = r4300_cpu_clock(r);
+    }
+    if (post_vi) {
+        r->rcp_write_end = (r->rcp_write_end > now ? r->rcp_write_end : now) + handoff;
+        return 0;
+    }
+    r->rcp_write_end = 0;
+    if (physical < 0x04040000)
+        return write ? (physical & 0x1000 ? 9 : 5) : 27;
+    if (!write && device == 0x47 && !r->compat_issue_clock)
+        return R4300_RCP_READ_CYCLES + 1; /* RI memory clock crossing */
+    if (!r4300_accurate_rcp_timing(r)) {
+        if (write) return R4300_RCP_WRITE_CYCLES;
+        return device == 0x43 ? 11 : R4300_RCP_READ_CYCLES;
+    }
+    if (write) {
+        /* MI accepts mask commands locally. An AI descriptor crosses
+         * the interface before the next status or interrupt read. */
+        if (device == 0x43 && mi_reg(r->mi, physical) == MI_INTR_MASK_REG)
+            r->rcp_write_end = now + r4300_bus_cycles(r, 2);
+        else if (device == 0x45 && ai_reg(physical) == AI_LEN_REG)
+            r->rcp_write_end = now + r4300_bus_cycles(r, 12);
+        else
+            return R4300_RCP_WRITE_CYCLES;
+        return 0;
+    }
+
+    /* Two RCP clocks span three stock CPU clocks. Use the issue time
+     * after any outstanding write, independent of writable CP0 Count.
+     * Accu64 PRP1 and the idle DPC pairs measure 22/21/21 clocks for
+     * external reads and 11/10/11 for the local MI return. */
+    const unsigned phase = (now >> (cp0_cpu_clock_shift(&r->cp0) - 1)) % 3;
+    switch (device) {
+    case 0x43: return 11 - (phase == 1);
+    case 0x41: /* DPC */
+    case 0x44: /* VI */
+    case 0x46: /* PI */
+        return R4300_RCP_READ_CYCLES + (phase == 0);
+    default:   return R4300_RCP_READ_CYCLES;
+    }
+}
+
 /* Return cacheability as well as charging the access, so callers do not repeat
  * the segment/config checks or mapped-address TLB scan. Keep the hit path
  * inline; the compiler can retain the larger refill/writeback paths as calls. */
@@ -486,26 +540,7 @@ static osal_force_inline int r4300_data_access_cycles_width(struct r4300_core* r
         }
         r4300_write_buffer_drain(r);
         if (physical >= 0x04000000 && physical < 0x05000000) {
-            uint64_t now = r4300_cpu_clock(r);
-            int post_vi = write && (physical >> 20) == 0x44;
-            unsigned handoff = r4300_bus_cycles(r, 6);
-            /* Two VI stores can be outstanding. A read or a different
-             * device waits for both, a store needs only one free slot. */
-            uint64_t ready = now + (post_vi ? handoff : 0);
-            if (r->vi_write_end > ready)
-                cp0_step_cycles(&r->cp0, (unsigned)(r->vi_write_end - ready));
-            cycles = write ? R4300_RCP_WRITE_CYCLES : R4300_RCP_READ_CYCLES;
-            if (physical < 0x04040000)
-                cycles = write ? (physical & 0x1000 ? 9 : 5) : 27;
-            else if (!write && (physical >> 20) == 0x43)
-                cycles = 11; /* MI is local to the CPU interface. */
-            else if (!write && (physical >> 20) == 0x47 && !r->compat_issue_clock)
-                ++cycles; /* RI register return crosses the memory clock. */
-            else if (post_vi) {
-                r->vi_write_end = (r->vi_write_end > now ? r->vi_write_end : now) + handoff;
-                cycles = 0;
-            }
-            if (!post_vi) r->vi_write_end = 0;
+            cycles = r4300_rcp_access_cycles(r, physical, write);
         } else if (!write && (physical & 0xfffff800u) == 0x1fc00000u) {
             /* A serial read cannot start until the pending SI transfer
              * releases the PIF bus. Event deadlines use COUNT ticks. */

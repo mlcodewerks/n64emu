@@ -366,13 +366,26 @@ DECLARE_INSTRUCTION(LLD)
     }
 }
 
-DECLARE_INSTRUCTION(SCD)
+/* LLBit gates the store, not address checking. Both SC widths leave rt
+ * untouched if alignment or translation raises an exception. */
+static inline void store_conditional(struct r4300_core *r4300, uint32_t op, int wide)
 {
     uint64_t address = (uint64_t)irs + (uint64_t)(int64_t)iimmediate;
-    if (r4300->llbit && check_alignment(r4300, address, 7, 1)) return;
+    if (check_alignment(r4300, address, wide ? 7 : 3, 1)) return;
     ADD_TO_PC(1);
-    if (r4300->llbit) irt = interp_write_aligned_dword(r4300, address, (uint64_t)irt, UINT64_MAX);
-    else irt = 0;
+    if (!r4300->llbit) {
+        uint32_t physical;
+        int cached;
+        if (interp_resolve_address(r4300, address, 1, &physical, &cached)) irt = 0;
+    } else if (wide ? interp_write_aligned_dword(r4300, address, (uint64_t)irt, UINT64_MAX)
+                    : interp_write_aligned_word(r4300, address, (uint32_t)irt, UINT32_MAX)) {
+        irt = 1;
+    }
+}
+
+DECLARE_INSTRUCTION(SCD)
+{
+    store_conditional(r4300, op, 1);
 }
 
 DECLARE_INSTRUCTION(LB)
@@ -575,20 +588,7 @@ DECLARE_INSTRUCTION(SH)
 
 DECLARE_INSTRUCTION(SC)
 {
-    DECLARE_R4300
-    const uint64_t lsaddr = (uint64_t)irs + (uint64_t)(int64_t)iimmediate;
-    int64_t *lsrtp = &irt;
-    if (r4300->llbit && check_alignment(r4300, lsaddr, 3, 1)) return;
-    ADD_TO_PC(1);
-
-    if (r4300->llbit)
-    {
-        *lsrtp = interp_write_aligned_word(r4300, lsaddr, (uint32_t)*lsrtp, ~UINT32_C(0));
-    }
-    else
-    {
-        *lsrtp = 0;
-    }
+    store_conditional(r4300, op, 0);
 }
 
 DECLARE_INSTRUCTION(SW)

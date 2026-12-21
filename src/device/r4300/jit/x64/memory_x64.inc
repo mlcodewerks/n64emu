@@ -407,11 +407,6 @@ static void emit_ldi_native(uint32_t instruction, int fp, uint32_t previous, int
     uint32_t candidates = r4300_pipeline_ldi_gprs(instruction);
     if (!fp && !candidates) return;
     emit_mem(0x8b, 1, RAX, R12, -1, 0, offsetof(struct r4300_core, pipeline_load_mask));
-    if (fp && native_store(instruction)) {
-        /* A preceding arithmetic result stalls the store like an FPR load. */
-        emit_mem(0x8b, 1, RDX, R12, -1, 0, offsetof(struct r4300_core, pipeline_fpu_result_mask));
-        emit_reg_op(0x09, RDX, RAX, 1);
-    }
     unsigned char* fpr_history = NULL;
     if (fp) {
         // Restored history can contain both banks. The shared detector gives
@@ -438,6 +433,22 @@ static void emit_ldi_native(uint32_t instruction, int fp, uint32_t previous, int
     emit_addimm(R13, 1, R13);
     patch_jump(no_load, out);
     if (fpr_history) patch_jump(fpr_history, out);
+    if (fp && native_store(instruction)) {
+        // Arithmetic history is independent of the load's register bank.
+        // Only the store data operand can consume a preceding COP1 result.
+        emit_mem(0x8b, 1, RAX, R12, -1, 0, offsetof(struct r4300_core, pipeline_fpu_result_mask));
+        emit_movimm64(UINT64_C(1) << (32 + rt), RDX);
+        if (rt & 1) {
+            emit_mem_imm(0xf7, 0, 0, R12, -1, 0, offsetof(struct r4300_core, cp0.regs[CP0_STATUS_REG]), CP0_STATUS_FR);
+            auto* fr = emit_jump(5);
+            emit_movimm64(UINT64_C(1) << (31 + rt), RDX);
+            patch_jump(fr, out);
+        }
+        emit_reg_op(0x85, RDX, RAX, 1);
+        auto* independent = emit_jump(4);
+        emit_addimm(R13, 1, R13);
+        patch_jump(independent, out);
+    }
 }
 /* Match the authoritative TLB-entry scan, including overlapping entries,
  * global mappings, ASID and cache mode. Read it live rather than caching an
@@ -570,9 +581,18 @@ static void emit_memory_native(uint32_t instruction, unsigned index,
     if (!config->cache_timing && write) {
         /* The precise path owns uncached stores and their write deadlines. */
         emit_mov(R11, RAX); emit_imm_op(4, RAX, UINT32_C(0xe0000000), 0);
-        emit_imm_op(7, RAX, UINT32_C(0x80000000), 0); memory_guard(exit, 5);
+        emit_imm_op(7, RAX, UINT32_C(0xa0000000), 0); memory_guard(exit, 4);
+        emit_imm_op(7, RAX, UINT32_C(0x80000000), 0);
+        auto* mapped = emit_jump(5);
         emit_mem(0x8b, 0, RAX, R12, -1, 0, offsetof(struct r4300_core,cp0.regs[CP0_CONFIG_REG]));
         emit_imm_op(4, RAX, 7, 0); emit_imm_op(7, RAX, 2, 0); memory_guard(exit, 4);
+        auto* cached = emit_b();
+        patch_jump(mapped, out);
+        // TLB cacheability is independent of K0. The normal translation
+        // below still checks write permission and code page protection.
+        emit_data_cacheability(config);
+        emit_reg_op(0x85, RAX, RAX, 0); memory_guard(exit, 4);
+        patch_jump(cached, out);
     }
 #endif
     unsigned char *direct_cache_hit = nullptr;
@@ -820,8 +840,9 @@ static void emit_memory_native(uint32_t instruction, unsigned index,
         }
     } else {
         emit_fetch_native(config, index, exit->start, 1, check_line);
-        unsigned ram_cycles = r4300_off_ram_cycles(config->fast_memory_timing);
-        if (ram_cycles) emit_addimm(R13, ram_cycles, R13);
+        if (config->fast_memory_timing != R4300_RAM_DEFAULT)
+            emit_mem(0x03,0,R13,RSP,-1,0,4); // add the live RAM charge selected by emit_region_guard
+        else if (R4300_OFF_RAM_CYCLES) emit_addimm(R13, R4300_OFF_RAM_CYCLES, R13);
         /* Native cacheless RAM operations never create hazard history.
          * An ALU predecessor or the first RAM operation has cleared it. */
         if (index == exit->start) emit_pipeline_clear();

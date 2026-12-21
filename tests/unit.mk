@@ -31,7 +31,7 @@ $(OUT)/overscan-vi-s$(1)$(EXE): tests/overscan_vi.c $$(wildcard src/device/rcp/r
 endef
 $(foreach s,1 2 4,$(eval $(call overscan_vi_rule,$(s))))
 UNIT_EXES += $(OUT)/input$(EXE)
-$(OUT)/audio-timing$(EXE): tests/audio_timing.c src/core/audio.c src/core/audio.h src/device/rcp/rcp.h \
+$(OUT)/audio-timing$(EXE): tests/audio_timing.c src/core/audio.c src/core/audio.h src/core/audio_recovery.h src/libretro_audio.inc src/device/rcp/rcp.h \
     deps/libretro-common/audio/resampler/drivers/sinc_resampler.c deps/libretro-common/memmap/memalign.c \
     deps/libretro-common/audio/conversion/float_to_s16.c deps/libretro-common/audio/conversion/s16_to_float.c | $(OUT)
 	$(CC) $(CFLAGS) $(INCLUDES) -O2 -std=gnu99 -DM64P_AUDIO_SYNC_TRACE $(filter %.c,$^) -lm -o $@

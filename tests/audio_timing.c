@@ -4,6 +4,7 @@
 #include <libretro.h>
 #include <audio/audio_resampler.h>
 #include "core/audio.h"
+#include "libretro_audio.inc"
 #include "device/rcp/rcp.h"
 
 extern size_t audio_sync_queued, audio_sync_due;
@@ -18,6 +19,65 @@ static size_t RETRO_CALLCONV receive(const int16_t *data, size_t frames)
 }
 
 retro_audio_sample_batch_t audio_batch_cb = receive;
+
+static int16_t captured[4096];
+static size_t captured_frames, write_limit;
+static size_t RETRO_CALLCONV capture(const int16_t *data, size_t frames)
+{
+    if (frames > write_limit) frames = write_limit;
+    assert(captured_frames + frames <= 2048);
+    memcpy(captured + 2 * captured_frames, data, frames * 2 * sizeof(*data));
+    captured_frames += frames;
+    return frames;
+}
+
+static void check_frontend_audio(void)
+{
+    int16_t input[2 * 736];
+    for (int i = 0; i < 736; ++i) {
+        input[2*i] = (int16_t)((i % 100) * 200 - 10000);
+        input[2*i+1] = -input[2*i];
+    }
+    frontend_audio = capture;
+    write_limit = 2048;
+    reset_recovery();
+    for (unsigned field = 0; field < 10; ++field) {
+        buffer_status(true, 0, true);
+        prepare_audio(false);
+        captured_frames = 0;
+        assert(submit_audio(input, 736) == 736 && captured_frames == 736);
+    }
+    buffer_status(true, 50, false);
+    captured_frames = 0;
+    assert(submit_audio(input, 736) == 736 && captured_frames == 736);
+    assert(!memcmp(input, captured, sizeof(input)));
+
+    buffer_status(true, 20, true);
+    captured_frames = 0;
+    write_limit = 0;
+    assert(submit_audio(input, 736) == 0);
+    write_limit = 71;
+    assert(submit_audio(input, 736) == 736);
+    /* The next source batch must wait for every pending output sample. */
+    buffer_status(true, 60, false);
+    prepare_audio(false);
+    for (unsigned i = 0; i < 18 && !submit_audio(input, 1); ++i) {}
+    assert(captured_frames == 1237);
+    for (size_t i = 0; i < 1236 * 2; ++i) assert(captured[i] == input[i % 200]);
+    assert(captured[2472] == input[0] && captured[2473] == input[1]);
+
+    write_limit = 2048;
+    captured_frames = 0;
+    buffer_status(true, 1, true);
+    assert(submit_audio(input, 736) == 736 && captured_frames == 1736);
+    for (size_t i = 0; i < captured_frames * 2; ++i) assert(captured[i] == input[i % 200]);
+    captured_frames = 0;
+    prepare_audio(true);
+    assert(submit_audio(input, 736) == 736 && captured_frames == 736);
+    buffer_status(false, 0, true);
+    assert(submit_audio(input, 736) == 736 && captured_frames == 1472);
+    reset_recovery();
+}
 
 /* Select the production driver directly, without frontend feature detection. */
 bool retro_resampler_realloc(void **data, const retro_resampler_t **driver,
@@ -81,6 +141,7 @@ static void check_hour(resampler_simd_mask_t mask)
 
 int main(void)
 {
+    check_frontend_audio();
     init_audio_libretro(2048);
     check_clock();
     check_hour(0);

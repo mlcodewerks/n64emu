@@ -178,8 +178,11 @@ static void ai_schedule_dma_end(struct ai_controller* ai)
     ai_schedule_fetch(ai);
 }
 
-static void do_dma(struct ai_controller* ai, struct ai_dma* dma, int64_t start)
+static void do_dma(struct ai_controller* ai, struct ai_dma* dma, int64_t start, bool initial)
 {
+#ifdef N64EMU_USF
+    (void)initial;
+#endif
     ai_set_format(ai);
     ai->dma_start_clock = start;
 #ifndef N64EMU_USF
@@ -225,7 +228,21 @@ static void do_dma(struct ai_controller* ai, struct ai_dma* dma, int64_t start)
     /* AI requests another descriptor when a buffer starts, including the
      * first one. Waiting for its last sample delays the refill notification
      * by an entire buffer. USF retains the ripper's completion convention. */
-    signal_rcp_interrupt(ai->mi, MI_INTR_AI);
+    struct r4300_core *cpu = ai->mi->r4300;
+    struct cp0 *cp0 = &cpu->cp0;
+    const uint32_t enabled = CP0_STATUS_IE | CP0_CAUSE_IP2;
+    if (initial && cpu->cache_timing && !cpu->compat_issue_clock &&
+        (ai->mi->regs[MI_INTR_MASK_REG] & MI_INTR_AI) &&
+        !(cp0->regs[CP0_CAUSE_REG] & CP0_CAUSE_IP2) &&
+        (cp0->regs[CP0_STATUS_REG] & (enabled | CP0_STATUS_EXL | CP0_STATUS_ERL)) == enabled) {
+        /* The length store is posted. Round the 20-clock admission
+         * interval up to a Count boundary so the interrupt cannot
+         * restart the CPU one instruction early on the second half. */
+        ai->mi->regs[MI_INTR_REG] |= MI_INTR_AI;
+        cp0->regs[CP0_CAUSE_REG] |= CP0_CAUSE_IP2;
+        if (!get_event(&cp0->q, AI_ADMISSION_EVT))
+            add_interrupt_event(cp0, AI_ADMISSION_EVT, 10 + (r4300_accurate_rcp_timing(cpu) && cp0->count_phase != 0));
+    } else signal_rcp_interrupt(ai->mi, MI_INTR_AI);
     ai_prefetch(ai);
 #endif
     ai_schedule_dma_end(ai);
@@ -244,7 +261,7 @@ static void fifo_push(struct ai_controller* ai)
         ai->fifo[1].length = ai->regs[AI_LEN_REG] & ~UINT32_C(7);
         ai->fifo[1].duration = duration;
 #ifdef N64EMU_USF
-        if (!n64emu_usf_fifo_enabled()) do_dma(ai,&ai->fifo[1],ai_clock(ai));
+        if (!n64emu_usf_fifo_enabled()) do_dma(ai,&ai->fifo[1],ai_clock(ai),false);
         else
 #endif
         ai->regs[AI_STATUS_REG] |= AI_STATUS_FULL;
@@ -268,7 +285,7 @@ static void fifo_push(struct ai_controller* ai)
         ai->regs[AI_STATUS_REG] |= AI_STATUS_BUSY;
 
         do_dma(ai, &ai->fifo[0], ai_clock(ai) -
-            (ai->regs[AI_DACRATE_REG] ? ai->idle_phase : ai->idle_phase / 44100));
+            (ai->regs[AI_DACRATE_REG] ? ai->idle_phase : ai->idle_phase / 44100), true);
         if (ai_dma_enabled(ai)) ai->idle_phase = 0;
     }
 }
@@ -283,7 +300,7 @@ static void fifo_pop(struct ai_controller* ai)
         ai->fifo[0].duration = ai->fifo[1].duration;
         ai->regs[AI_STATUS_REG] &= ~AI_STATUS_FULL;
 
-        do_dma(ai, &ai->fifo[0], end);
+        do_dma(ai, &ai->fifo[0], end, false);
     }
     else
     {

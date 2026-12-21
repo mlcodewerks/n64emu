@@ -64,10 +64,6 @@ static void emit_region_guard(const struct n64emujit_config* config, unsigned st
     static_assert(sizeof(unsigned)==4 && offsetof(struct r4300_core,compat_issue_clock)==offsetof(struct r4300_core,cache_timing)+4,"adjacent timing mode words");
     emit_movimm64(uint64_t(config->cache_timing)|(uint64_t(config->compat_issue_clock)<<32),RAX);
     emit_mem(0x39,1,RAX,R12,-1,0,offsetof(struct r4300_core,cache_timing));memory_guard(failure,5);
-    if (!config->cache_timing) {
-        emit_mem_imm(0x81,0,7,R12,-1,0,offsetof(struct r4300_core,fast_memory_timing),config->fast_memory_timing);
-        memory_guard(failure,5);
-    }
     emit_mem(0x8b, 0, RAX, R12, -1, 0, offsetof(struct r4300_core, cp0.regs[CP0_STATUS_REG]));
     // KSU=kernel is the common case, with or without an active exception.
     JIT(test(Xbyak::Reg32(RAX),CP0_STATUS_MODE_MASK));unsigned char* kernel=emit_jump(4);
@@ -104,6 +100,32 @@ static void emit_region_guard(const struct n64emujit_config* config, unsigned st
      * interlock/compatibility clock per instruction, plus one for restored
      * simultaneous LDI/DCB history at entry. */
     unsigned compatibility = !config->cache_timing ? count * r4300_cached_issue_reservation(config->compat_issue_clock, config->cache_timing) : 0;
+    if (!config->cache_timing && memory_count && config->fast_memory_timing != R4300_RAM_DEFAULT) {
+        /* The VI can switch the RAM allowance between slices. Select the
+         * deadline and per-access charge together, including on resume.
+         * Cacheless regions have no fetch flags, so reuse their stack word. */
+        emit_mem_imm(0x81,0,7,R12,-1,0,offsetof(r4300_core,fast_memory_timing),R4300_RAM_IDLE);
+        auto* idle = emit_jump(4);
+        emit_mem_imm(0x81,0,7,R12,-1,0,offsetof(r4300_core,fast_memory_timing),R4300_RAM_COMPATIBLE);
+        memory_guard(failure,5);
+        auto admit = [&](unsigned profile) {
+            unsigned charge = r4300_off_ram_cycles(profile);
+            unsigned bound = base + compatibility + memory_count * charge;
+            emit_mem_imm(0x81,1,7,R12,-1,0,offsetof(r4300_core,cp0.cycle_count),-(int32_t)((bound+1)>>1));
+            memory_guard(failure,13);
+            emit_mem_imm(0xc7,0,0,RSP,-1,0,4,charge);
+        };
+        admit(R4300_RAM_COMPATIBLE);
+        auto* ready = emit_b();
+        patch_jump(idle,out);
+        admit(R4300_RAM_IDLE);
+        patch_jump(ready,out);
+        return;
+    }
+    if (!config->cache_timing && memory_count) {
+        emit_mem_imm(0x81,0,7,R12,-1,0,offsetof(r4300_core,fast_memory_timing),R4300_RAM_DEFAULT);
+        memory_guard(failure,5);
+    }
     unsigned ram = config->cache_timing ? 0 : memory_count * r4300_off_ram_cycles(config->fast_memory_timing);
     unsigned cached_bound = base + compatibility + ram, uncached_bound = base + compatibility + ram;
     if (config->cache_timing && count) {

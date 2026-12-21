@@ -182,8 +182,15 @@ struct r4300_core
      * identify the cache line, 22 records a row conflict, 23..25 carry
      * fractional service time and 31 marks an outstanding writeback. */
     uint32_t dcache_refill_row;
-    uint64_t vi_write_end;
+    uint64_t rcp_write_end;
 };
+
+/* Timing Off temporarily enables the cache model during IPL. Keep its
+ * original RCP schedule until the cacheless CPU takes over. */
+static inline int r4300_accurate_rcp_timing(const struct r4300_core* r)
+{
+    return r->cache_timing && !r->compat_issue_clock && !(r->startup & R4300_STARTUP_CACHED_BOOT);
+}
 
 static osal_force_inline void r4300_pipeline_reset(struct r4300_core* r)
 {
